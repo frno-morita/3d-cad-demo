@@ -1,4 +1,4 @@
-### TOOL-183 -- Amortise mesh sync: BYTE-budgeted per-frame work quantum (not item-count -- a fresh adopt is 4 s, a re-stride 4 ms), heavy tessellate/upload queue with eviction so old+new copies never double-hold past the ceiling, pick-bounds rebuild inside the budget, PerfProbe numbers set the quantum
+### TOOL-183 -- Amortise mesh sync: BYTE-budgeted per-frame work quantum (not item-count -- a fresh adopt is 4 s, a re-stride 4 ms), heavy tessellate/upload queue with eviction so old+new copies never double-hold past the ceiling, pick-bounds rebuild inside the budget, PerfProbe numbers set the quantum … done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (the chair's Proposal 2,

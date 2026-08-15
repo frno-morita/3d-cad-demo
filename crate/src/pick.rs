@@ -1197,6 +1197,21 @@ impl PickBoundsCache {
     }
 }
 
+/// The byte charge one [`PickBoundsCache::sync`] adds, priced per retained
+/// triangle (`TOOL-183`): **48 bytes** — one `Option<Aabb>` per triangle,
+/// and a box is two `DVec3`s, six f64 words.
+///
+/// The amortised mesh sync (`geometry::draw::MeshQueue`) charges this
+/// against its per-frame byte budget beside the mesh build, because the
+/// rebuild it preempts is the same O(triangles) walk — only later, lazier,
+/// and on the pointer path no frame budget owns (the 2026-08-14 panel's
+/// kernel seat). The count priced here is the *retained* mesh's triangle
+/// count: the strided walk for a heightfield, the flat mesh otherwise —
+/// what [`PickBoundsCache::sync`] walks is what the upload kept.
+pub const fn pick_bounds_sync_charge(triangles: u64) -> u64 {
+    triangles * 48
+}
+
 /// [`raycast`] with a per-triangle broad phase — the cache-taking twin, the
 /// way `Snapper::snap_cached` twins `Snapper::snap` (`PERF-7`).
 ///

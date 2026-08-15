@@ -158,6 +158,53 @@ const fn handle_word(handle: Option<Handle>) -> u64 {
     kind * 8 + axis
 }
 
+/// The upload closure every sync pass shares, with `TOOL-134`'s metering
+/// folded in: byte-counted from the mesh handed over and timed with the
+/// probe's own clock, both summed into the probe's cumulative totals — a
+/// document load is many small syncs and the interesting number is the sum.
+///
+/// A free function rather than an `App` method so the closure can hold
+/// `perf` while the sync borrows the rest of the `App` apart — the
+/// destructure at the call site is what makes those borrows disjoint.
+#[allow(clippy::too_many_arguments)]
+fn metered_upload(
+    store: &mut aurora::geometry::objects::ObjectStore<crate::scene::GpuMesh>,
+    grid_indices: &mut std::collections::HashMap<aurora::geometry::GridShape, wgpu::Buffer>,
+    device: &wgpu::Device,
+    perf: &mut super::perf::PerfProbe,
+    label: &str,
+    mesh: &aurora::geometry::MeshData,
+    grid: Option<&aurora::geometry::GridMesh>,
+    pick: aurora::pick::PickMesh,
+) -> aurora::geometry::objects::MeshId {
+    // `TOOL-147`: a heightfield solid uploads as a smooth grid mesh — one
+    // vertex per kept sample (36 B) plus a shared index buffer per shape,
+    // where the flat path paid 4 duplicated vertices per cell plus its own
+    // index buffer. The bytes metered are the vertex upload; the shared
+    // index buffer's one-time generation is `Scene::upload_mesh`'s.
+    let bytes = match grid {
+        Some(grid) => std::mem::size_of_val(grid.vertices.as_slice()),
+        None => {
+            std::mem::size_of_val(mesh.vertices.as_slice())
+                + std::mem::size_of_val(mesh.indices.as_slice())
+        }
+    };
+    let start = web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now());
+    let id = crate::scene::Scene::upload_mesh(store, grid_indices, device, label, mesh, grid, pick);
+    if let Some(start) = start {
+        if let Some(now) = web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+        {
+            perf.mesh_upload_ms += now - start;
+        }
+    }
+    perf.mesh_upload_bytes += bytes as u64;
+    id
+}
+
 impl App {
     /// Make the GPU scene match `self.solids`.
     ///
@@ -177,6 +224,14 @@ impl App {
         // below: the number the hysteresis is tuned against is the
         // tessellation, not the upload, and folding them would price the
         // band against the wrong half of the cost.
+        //
+        // `TOOL-183`: the trigger decides *whether to pay* through the byte
+        // budget — a fired trigger whose charge estimate exceeds the frame
+        // quantum records the entry's `pending` and hands its index over
+        // rather than building here; the drain below spends the quantum.
+        // The re-strides the budget admits still run inline, exactly as
+        // they did.
+        let mut stride_queued: Vec<usize> = Vec::new();
         let remesh_span = {
             let App {
                 renderer,
@@ -188,6 +243,7 @@ impl App {
                 solids,
                 stride_policy,
                 viewport_px,
+                perf,
                 ..
             } = self;
             let device = &renderer.device;
@@ -201,6 +257,7 @@ impl App {
                 store,
                 grid_indices,
             } = scene;
+            let mut outcome = Some(model_draw::MeshOutcome::budgeted(&mut stride_queued));
             model_draw::sync_stride_meshes(
                 stride_policy,
                 &state.topology,
@@ -210,6 +267,7 @@ impl App {
                 meshes,
                 solids,
                 store,
+                &mut outcome,
                 |store, label, mesh, grid, pick| {
                     remeshed += 1;
                     // `TOOL-147`: a heightfield solid re-meshes as a smooth
@@ -219,15 +277,7 @@ impl App {
                     // `TOOL-182`: the pick copy is the upload's own geometry
                     // — the strided walk for a grid mesh, the flat mesh
                     // otherwise — never a second retention beside it.
-                    crate::scene::Scene::upload_mesh(
-                        store,
-                        grid_indices,
-                        device,
-                        label,
-                        mesh,
-                        grid,
-                        pick,
-                    )
+                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
                 },
             );
             (remeshed, tess_start)
@@ -242,67 +292,125 @@ impl App {
             self.perf.stride_remesh_count += remesh_span.0;
         }
 
-        let App {
-            renderer,
-            scene,
-            state,
-            meshes,
-            tol,
-            solids,
-            perf,
-            ..
-        } = self;
-        let device = &renderer.device;
         // The one line a host cannot run is also the line `TOOL-134` meters:
         // a mesh upload is where a heavy document pays the GPU. Timed with the
         // same clock the frame probe uses, byte-counted from the `MeshData`
         // itself — both folded into the probe's cumulative totals, because a
         // document load is many small syncs and the interesting number is the
         // sum.
-        let crate::scene::Scene {
-            store,
-            grid_indices,
-        } = scene;
-        model_draw::sync_objects(
-            &state.topology,
-            &state.document,
-            tol,
-            meshes,
-            solids,
-            store,
-            |store, label, mesh, grid, pick| {
-                // `TOOL-147`: a heightfield solid uploads as a smooth grid
-                // mesh — one vertex per kept sample (36 B) plus a shared
-                // index buffer per shape, where the flat path paid 4
-                // duplicated vertices per cell plus its own index buffer.
-                // The bytes metered are the vertex upload; the shared index
-                // buffer's one-time generation is `Scene::upload_mesh`'s.
-                let bytes = match grid {
-                    Some(grid) => std::mem::size_of_val(grid.vertices.as_slice()),
-                    None => {
-                        std::mem::size_of_val(mesh.vertices.as_slice())
-                            + std::mem::size_of_val(mesh.indices.as_slice())
+        //
+        // `TOOL-183`: this pass gates on the same byte budget the stride
+        // hook does — a build whose estimated charge exceeds the quantum is
+        // held over (the entry's `pending` records it) and lands through the
+        // drain below, so a fresh adopt of an un-tessellated site no longer
+        // pays its 4.18 s inside the command that referenced it.
+        let mut adopt_queued: Vec<usize> = Vec::new();
+        {
+            let App {
+                renderer,
+                scene,
+                state,
+                meshes,
+                tol,
+                solids,
+                perf,
+                ..
+            } = self;
+            let device = &renderer.device;
+            let crate::scene::Scene {
+                store,
+                grid_indices,
+            } = scene;
+            let mut outcome = Some(model_draw::MeshOutcome::budgeted(&mut adopt_queued));
+            model_draw::sync_objects(
+                &state.topology,
+                &state.document,
+                tol,
+                meshes,
+                solids,
+                store,
+                &mut outcome,
+                |store, label, mesh, grid, pick| {
+                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
+                },
+            );
+        }
+
+        // `TOOL-183`'s drain: the frame's byte quantum of tessellate+upload
+        // work, spent on the entries the two deciders held over, stride
+        // hook first (it walked first). A queued entry keeps drawing its
+        // previous mesh until its frame — never a wrong one — and the
+        // pick-bounds rebuild is charged against the same spend, so the
+        // first hover after a re-upload pays nothing the budget did not
+        // already price.
+        let drain_span = {
+            let App {
+                renderer,
+                scene,
+                state,
+                meshes,
+                tol,
+                solids,
+                mesh_queue,
+                sync_budget,
+                perf,
+                ..
+            } = self;
+            let device = &renderer.device;
+            let drain_start = performance.as_ref().map(web_sys::Performance::now);
+            let crate::scene::Scene {
+                store,
+                grid_indices,
+            } = scene;
+            mesh_queue.enqueue(stride_queued);
+            mesh_queue.enqueue(adopt_queued);
+            // The level as the frame actually found it — enqueues included,
+            // this drain's spend not yet subtracted — so the probe never
+            // lags a frame behind the queue it describes.
+            perf.mesh_queue_pending = mesh_queue.pending_count() as u64;
+            let report = mesh_queue.drain(
+                sync_budget,
+                &state.topology,
+                tol,
+                meshes,
+                solids,
+                store,
+                |store, label, mesh, grid, pick| {
+                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
+                },
+                |store, mesh_id| {
+                    // The pick-bounds rebuild, charged against the quantum
+                    // (the brief's kernel-seat correction): the lazy refill
+                    // this preempts is O(triangles) on the pointer path,
+                    // which no frame budget owns. The retained copy the
+                    // cache is built from lives in the `GpuMesh` — the one
+                    // half of the scene the pure drain cannot name, which is
+                    // why this closure is the boundary's.
+                    if let (Some(mesh), Some(mut cache)) = (
+                        store.mesh(mesh_id),
+                        store
+                            .pick_bounds(mesh_id)
+                            .map(std::cell::RefCell::borrow_mut),
+                    ) {
+                        cache.sync(&mesh.pick);
                     }
-                };
-                let start = performance.as_ref().map(web_sys::Performance::now);
-                let id = crate::scene::Scene::upload_mesh(
-                    store,
-                    grid_indices,
-                    device,
-                    label,
-                    mesh,
-                    grid,
-                    pick,
-                );
-                if let Some(start) = start {
-                    if let Some(now) = performance.as_ref().map(web_sys::Performance::now) {
-                        perf.mesh_upload_ms += now - start;
-                    }
-                }
-                perf.mesh_upload_bytes += bytes as u64;
-                id
-            },
-        );
+                },
+            );
+            perf.mesh_queue_uploaded += report.uploaded as u64;
+            perf.mesh_queue_bytes += sync_budget.charged_last_drain();
+            (report, drain_start)
+        };
+        if drain_span.0.uploaded > 0 {
+            if let (Some(start), Some(now)) = (
+                drain_span.1,
+                performance.as_ref().map(web_sys::Performance::now),
+            ) {
+                // Queue build time meters against the upload counters, not
+                // the stride remesh ones: the work it spreads is the same
+                // kind the inline path paid.
+                self.perf.mesh_upload_ms += now - start;
+            }
+        }
     }
 
     /// Refill the renderer's overlay for the frame about to be drawn — **each

@@ -77,6 +77,14 @@ pub(super) struct PerfProbe {
     /// band prices the tessellation, not the upload.
     pub(super) stride_remesh_count: u64,
     pub(super) stride_remesh_ms: f64,
+    /// The amortised mesh queue's decisions (`TOOL-183`): how many uploads
+    /// the drain has performed since the last reset, how many entries are
+    /// waiting *now* (a level, not a total), and the charged bytes spent —
+    /// the numbers the frame quantum is tuned against, so the constant is
+    /// priced by what it produced rather than asserted from hope.
+    pub(super) mesh_queue_uploaded: u64,
+    pub(super) mesh_queue_pending: u64,
+    pub(super) mesh_queue_bytes: u64,
 }
 
 impl PerfProbe {
@@ -97,6 +105,9 @@ impl PerfProbe {
             mesh_upload_ms: 0.0,
             stride_remesh_count: 0,
             stride_remesh_ms: 0.0,
+            mesh_queue_uploaded: 0,
+            mesh_queue_pending: 0,
+            mesh_queue_bytes: 0,
         }
     }
 
@@ -156,6 +167,12 @@ export interface PerfSnapshot {
     readonly strideRemeshCount: number;
     /** Wall-clock ms those re-tessellations took since the last `perfReset()`. */
     readonly strideRemeshMs: number;
+    /** Uploads the amortised mesh queue's drain has performed (`TOOL-183`). */
+    readonly meshQueueUploaded: number;
+    /** Entries waiting in the mesh queue right now (a level, not a total). */
+    readonly meshQueuePending: number;
+    /** Charged bytes the drain has spent since the last `perfReset()`. */
+    readonly meshQueueBytes: number;
 }
 "#;
 
@@ -226,6 +243,21 @@ impl Aurora {
             &obj,
             "strideRemeshMs",
             &JsValue::from_f64(perf.stride_remesh_ms),
+        );
+        super::set_value(
+            &obj,
+            "meshQueueUploaded",
+            &JsValue::from_f64(perf.mesh_queue_uploaded as f64),
+        );
+        super::set_value(
+            &obj,
+            "meshQueuePending",
+            &JsValue::from_f64(perf.mesh_queue_pending as f64),
+        );
+        super::set_value(
+            &obj,
+            "meshQueueBytes",
+            &JsValue::from_f64(perf.mesh_queue_bytes as f64),
         );
         obj.into()
     }

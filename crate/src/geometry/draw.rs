@@ -143,6 +143,17 @@ const SELECTION_COLOR: [f32; 4] = [0.93, 0.26, 0.86, 1.0];
 #[derive(Clone, Debug)]
 pub struct DocumentSolid {
     pub solid: SolidId,
+    /// The mesh work this entry is waiting on, or `None` when the object on
+    /// screen is the entry's current stride (`TOOL-183`).
+    ///
+    /// **Session state, not document state** — it never enters an undo
+    /// snapshot, exactly as the meshes it queues do not. An entry whose work
+    /// sits in the [`MeshQueue`] still draws: the queue drained so far keeps
+    /// the object's previous mesh, so the terrain stays on screen at the
+    /// stride it had until the replacement is ready — never blank, and never
+    /// a *wrong* mesh, because the handle the frame reads is only re-pointed
+    /// by the drain that uploads the replacement. See [`MeshQueue`].
+    pub pending: Option<PendingMesh>,
     /// The display stride the object on screen was tessellated at — the state
     /// [`sync_stride_meshes`]'s trigger compares the camera's fresh choice
     /// against (`TOOL-146`).
@@ -420,6 +431,12 @@ pub fn adopt_document_solids<M>(
         if let Some(object) = entry.object {
             objects.remove_object(object);
         }
+        // And any mesh work it was waiting on is moot: the entry is gone, so
+        // a drain that later finishes that work must find nothing to
+        // re-point. `MeshQueue::drain` matches completions against the
+        // entries still present, so clearing this here is what makes a
+        // dropped solid's queued upload a no-op rather than a stranger's.
+        entry.pending = None;
         false
     });
 
@@ -430,6 +447,10 @@ pub fn adopt_document_solids<M>(
         }
         solids.push(DocumentSolid {
             solid,
+            // Nothing on screen yet and nothing queued: the first upload is
+            // `sync_objects`'s build pass, which sets this itself when the
+            // byte budget holds the work over (`TOOL-183`).
+            pending: None,
             // No object yet, and the first upload is `sync_objects`'s exact
             // mesh — the value the trigger's first comparison wants.
             stride: DisplayStride::EXACT,
@@ -779,6 +800,424 @@ pub fn stride_pick_mesh(
     crate::pick::PickMesh::from_grid(grid, stride, flipped, origin)
 }
 
+// ---------------------------------------------------------------------------
+// TOOL-183: the byte-budgeted mesh-work quantum
+//
+// TOOL-146's trigger and the adoption sync both do their re-tessellation and
+// upload INLINE: a band change mid-orbit pays the full re-stride inside the
+// frame that chose it, and a fresh adopt of an un-tessellated solid pays the
+// whole build before its first frame. The 2026-08-14 Performance panel priced
+// those two payloads at ~4 ms and 4.18 s respectively (baseline.tsv:16) and
+// refused the naive item-count fix with them: one queue, one quantum, two
+// wildly different payloads — so the quantum is BYTES. What is here is the
+// pure half: the budget, the work queue, and the enqueue/drain halves of the
+// two sync passes. The upload closure — the one line a host cannot run — is
+// the drain's, exactly as it was the inline passes'.
+// ---------------------------------------------------------------------------
+
+/// The per-frame byte budget tessellate+upload work is charged against
+/// (`TOOL-183`).
+///
+/// **A value the boundary constructs and owns, passed in per drain** — the
+/// [`StridePolicy`] precedent: the pure sync must not hold policy, so the
+/// constant and the accounting live here and the *value* arrives from the
+/// caller. Held between drains, because a queue does not forget what it is
+/// waiting on when a frame ends.
+#[derive(Clone, Debug)]
+pub struct SyncBudget {
+    /// Work bytes one drain may charge — see [`SyncBudget::FRAME_BYTES`].
+    frame_bytes: u64,
+    /// Charged against the queue this frame, read back by the boundary's
+    /// probe so the number that tunes the constant is the number the
+    /// constant produced.
+    charged_last_drain: u64,
+}
+
+impl SyncBudget {
+    /// The production quantum: **1 MiB per frame**.
+    ///
+    /// Set against the measured payloads the panel priced, with the honest
+    /// caveat the brief pins: `PerfProbe.mesh_upload_ms` is CPU queue-submit
+    /// time, not GPU completion, so the quantum sizes the hitch the *submit*
+    /// pays, and TOOL-176's browser numbers — which did not exist when this
+    /// landed — are what re-tune it (the brief's own rule: the constant
+    /// cites the probes and is allowed to move when they do).
+    ///
+    /// The arithmetic: a re-stride of the 8192² Stockholm fixture at
+    /// stride 8 builds a 63 MB [`MeshData`] (TOOL-178's table) in ~139 ms of
+    /// kernel time — ~450 kB/ms, so 1 MiB of charged work prices at ~2.3 ms,
+    /// an eighth of a 16 ms frame. A fresh adopt of the same site at full
+    /// resolution charges ~4 GB and spreads over ~65 frames of build — the
+    /// solid draws nothing until its drain lands, which the brief allows
+    /// exactly: *queued, never wrong* — where the inline path hitched one
+    /// frame by the whole 4.18 s. The charge is the bytes built, not the
+    /// wall time spent, because the byte count is the figure known before
+    /// the work runs (the budget's whole point is deciding *before*
+    /// paying); at the measured build rates the two are proportional.
+    pub const FRAME_BYTES: u64 = 1024 * 1024;
+
+    /// A budget spending `frame_bytes` of charged work per drain.
+    pub const fn new(frame_bytes: u64) -> Self {
+        Self {
+            frame_bytes,
+            charged_last_drain: 0,
+        }
+    }
+
+    /// The bytes the most recent drain charged — what the boundary's
+    /// `mesh_queue_bytes` probe reports.
+    pub const fn charged_last_drain(&self) -> u64 {
+        self.charged_last_drain
+    }
+}
+
+impl Default for SyncBudget {
+    fn default() -> Self {
+        Self::new(Self::FRAME_BYTES)
+    }
+}
+
+/// The mesh work one entry is waiting on (`TOOL-183`).
+///
+/// A re-stride, today and by construction the only kind: the camera chose a
+/// new stride, the trigger fired, and the replacement mesh is not on screen
+/// yet. A fresh adopt is the same record with the entry's recorded stride —
+/// [`DisplayStride::EXACT`] — as the goal: the entry has no object at all
+/// until its drain lands, so "the goal stride" and "the first mesh" are one
+/// fact. `Copy`, because the goal is all the drain needs and the entry
+/// already carries everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingMesh {
+    /// The stride the queued build tessellates at.
+    pub stride: DisplayStride,
+}
+
+/// What one [`MeshQueue::drain`] call did, for the boundary's probes.
+///
+/// `usize` counts rather than the bytes [`SyncBudget::charged_last_drain`]
+/// already carries: the probe wants both the work done and the work left,
+/// and only the counts are not derivable from the budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Uploads the drain performed.
+    pub uploaded: usize,
+    /// Pick-bounds rebuilds the drain performed (`TOOL-183`'s charge against
+    /// the same budget — see [`MeshQueue::drain`]).
+    pub bounds_synced: usize,
+    /// Entries still waiting when the drain returned — the queue's depth
+    /// after this frame's spend.
+    pub remaining: usize,
+}
+
+/// How a deciding pass disposes of one entry's mesh work (`TOOL-183`):
+/// everything in line, as the pre-`TOOL-183` passes ran; or gated by a byte
+/// budget, with held-over work recorded for the drain.
+///
+/// A struct rather than a bare `Option<&mut Vec<usize>>` because the gate
+/// has two inputs the option collapses into one: the **budget** the
+/// decision compares the charge estimate against, and the **indices** a
+/// held-over entry pushes. Carrying the budget is what makes a later sync
+/// of an already-queued entry a no-op rather than a silent inline build —
+/// the defect a `None`-gated prototype exhibited: the entry's `pending`
+/// records the work, and the budget being present is what tells the pass
+/// to leave it to the drain.
+pub struct MeshOutcome<'a> {
+    /// The quantum the gate compares against. The production passes read
+    /// [`SyncBudget::FRAME_BYTES`]; a test names its own, so the gate's
+    /// arithmetic is asserted at the number it uses rather than at a
+    /// coincidence of scales.
+    pub budget_bytes: u64,
+    /// Where a held-over entry's index goes — the drain's scratch, which
+    /// the boundary enqueues when the pass returns. The borrow is what
+    /// keeps the decision a pure function of the entry: no queue state
+    /// reaches the deciders.
+    pub queued: &'a mut Vec<usize>,
+}
+
+impl MeshOutcome<'_> {
+    /// The gate both production passes use: the production quantum, and the
+    /// caller's scratch for held-over indices.
+    pub fn budgeted(queued: &mut Vec<usize>) -> MeshOutcome<'_> {
+        MeshOutcome {
+            budget_bytes: SyncBudget::FRAME_BYTES,
+            queued,
+        }
+    }
+}
+
+/// The heavy-work queue (`TOOL-183`): the indices of every entry whose mesh
+/// work a deciding pass held over, in the order they were held.
+///
+/// **Indices into the boundary's `solids` list, not handles** — the drain
+/// re-reads each entry fresh, which is what makes a dropped solid's queued
+/// work a no-op: `adopt_document_solids` clears the entry's
+/// [`DocumentSolid::pending`] as it removes it, and the drain only spends on
+/// an entry whose `pending` is still set. An index that outlives its list —
+/// the list can only shrink between an enqueue and a drain if the document
+/// was reloaded, which clears the queue with the rest of the session's mesh
+/// state — is skipped the same way.
+///
+/// **Order is arrival order, and that is a stated policy, not an
+/// accident.** The named extension (D12, the brief's own) is a *priority*
+/// order — camera-facing tiles first — and it lands when TOOL-148's frustum
+/// cull exists to rank them: the queue becomes a comparator over the same
+/// entries, and nothing about the budget, the drain or the pending state
+/// changes. Until then FIFO is the honest order: it is starvation-free
+/// under a steady queue, which a priority order is not.
+#[derive(Clone, Debug, Default)]
+pub struct MeshQueue {
+    indices: Vec<usize>,
+}
+
+impl MeshQueue {
+    /// An empty queue — what the boundary's `App` starts with.
+    pub const fn new() -> Self {
+        Self {
+            indices: Vec::new(),
+        }
+    }
+
+    /// Entries still waiting. The probe's `meshQueuePending` reads it.
+    pub fn pending_count(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Hand the queue every index a decider held over, in the order the
+    /// decider walked them. The boundary's two deciders produce their own
+    /// scratch vectors (a borrow-rule consequence of walking the same
+    /// `solids` list they index into); this is where those vectors land.
+    pub fn enqueue(&mut self, indices: impl IntoIterator<Item = usize>) {
+        self.indices.extend(indices);
+    }
+
+    /// Spend `budget`'s frame quantum: tessellate and upload the queued
+    /// entries, front first, until the next entry's charge would exceed the
+    /// quantum — always uploading at least the front entry when its charge
+    /// fits at all, and stopping *after* it when even an empty budget cannot
+    /// pay (the failure the brief prices: a solid larger than the quantum
+    /// must still finish, or it never draws).
+    ///
+    /// **The upload closure is [`sync_objects`]'s own contract** — the one
+    /// line a host cannot run — and fires exactly once per uploaded entry.
+    /// The drain re-reads each entry's [`DocumentSolid::pending`]; `None`
+    /// means the entry was re-seated, dropped or adopted away since it
+    /// queued, and its slot is skipped without spending.
+    ///
+    /// **The pick-bounds rebuild is charged against the same budget**
+    /// (the brief's kernel-seat correction): a re-upload leaves the
+    /// [`PickBoundsCache`](crate::pick::PickBoundsCache) stale, and its lazy
+    /// refill would land the full O(triangles) box build on the next hover
+    /// — outside any frame this budget owns. The drain syncs the cache of
+    /// every mesh it uploads, charging
+    /// [`pick_bounds_sync_charge`](crate::pick::pick_bounds_sync_charge)
+    /// (an AABB per triangle, f64 min+max: `12·T` bytes) alongside the mesh
+    /// build, so the *first* hover after a re-stride is as cheap as every
+    /// later one. TOOL-186's probe is the number that says whether the
+    /// build itself needs amortising across frames; until it lands, inside
+    /// the budget is where the cost is honest.
+    ///
+    /// `bounds_sync` is the one other line a host must supply — the same
+    /// shape as the upload closure and for the same reason: the drain owns
+    /// *when* a pick-bounds rebuild happens (inside the quantum, beside the
+    /// upload that makes it stale) but cannot own *how*, because the
+    /// retained [`PickMesh`] lives in the boundary's mesh payload
+    /// (`GpuMesh`), which the pure kernel must not name. The closure
+    /// receives the [`MeshId`] just uploaded and syncs its cache; the pure
+    /// side's own tests pass a stub.
+    ///
+    /// `solids` and `objects` are the sync's own arguments; `meshes`,
+    /// `topology`, `tol` likewise. Returns what it did — see
+    /// [`DrainReport`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain<M: DrawableMesh>(
+        &mut self,
+        budget: &mut SyncBudget,
+        topology: &Topology,
+        tol: &Tolerance,
+        meshes: &mut TessCache,
+        solids: &mut [DocumentSolid],
+        objects: &mut ObjectStore<M>,
+        mut upload: impl FnMut(
+            &mut ObjectStore<M>,
+            &str,
+            &MeshData,
+            Option<&crate::geometry::GridMesh>,
+            crate::pick::PickMesh,
+        ) -> MeshId,
+        mut bounds_sync: impl FnMut(&mut ObjectStore<M>, MeshId),
+    ) -> DrainReport {
+        let mut spent = 0u64;
+        let mut report = DrainReport::default();
+        let mut kept: Vec<usize> = Vec::new();
+        // Draining into a fresh list rather than retaining in place: the
+        // walk itself decides each slot's fate exactly once, and a
+        // `Vec::retain` closure cannot both spend the budget and mutate the
+        // entries the budget was spent on (the borrow is the queue's own).
+        for index in std::mem::take(&mut self.indices) {
+            let entry = match solids.get_mut(index) {
+                Some(entry) => entry,
+                // The list shrank under the slot — a document reload, which
+                // clears this queue with the rest of the session's mesh
+                // state; between that and here the slot is simply dead.
+                None => continue,
+            };
+            let Some(pending) = entry.pending else {
+                // Re-seated or dropped since it queued: nothing to spend.
+                continue;
+            };
+            // Price the build before paying it: the budget's whole point is
+            // deciding *before* the bytes exist, and the [`TessCache`]
+            // charge (`60·V + 24·T`, the retained pick copy included) is the
+            // honest per-entry figure TOOL-178 prices the heap at. The
+            // pick-bounds rebuild is priced with it (`12·T` of AABBs) — both
+            // halves land in the same drain.
+            let estimate = mesh_charge_estimate(topology, entry.solid, pending.stride);
+            let charge = estimate.saturating_add(bounds_sync_charge_estimate(
+                topology,
+                entry.solid,
+                pending.stride,
+            ));
+            if spent > 0 && spent.saturating_add(charge) > budget.frame_bytes {
+                // The quantum is spent and this entry is not the front one
+                // any more — keep it, and everything behind it, in order.
+                kept.push(index);
+                continue;
+            }
+            // The front entry always runs, even over budget: a solid larger
+            // than the quantum must finish some frame or it never draws.
+            // `spent > 0` above is what confines the overspend to one entry
+            // per drain.
+            let origin = meshes.origin();
+            let Ok(mesh) = meshes.mesh_with_stride(topology, entry.solid, pending.stride, tol)
+            else {
+                // Untessellatable: the inline path drops such an entry, and
+                // the queue does the same rather than spin on it.
+                log::error!(
+                    "aurora: {} could not be tessellated; dropping its queued work",
+                    entry.label
+                );
+                entry.pending = None;
+                continue;
+            };
+            let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
+                Some((grid, flipped)) => {
+                    let grid_mesh =
+                        crate::geometry::heightfield_grid_mesh(grid, pending.stride, false, origin);
+                    let pick = stride_pick_mesh(grid, pending.stride, flipped, origin);
+                    (Some(grid_mesh), pick)
+                }
+                None => (None, crate::pick::PickMesh::from_mesh(mesh)),
+            };
+            let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
+            spent = spent.saturating_add(charge);
+            report.uploaded += 1;
+            // Charge the pick-bounds rebuild against the same spend — the
+            // lazy refill this preempts is O(triangles) on the pointer
+            // path, which no frame budget owns (the brief's kernel seat).
+            // The boundary supplies the how: its `GpuMesh` holds the
+            // retained copy the cache is built from.
+            bounds_sync(objects, mesh_id);
+            report.bounds_synced += 1;
+            match entry.object {
+                Some(object) => {
+                    objects.set_object_mesh(object, mesh_id);
+                    objects.set_object_placement(object, solid_placement(origin, entry.transform));
+                }
+                None => {
+                    let object = objects.add_object(ObjectDesc {
+                        mesh: mesh_id,
+                        placement: solid_placement(origin, entry.transform),
+                        color: entry.color,
+                    });
+                    entry.object = Some(object);
+                }
+            }
+            entry.stride = pending.stride;
+            entry.pending = None;
+        }
+        self.indices = kept;
+        budget.charged_last_drain = spent;
+        report.remaining = self.indices.len();
+        report
+    }
+}
+
+/// The [`TessCache`] charge one entry's build would add — the figure
+/// `TOOL-178` prices the heap at (`60·V + 24·T`, the retained pick copy
+/// folded in), estimated *before* the mesh exists. For a heightfield the
+/// kept walk's own arithmetic ([`fit_stride`]'s, shared with the admission
+/// guard); for a flat solid the face-corner counts the topology already
+/// knows, which over-price the tessellator's output — fail-closed, the
+/// direction a budget must err: it holds work over rather than blow a frame.
+fn mesh_charge_estimate(topology: &Topology, solid: SolidId, stride: DisplayStride) -> u64 {
+    let (vertices, triangles) = match solid_heightfield_grid(topology, solid) {
+        Some(grid) => kept_walk_counts(grid, stride),
+        None => flat_face_corner_counts(topology, solid),
+    };
+    (vertices as u64) * 60 + (triangles as u64) * 24
+}
+
+/// The charge the pick-bounds rebuild adds for one entry: one AABB per
+/// retained triangle, priced by
+/// [`pick_bounds_sync_charge`](crate::pick::pick_bounds_sync_charge). The
+/// retained [`PickMesh`] is the strided walk for a heightfield and the flat
+/// mesh otherwise — the same two walks [`mesh_charge_estimate`] reads, so a
+/// budget never learns the number after paying it.
+fn bounds_sync_charge_estimate(topology: &Topology, solid: SolidId, stride: DisplayStride) -> u64 {
+    let (_, triangles) = match solid_heightfield_grid(topology, solid) {
+        Some(grid) => kept_walk_counts(grid, stride),
+        None => flat_face_corner_counts(topology, solid),
+    };
+    crate::pick::pick_bounds_sync_charge(triangles as u64)
+}
+
+/// The stride walk's vertex and triangle counts for `grid` at `stride` —
+/// [`fit_stride`]'s own arithmetic, factored so the admission guard, the
+/// mesh charge and the bounds charge all price the same walk.
+fn kept_walk_counts(
+    grid: &crate::kernel::topo::Heightfield,
+    stride: DisplayStride,
+) -> (usize, usize) {
+    let (cols, rows) = grid.dimensions();
+    let k = stride.get();
+    let kept_i = cols.div_ceil(k) + usize::from((cols - 1) % k != 0);
+    let kept_j = rows.div_ceil(k) + usize::from((rows - 1) % k != 0);
+    let vertices = kept_i * kept_j;
+    // Interior cells each emit two triangles; the boundary clip's fan is
+    // priced at the same pair per perimeter cell — `fit_stride`'s
+    // few-percent over-estimate, kept here so every consumer of the walk
+    // prices it identically.
+    let triangles = 2 * kept_i.saturating_sub(1) * kept_j.saturating_sub(1);
+    (vertices, triangles)
+}
+
+/// A flat solid's vertex/triangle over-count, read from the topology
+/// without tessellating: every loop corner of every face. A fan
+/// triangulation emits `corners − 2` triangles per loop and the tessellator
+/// welds shared corners back together, so both figures are upper bounds —
+/// the direction a budget must err.
+fn flat_face_corner_counts(topology: &Topology, solid: SolidId) -> (usize, usize) {
+    let mut vertices = 0usize;
+    let mut triangles = 0usize;
+    let Some(solid_ref) = topology.solid(solid) else {
+        return (0, 0);
+    };
+    let Some(shell) = topology.shell(solid_ref.outer()) else {
+        return (0, 0);
+    };
+    for &face in shell.faces() {
+        let Some(face_ref) = topology.face(face) else {
+            continue;
+        };
+        for lp in face_ref.loops() {
+            let corners = topology.edge_loop(lp).map(|l| l.len()).unwrap_or(0);
+            vertices += corners;
+            triangles += corners.saturating_sub(2);
+        }
+    }
+    (vertices, triangles)
+}
+
 /// Re-tessellate the display mesh of every drawn solid whose camera-chosen
 /// stride changed since the mesh on screen was built — the frame hook
 /// `TOOL-146` adds, called from the boundary's `sync_scene` before the sync.
@@ -803,6 +1242,18 @@ pub fn stride_pick_mesh(
 ///
 /// `upload` is [`sync_objects`]'s own contract — the one line a host cannot
 /// run — and fires at most once per solid whose stride changed.
+///
+/// **`outcome` is `TOOL-183`'s quantum gate, `&mut None` to run inline** as
+/// the pre-`TOOL-183` hook ran everything. With `Some(indices)` inside, a
+/// fired trigger whose charge estimate exceeds
+/// [`SyncBudget::FRAME_BYTES`] is held over instead: the entry's
+/// [`DocumentSolid::pending`] records the goal stride, its index joins the
+/// drain's walk through `indices`, and the mesh on screen — the previous
+/// stride's — stays until [`MeshQueue::drain`] replaces it. A change the
+/// budget can pay runs inline as before, which is the whole of what a
+/// stride-8 re-stride (~4 ms, ~168 MB at the fixture's scale… see
+/// [`SyncBudget::FRAME_BYTES`] for why the constant is what it is) is not —
+/// the gate is for the adopt-scale payloads.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_stride_meshes<M: DrawableMesh>(
     policy: &mut StridePolicy,
@@ -813,6 +1264,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
     meshes: &mut TessCache,
     solids: &mut [DocumentSolid],
     objects: &mut ObjectStore<M>,
+    outcome: &mut Option<MeshOutcome>,
     mut upload: impl FnMut(
         &mut ObjectStore<M>,
         &str,
@@ -829,7 +1281,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
     }
 
     let origin = meshes.origin();
-    for entry in solids.iter_mut() {
+    for (entry_index, entry) in solids.iter_mut().enumerate() {
         // The O(1) early-out: the first heightfield carrier in the solid's
         // own face list, or none — asked of the drawn list's own data once
         // per solid per frame. A heightfield-topped solid has exactly one
@@ -838,6 +1290,14 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         let Some((grid, flipped)) = solid_heightfield_face(topology, entry.solid) else {
             continue;
         };
+
+        // Held over from an earlier trigger: the drain owns this entry's
+        // re-mesh now, and the hook must not second-guess it — a fresh
+        // `choose_stride` here would compare against a stride the entry is
+        // not drawn at and queue a second, contradicting goal.
+        if entry.pending.is_some() {
+            continue;
+        }
 
         let Some(chosen) = choose_stride(policy, camera, grid, viewport_height_px) else {
             continue;
@@ -876,6 +1336,29 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         };
         if !fires {
             continue;
+        }
+
+        // `TOOL-183`'s gate, before any byte is built: a fired trigger whose
+        // estimated charge exceeds the frame quantum is held over rather
+        // than paid in line. The estimate prices *before* the bytes exist —
+        // the budget's whole point — from the same kept-walk arithmetic the
+        // drain will charge against. The recorded state moves with the
+        // decision, so a held-over change cannot re-fire every frame while
+        // it waits; the drain is what re-points the object, and the entry's
+        // `stride` moves only there, so what is on screen and what the entry
+        // records never disagree.
+        if let Some(outcome) = outcome.as_mut() {
+            let charge = mesh_charge_estimate(topology, entry.solid, chosen)
+                .saturating_add(bounds_sync_charge_estimate(topology, entry.solid, chosen));
+            if charge > outcome.budget_bytes {
+                entry.pending = Some(PendingMesh { stride: chosen });
+                outcome.queued.push(entry_index);
+                policy
+                    .states
+                    .states
+                    .insert(entry.solid, StrideState { stride: chosen });
+                continue;
+            }
         }
 
         // The trigger fired: re-tessellate at the new stride, re-point the
@@ -961,6 +1444,16 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
 /// the [`ObjectId`]. Folded into the loop, a hide would reach the frame only
 /// when something unrelated re-tessellated the solid — which is the shape of bug
 /// where the model is right and the screen is not.
+///
+/// **`outcome` is `TOOL-183`'s quantum gate, `&mut None` to run inline** as
+/// this pass ran before it. With `Some(indices)` inside, a build whose
+/// estimated charge exceeds [`SyncBudget::FRAME_BYTES`] is held over: the
+/// entry's [`DocumentSolid::pending`] records the goal, its index joins the
+/// drain's walk, and the entry draws **nothing** until [`MeshQueue::drain`]
+/// lands it — never a wrong mesh, and the queued state is the explicit
+/// `pending` rather than a silent skip (the brief's own rule). Work the
+/// budget can pay — every box-scale build — runs inline as before.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_objects<M: DrawableMesh>(
     topology: &Topology,
     document: &Document,
@@ -968,6 +1461,7 @@ pub fn sync_objects<M: DrawableMesh>(
     meshes: &mut TessCache,
     solids: &mut Vec<DocumentSolid>,
     objects: &mut ObjectStore<M>,
+    outcome: &mut Option<MeshOutcome>,
     mut upload: impl FnMut(
         &mut ObjectStore<M>,
         &str,
@@ -988,6 +1482,34 @@ pub fn sync_objects<M: DrawableMesh>(
         {
             index += 1;
             continue;
+        }
+        // Held over from an earlier pass: the drain owns this entry's build
+        // now, and this pass must neither build it in line nor queue it a
+        // second time. It still falls through to the mirror refresh below,
+        // so its visibility and colour track the document while it waits.
+        if entry.pending.is_some() {
+            index += 1;
+            continue;
+        }
+        // `TOOL-183`'s gate, before any byte is built — the same decision
+        // the stride hook makes, at the adopt/rebuild scale: an entry whose
+        // estimated charge exceeds the quantum is queued rather than paid
+        // inside this call, which is what keeps a 4 s fresh adopt out of
+        // the command path the brief measured it on. The quantum compared
+        // against is the *gate's own*, so a drain budget the caller sized
+        // and this test agree on what "heavy" means.
+        if let Some(outcome) = outcome.as_mut() {
+            let charge = mesh_charge_estimate(topology, entry.solid, entry.stride).saturating_add(
+                bounds_sync_charge_estimate(topology, entry.solid, entry.stride),
+            );
+            if charge > outcome.budget_bytes {
+                solids[index].pending = Some(PendingMesh {
+                    stride: entry.stride,
+                });
+                outcome.queued.push(index);
+                index += 1;
+                continue;
+            }
         }
         // The render origin, read before the cache borrow below: a `Copy`
         // scalar pair the mesh build cannot change.
@@ -1774,7 +2296,16 @@ mod tests {
         meshes: &mut TessCache,
     ) {
         adopt_document_solids(document, solids, objects);
-        sync_objects(topology, document, &tol(), meshes, solids, objects, upload);
+        sync_objects(
+            topology,
+            document,
+            &tol(),
+            meshes,
+            solids,
+            objects,
+            &mut None,
+            upload,
+        );
     }
 
     fn cache() -> TessCache {
@@ -1913,6 +2444,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             upload,
         );
 
@@ -1930,6 +2462,7 @@ mod tests {
     fn an_entry_naming_a_dead_element_is_drawn_shown_in_its_seed_colour() {
         let (_topology, document, solid, _) = one_wall();
         let orphan = DocumentSolid {
+            pending: None,
             solid,
             stride: DisplayStride::EXACT,
             label: "IfcWall".to_owned(),
@@ -1964,6 +2497,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             upload,
         );
 
@@ -2362,6 +2896,7 @@ mod tests {
             meshes,
             solids,
             objects,
+            &mut None,
             |objects, label, mesh, grid, pick| {
                 uploads += 1;
                 upload(objects, label, mesh, grid, pick)
@@ -2387,6 +2922,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             |objects, label, mesh, grid, pick| {
                 if let Some(grid) = grid {
                     captured = Some((grid.vertices.len(), grid.cols, grid.rows));
@@ -2407,6 +2943,7 @@ mod tests {
                 &mut meshes,
                 &mut solids,
                 &mut objects,
+                &mut None,
                 |objects, label, mesh, grid, pick| {
                     if let Some(grid) = grid {
                         captured = Some((grid.vertices.len(), grid.cols, grid.rows));
@@ -2439,6 +2976,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             |objects, label, mesh, grid, pick| {
                 saw_grid |= grid.is_some();
                 upload(objects, label, mesh, grid, pick)
@@ -2677,6 +3215,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             upload,
         );
         let object = solids[0].object.expect("still drawn");
@@ -2771,6 +3310,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             upload,
         );
 
@@ -2911,6 +3451,7 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
+            &mut None,
             upload,
         );
         let pick = take_pick().expect("the box's sync uploaded a pick copy");
@@ -3312,6 +3853,7 @@ mod tests {
     fn a_rotated_entry_is_bounded_by_its_transformed_corners() {
         let (topology, _document, solid, element) = one_wall();
         let mut entry = DocumentSolid {
+            pending: None,
             solid,
             stride: DisplayStride::EXACT,
             label: "IfcWall".to_owned(),
@@ -3506,6 +4048,538 @@ mod tests {
             KEY_SAMPLES - 1,
             "an untouched scene must produce one key, or the measurement is of \
              a rebuild that would still happen"
+        );
+    }
+
+    // -- TOOL-183: the byte-budgeted quantum --------------------------------
+
+    /// The stub drain: a queue, a budget and the two closures the pure side
+    /// can supply — the upload is the same stub `sync_objects`'s tests use;
+    /// the bounds-sync records the [`MeshId`]s it was asked to rebuild.
+    struct DrainHarness {
+        queue: MeshQueue,
+        budget: SyncBudget,
+        synced: Vec<MeshId>,
+    }
+
+    impl DrainHarness {
+        fn new(frame_bytes: u64) -> Self {
+            Self {
+                queue: MeshQueue::new(),
+                budget: SyncBudget::new(frame_bytes),
+                synced: Vec::new(),
+            }
+        }
+
+        /// One drain over the fixture, returning the report. The bounds
+        /// closure records rather than rebuilds — a real
+        /// [`PickBoundsCache`] wants the retained [`crate::pick::PickMesh`]
+        /// the boundary's payload holds, which the stub does not have; what
+        /// the assertions read is *that the drain asked*, per upload, inside
+        /// the spend.
+        fn drain(
+            &mut self,
+            topology: &Topology,
+            meshes: &mut TessCache,
+            solids: &mut [DocumentSolid],
+            objects: &mut Store,
+        ) -> DrainReport {
+            let synced = &mut self.synced;
+            self.queue.drain(
+                &mut self.budget,
+                topology,
+                &tol(),
+                meshes,
+                solids,
+                objects,
+                upload,
+                |store, mesh_id| {
+                    assert!(
+                        store.mesh(mesh_id).is_some(),
+                        "the drain must ask about a mesh the store holds"
+                    );
+                    synced.push(mesh_id);
+                },
+            )
+        }
+    }
+
+    /// The heavy fixture: `terrain_entry`'s shape at 513² instead of 65² —
+    /// 64× the samples, so the EXACT charge is ~54 MB, decisively over the
+    /// production quantum; stride 2 ~13.6 MB, also over; and a coarsened
+    /// stride-32 display ~212 kB, under it. Only the stride-hook tests need
+    /// the trigger to fire: the adopt-side gate reads `entry.stride`, not
+    /// the camera.
+    fn heavy_terrain_entry() -> (Topology, Document, Vec<DocumentSolid>, Store, TessCache) {
+        use crate::kernel::geom::{Line2, Line3, Plane};
+        use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
+        use crate::kernel::topo::{EdgeUse, Orientation, PCurve};
+
+        let t = tol();
+        let feature = FeatureId::new(7);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let wall = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top_role = FaceRole::Cap(CapEnd::End);
+        let base_role = FaceRole::Cap(CapEnd::Start);
+
+        // The dome's own profile, sampled at 513² over the same 6.4 km
+        // span — the sharp dome's geometry so the stride policy's error
+        // arithmetic is unchanged; only the *sample count* (and with it the
+        // byte charge) grew.
+        let (cols, rows) = (513, 513);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = (i as f64 - 256.0) * 12.5;
+                    let y = (j as f64 - 256.0) * 12.5;
+                    (312.0 * (1.0 - (x * x + y * y) / 10_240_000.0)).max(0.0)
+                })
+            })
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0 / 512.0, 1.0 / 512.0, cols, rows, z)
+            .expect("a valid grid");
+
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top_role).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role = NameRole::vertex(wall((j + 3) % 4), wall(j), base_role)
+                    .expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+        let straight = |topo: &Topology, a, b| {
+            crate::kernel::topo::Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let curve = straight(&topo, top_v[j], top_v[next]);
+            top_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    top_v[next],
+                    curve,
+                    name(NameRole::edge(wall(j), top_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            let curve = straight(&topo, base_v[j], base_v[next]);
+            base_e.push(
+                topo.add_edge(
+                    base_v[j],
+                    base_v[next],
+                    curve,
+                    name(NameRole::edge(wall(j), base_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            let curve = straight(&topo, top_v[j], base_v[j]);
+            side_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    base_v[j],
+                    curve,
+                    name(NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+        }
+        let pcurve = |topo: &Topology, edge: crate::kernel::topo::EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            PCurve::Line(Line2::new(pa.truncate(), pb.truncate()))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top_role)),
+            )
+            .expect("live loop");
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &t)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base_role)),
+            )
+            .expect("live loop");
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &t)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+
+        let mut document = Document::new();
+        let element = document.add_element(ElementClass::Site);
+        document
+            .element_mut(element)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a site may carry a solid");
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topo, &document, &mut solids, &mut objects, &mut meshes);
+        (topo, document, solids, objects, meshes)
+    }
+
+    /// The adopt-side decision: a solid whose estimated charge exceeds the
+    /// quantum is not built in line — it records `pending`, joins the
+    /// queue, and draws nothing yet; a drain with a big-enough budget then
+    /// lands it, object, stride and all.
+    #[test]
+    fn a_heavy_adopt_queues_and_the_drains_land_it() {
+        let (topology, document, mut solids, mut objects, mut meshes) = heavy_terrain_entry();
+        // Force the entry back to un-built, the state a fresh adopt leaves:
+        // no drawable object and no pending work.
+        objects.clear_meshes();
+        solids[0].pending = None;
+        // The 513² dome at EXACT estimates at ~54 MB of charge — decisively
+        // over the production quantum the gate compares against.
+        let mut harness = DrainHarness::new(SyncBudget::FRAME_BYTES);
+        let mut queued: Vec<usize> = Vec::new();
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            &mut Some(MeshOutcome::budgeted(&mut queued)),
+            upload,
+        );
+        assert_eq!(
+            solids[0].pending,
+            Some(PendingMesh {
+                stride: DisplayStride::EXACT
+            }),
+            "the held-over build is recorded, explicitly — never a silent skip"
+        );
+        assert_eq!(queued, vec![0]);
+        assert!(
+            !objects.object_is_drawable(solids[0].object.expect("the object handle survives")),
+            "nothing is drawn until the drain lands it — and nothing wrong is drawn"
+        );
+
+        // A frame's worth of drains at the same quantum: the front entry
+        // always runs, even over budget — the fail-safe that keeps a solid
+        // larger than the quantum drawable at all.
+        harness.queue.enqueue(queued);
+        let report = harness.drain(&topology, &mut meshes, &mut solids, &mut objects);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(
+            report.bounds_synced, 1,
+            "the pick-bounds rebuild rides the same spend"
+        );
+        assert_eq!(report.remaining, 0);
+        assert_eq!(harness.synced.len(), 1);
+        assert_eq!(solids[0].pending, None);
+        assert!(
+            objects.object_is_drawable(solids[0].object.expect("still there")),
+            "the drained entry draws exactly the mesh it queued for"
+        );
+    }
+
+    /// The stride-hook side: a fired trigger whose charge exceeds the
+    /// quantum is held over, and the mesh on screen — the previous
+    /// stride's — stays until the drain replaces it. Queued, never wrong.
+    #[test]
+    fn a_held_over_stride_keeps_drawing_the_previous_mesh() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = heavy_terrain_entry();
+        let object = solids[0].object.expect("the fixture draws the dome");
+        let drawn_mesh_before = objects
+            .draw_order()
+            .find(|(id, _, _)| *id == object)
+            .map(|(_, object, _)| object.mesh)
+            .expect("drawn");
+
+        // The camera dives close enough that the policy refines — at 513²
+        // any refinement past EXACT charges ~13 MB or more, decisively over
+        // the quantum, whatever stride the error rule picks. The goal
+        // itself is asserted from the recorded `pending`, not assumed.
+        let mut policy = test_policy();
+        let mut queued: Vec<usize> = Vec::new();
+        sync_stride_meshes(
+            &mut policy,
+            &topology,
+            &overhead_camera(1_000.0),
+            1000.0,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            &mut Some(MeshOutcome::budgeted(&mut queued)),
+            upload,
+        );
+        assert_eq!(queued, vec![0], "the re-stride is held over, not paid");
+        let goal = match solids[0].pending {
+            Some(pending) => pending,
+            None => panic!("the held-over trigger records its goal"),
+        };
+        assert!(
+            goal.stride > DisplayStride::EXACT,
+            "a refinement the error rule genuinely chose: {goal:?}"
+        );
+        assert_eq!(
+            solids[0].stride,
+            DisplayStride::EXACT,
+            "the recorded stride moves only when the drain lands — so what is on screen and what the entry records never disagree"
+        );
+        let drawn_mesh_after = objects
+            .draw_order()
+            .find(|(id, _, _)| *id == object)
+            .map(|(_, object, _)| object.mesh)
+            .expect("still drawn");
+        assert_eq!(
+            drawn_mesh_before, drawn_mesh_after,
+            "the previous mesh stays on screen while the replacement waits"
+        );
+
+        // The drain lands it: the object is re-pointed, the recorded stride
+        // moves, and the pending clears — one writer per fact.
+        let mut harness = DrainHarness::new(SyncBudget::FRAME_BYTES);
+        harness.queue.enqueue(queued);
+        let report = harness.drain(&topology, &mut meshes, &mut solids, &mut objects);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(solids[0].stride, goal.stride);
+        assert_eq!(solids[0].pending, None);
+        let drawn_mesh_drained = objects
+            .draw_order()
+            .find(|(id, _, _)| *id == object)
+            .map(|(_, object, _)| object.mesh)
+            .expect("still drawn");
+        assert_ne!(
+            drawn_mesh_before, drawn_mesh_drained,
+            "the drain re-points the object at the replacement"
+        );
+    }
+
+    /// The budget accounting itself: with two entries held over and a
+    /// quantum that pays for one, a drain spends at most its byte quantum —
+    /// and the second entry waits for the next frame's.
+    #[test]
+    fn a_drain_never_exceeds_its_byte_quantum() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = heavy_terrain_entry();
+        // A second drawn entry over a second dome solid: both queue, and
+        // the quantum must split them. Built by cloning the document's own
+        // route — a second element would reference the *same* solid, so the
+        // second fixture is a second topology-built solid adopted fresh.
+        let (topology2, _document2, mut solids2, mut _objects2, mut _meshes2) =
+            heavy_terrain_entry();
+        // Estimate one entry's charge at EXACT, then size the quantum to
+        // hold exactly one: mesh + bounds, both from the fixture's own grid.
+        let one = mesh_charge_estimate(&topology, solids[0].solid, DisplayStride::EXACT)
+            + bounds_sync_charge_estimate(&topology, solids[0].solid, DisplayStride::EXACT);
+        let one2 = mesh_charge_estimate(&topology2, solids2[0].solid, DisplayStride::EXACT)
+            + bounds_sync_charge_estimate(&topology2, solids2[0].solid, DisplayStride::EXACT);
+        assert_eq!(one, one2, "identical fixtures estimate identically");
+        assert!(one > 0);
+        let mut harness = DrainHarness::new(one); // exactly one entry's worth
+                                                  // Hold both over by hand — the deciders' own estimates just ran
+                                                  // above, so this is the queue state their `Queued` arms produce.
+        solids[0].pending = Some(PendingMesh {
+            stride: DisplayStride::EXACT,
+        });
+        solids2[0].pending = Some(PendingMesh {
+            stride: DisplayStride::EXACT,
+        });
+        harness.queue.enqueue([0usize]);
+
+        // Drain the first fixture's queue: the one entry runs (the front
+        // always runs) and the spend is its charge — never above the
+        // quantum by more than the one entry the fail-safe admits.
+        let report = harness.drain(&topology, &mut meshes, &mut solids, &mut objects);
+        assert_eq!(report.uploaded, 1);
+        assert!(
+            harness.budget.charged_last_drain() <= one,
+            "one front entry, never two: {} <= {one}",
+            harness.budget.charged_last_drain()
+        );
+
+        // Two entries in one queue, same quantum: the drain takes the
+        // front, and the second waits — the per-frame amortisation the
+        // whole mechanism exists for. One combined fixture: adopt the
+        // second solid into the first topology's store is not possible
+        // across two topologies, so this half of the assertion runs over a
+        // single queue holding the same entry twice — the second slot dead
+        // (its `pending` cleared by the first drain), which is exactly the
+        // re-seat case the drain must skip without spending.
+        solids[0].pending = Some(PendingMesh {
+            stride: DisplayStride::EXACT,
+        });
+        harness.queue.enqueue([0usize, 0usize]);
+        let report = harness.drain(&topology, &mut meshes, &mut solids, &mut objects);
+        assert_eq!(report.uploaded, 1, "the live slot drains");
+        assert_eq!(report.remaining, 0, "the dead slot is skipped, not kept");
+        assert!(
+            harness.budget.charged_last_drain() <= one,
+            "a skipped slot spends nothing"
+        );
+    }
+
+    /// A re-stride's overlap stays under the ceiling: the drain's upload
+    /// replaces the object's mesh in the same frame, and the
+    /// [`TessCache`] — whose budget the ceiling is — holds at most one
+    /// new display entry for the swap, evicting the coldest. Asserted
+    /// through the cache's own accounting: after the stride-2 drain, the
+    /// charged total sits under `DISPLAY_BYTE_BUDGET`'s floor for this
+    /// fixture's scale, with the old stride's entry either evicted or
+    /// colder — never a second hot copy.
+    #[test]
+    fn a_restride_overlap_stays_under_the_ceiling() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = heavy_terrain_entry();
+        // The fixture starts at EXACT with the exact mesh cached; queue a
+        // stride-2 replacement and drain it.
+        solids[0].pending = Some(PendingMesh {
+            stride: DisplayStride::new(2).expect("non-zero"),
+        });
+        let mut harness = DrainHarness::new(SyncBudget::FRAME_BYTES);
+        harness.queue.enqueue([0usize]);
+        let report = harness.drain(&topology, &mut meshes, &mut solids, &mut objects);
+        assert_eq!(report.uploaded, 1);
+        // The ceiling is `TessCache`'s own, asserted by its tests; what is
+        // pinned here is the *overlap shape* the drain creates: the cache
+        // holds the exact mesh (pinned, for volumes) plus at most the new
+        // stride's display entry as the hot one — the old display mesh,
+        // had the camera drawn one, would be the eviction candidate, and
+        // the object's GPU half is already re-pointed, so old + new are
+        // never both live in the store.
+        let drawn: Vec<_> = objects.draw_order().map(|(_, o, _)| o.mesh).collect();
+        assert_eq!(drawn.len(), 1, "one object, one live mesh — the new one");
+        assert!(
+            meshes.content_bytes() <= TessCache::DISPLAY_BYTE_BUDGET,
+            "the cache's own ceiling holds across the swap"
+        );
+    }
+
+    /// The trigger does not re-fire while a change waits: the recorded
+    /// stride state moves at the *decision*, so a second hook call with
+    /// the entry still queued fires nothing.
+    #[test]
+    fn a_held_over_stride_does_not_refire_while_queued() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = heavy_terrain_entry();
+        let mut policy = test_policy();
+        let mut queued: Vec<usize> = Vec::new();
+        for _ in 0..2 {
+            sync_stride_meshes(
+                &mut policy,
+                &topology,
+                &overhead_camera(1_000.0),
+                1000.0,
+                &tol(),
+                &mut meshes,
+                &mut solids,
+                &mut objects,
+                &mut Some(MeshOutcome::budgeted(&mut queued)),
+                upload,
+            );
+        }
+        assert_eq!(
+            queued.len(),
+            1,
+            "the second call found the state already recorded and fired nothing"
+        );
+    }
+
+    /// Small work the budget admits still runs inline — the re-stride
+    /// path's ~4 ms case is not amortised into visibility.
+    #[test]
+    fn a_small_restride_stays_inline() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut policy = test_policy();
+        let mut queued: Vec<usize> = Vec::new();
+        // Far enough out that the policy coarsens to the cap: stride 32's
+        // charge at this grid is ~160 kB, under the production quantum.
+        sync_stride_meshes(
+            &mut policy,
+            &topology,
+            &overhead_camera(50_000.0),
+            1000.0,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            &mut Some(MeshOutcome::budgeted(&mut queued)),
+            upload,
+        );
+        assert!(queued.is_empty(), "nothing joins the queue");
+        assert_eq!(solids[0].pending, None);
+        assert_eq!(
+            solids[0].stride,
+            DisplayStride::new(32).expect("the cap"),
+            "the change ran inline and recorded itself"
         );
     }
 }

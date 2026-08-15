@@ -322,6 +322,20 @@ pub(super) struct App {
     /// derivation lives in the document's list, and this is only the view's
     /// current read of it.
     pub(super) clip_view: super::section_view::ClipView,
+    /// The amortised mesh-work queue (`TOOL-183`): the entries the stride
+    /// hook and the adoption sync held over because their build's charge
+    /// estimate exceeds the frame's byte quantum. Drained per sync — one
+    /// quantum's worth per frame — so a band change or a fresh adopt never
+    /// pays its whole tessellate+upload inside one frame. Session state:
+    /// the queue holds display work, not document facts, and a document
+    /// load clears it with the rest of the mesh state.
+    pub(super) mesh_queue: aurora::geometry::draw::MeshQueue,
+    /// The byte quantum the queue drains against (`TOOL-183`) — held, not
+    /// recreated per frame, because the budget is also the probe's record
+    /// of what the last drain spent. See
+    /// [`aurora::geometry::draw::SyncBudget::FRAME_BYTES`] for the constant
+    /// and its evidence.
+    pub(super) sync_budget: aurora::geometry::draw::SyncBudget,
 }
 
 #[wasm_bindgen]
@@ -401,6 +415,8 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             perf: super::perf::PerfProbe::new(),
             stride_policy: aurora::geometry::draw::StridePolicy::default(),
             clip_view: super::section_view::ClipView::new(),
+            mesh_queue: aurora::geometry::draw::MeshQueue::new(),
+            sync_budget: aurora::geometry::draw::SyncBudget::default(),
         })),
     })
 }
@@ -482,6 +498,12 @@ impl App {
         // was recorded against can name another solid's grid — the same
         // correctness argument as the two clears above, one cache over.
         self.stride_policy.reset_strides();
+        // And the queued mesh work goes with them (`TOOL-183`): every queued
+        // index names a slot in `solids` and a solid the restore may have
+        // re-seated, so draining across it would build work for a document
+        // that no longer asks for it. The adoption below re-queues whatever
+        // the restored document genuinely references.
+        self.mesh_queue = aurora::geometry::draw::MeshQueue::new();
         // Idempotent, and recomputes the drawn set from whatever the restored
         // document references — which is exactly what a restore leaves behind.
         self.adopt_document_solids();

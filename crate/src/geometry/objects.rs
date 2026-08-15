@@ -449,6 +449,18 @@ impl<M> ObjectStore<M> {
         self.pick_bounds.get(mesh.0)
     }
 
+    /// The mesh `mesh` names, or `None` if the handle is dead.
+    ///
+    /// The one read the store did not already expose, added for `TOOL-183`'s
+    /// drain: the boundary's pick-bounds rebuild needs the retained
+    /// [`PickMesh`](crate::pick::PickMesh) the upload kept, and that lives
+    /// in the payload (`GpuMesh::pick`) — behind the same handle the cache
+    /// is keyed by. Deliberately not used by the draw walks, which read
+    /// through [`ObjectStore::draw_order`]'s filter instead.
+    pub fn mesh(&self, mesh: MeshId) -> Option<&M> {
+        self.meshes.get(mesh.0)
+    }
+
     /// Drop every mesh, leaving the objects — and therefore every [`ObjectId`]
     /// already handed out — alone.
     ///
