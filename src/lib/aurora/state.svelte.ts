@@ -25,6 +25,7 @@ import type {
   ObjectSummary,
   PointerReadout,
   PromptState,
+  RecipeSummary,
 } from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
 // above they are needed as *values*: `PromptKey.Escape` is what `commandKey`
@@ -1628,6 +1629,39 @@ export class AuroraState {
    */
   setObjectColor(id: ObjectHandle, color: Uint8Array | null): void {
     if (this.#aurora?.setObjectColor(id, color)) this.#afterModelChange();
+  }
+
+  /**
+   * The recipe one panel row's element carries, or `null` when it is
+   * authored — the answer the ObjectPanel's parametric form is built from
+   * (TOOL-155).
+   *
+   * A pull, exactly as `recipeOf` is on the core: the panel asks when a row
+   * is selected, and `null` and a summary are equally answers. `null` is
+   * "authored, so there is nothing to edit" — the form renders only for a
+   * derived element, and the panel never invents one. The summary's fields
+   * are the recipe's own (`op`, `sweep`, `profile`), so a second recipe
+   * variant arrives with a new `op` and a form here, not a redesign.
+   */
+  recipeOf(id: ObjectHandle): RecipeSummary | null {
+    return this.#aurora?.recipeOf(id) ?? null;
+  }
+
+  /**
+   * Set one parameter of a derived element's recipe — today the sweep's z,
+   * which is a parametric box's height — rebuilding the solid under the same
+   * element as exactly one undo record (TOOL-155).
+   *
+   * A parametric edit **is** a model edit, so the answer is acted on exactly
+   * as `setObjectName`'s is: `true` means the core took an undo record and
+   * everything a model change can alter is re-read — the panel's own fields,
+   * the viewport, the dirty flag, the autosave clock. `false` — a stale
+   * handle, an authored element, or the rebuild's own refusal — re-reads
+   * nothing, because the element is exactly as it was (`7.3`'s guarantee:
+   * the old recipe is restored byte-for-byte, and nothing is recorded).
+   */
+  setRecipeParam(id: ObjectHandle, z: number): void {
+    if (this.#aurora?.setRecipeParam(id, z)) this.#afterModelChange();
   }
 
   /**

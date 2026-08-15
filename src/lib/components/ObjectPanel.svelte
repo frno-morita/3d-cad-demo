@@ -4,6 +4,7 @@
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
   import { Separator } from "$lib/components/ui/separator";
+  import type { RecipeSummary } from "../../../pkg/aurora.js";
 
   // -------------------------------------------------------------------------
   // This panel reads the document; it does not create geometry (`2.13`)
@@ -92,6 +93,92 @@
 
   function cancelRename() {
     editingKey = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // The parametric form (TOOL-155)
+  //
+  // A derived element's recipe, edited one parameter at a time — the second
+  // half of the panel's edit-in-place precedent (`2.8`'s rename). The recipe
+  // is the model's own record of *what re-sweeps this element*, so the form
+  // is built from `aurora.recipeOf` and nothing else: a second list of "the
+  // box's parameters" would drift from the recipe the moment a second recipe
+  // variant arrived, which is exactly the free-text re-mint the row's brief
+  // forbids. What crosses is the recipe's fields; what this side adds is the
+  // edit gesture — a number field per named parameter, committed as one undo
+  // record.
+  //
+  // Which row's form is open, and the height in its field. A *key*, for
+  // `editingKey`'s reason — a handle compares by identity, and the recipe is
+  // re-read from the core on every refresh, so nothing here is a second copy
+  // of it for longer than one edit.
+  // -------------------------------------------------------------------------
+
+  let recipeKey = $state<string | null>(null);
+  let draftHeight = $state("");
+  let heightField = $state<HTMLInputElement | null>(null);
+
+  // Focus and select the field the moment it exists, for the rename field's
+  // reason: a parametric edit is typeable without a second click.
+  $effect(() => {
+    heightField?.focus();
+    heightField?.select();
+  });
+
+  /** The recipe the selected row's element carries, or `null` when it is
+   *  authored — the answer the whole form is built from. */
+  function recipeOfSelected(object: ObjectEntry): RecipeSummary | null {
+    return aurora.recipeOf(object.id);
+  }
+
+  function startRecipeEdit(object: ObjectEntry) {
+    const recipe = recipeOfSelected(object);
+    if (recipe === null) return;
+    recipeKey = objectKey(object.id);
+    // The sweep's z is the box's height, in metres — the core's own storage
+    // unit, exactly as `ObjectEntry.detail` reads extents. One parameter
+    // today; a second recipe variant adds a field, not a redesign.
+    draftHeight = String(recipe.sweep[2]);
+    // One editor at a time, and not beside a rename: the field replaces the
+    // row it belongs to, so a rename field left open under it would be
+    // hanging off a row that is no longer on screen.
+    editingKey = null;
+    paletteKey = null;
+  }
+
+  // Commit and cancel are both guarded on the row still being the one under
+  // edit, for the rename field's reason: `blur` fires when the field is taken
+  // away by anything at all, and a second commit must not resurrect a field
+  // the first one closed.
+  function commitRecipeEdit(object: ObjectEntry) {
+    if (recipeKey !== objectKey(object.id)) return;
+    recipeKey = null;
+    const height = Number(draftHeight);
+    // A finite number is the only value worth committing: the core refuses
+    // a non-finite one anyway, and a field holding text that is not a number
+    // is not an edit. The core's own refusal — the rebuild's — is reported
+    // there and answered `false`, which re-reads nothing because the element
+    // is exactly as it was.
+    if (Number.isFinite(height)) {
+      aurora.setRecipeParam(object.id, height);
+    }
+  }
+
+  function cancelRecipeEdit() {
+    recipeKey = null;
+  }
+
+  function onRecipeKey(event: KeyboardEvent, object: ObjectEntry) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitRecipeEdit(object);
+    } else if (event.key === "Escape") {
+      // Kept off the shell's Escape, for the rename field's reason: while
+      // the caret is in a text field this key means "abandon what I am
+      // typing" and nothing else.
+      event.preventDefault();
+      cancelRecipeEdit();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -358,6 +445,29 @@
                   <span class="sr-only">Rename {object.kind}</span>
                 </Button>
                 <!--
+                  The parametric form's affordance (TOOL-155), rendered only
+                  when the row's element is derived: `recipeOfSelected` is
+                  `null` for an authored one, so the button exists exactly
+                  where a recipe does. Shown selected-only for the same
+                  reason the rename pencil is always shown: an affordance
+                  nobody can see is one nobody uses, and a recipe on a row
+                  the user has not selected is a form for an object they may
+                  not mean.
+                -->
+                {#if selected && recipeOfSelected(object) !== null}
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    class="self-center font-mono"
+                    title="Parameters; edit the recipe's numbers"
+                    aria-expanded={recipeKey === key}
+                    onclick={() => startRecipeEdit(object)}
+                  >
+                    <span class="text-[10px] tracking-wide">fx</span>
+                    <span class="sr-only">Parameters of {object.kind}</span>
+                  </Button>
+                {/if}
+                <!--
                   The swatch is the button, not an icon beside one (`2.11`):
                   what it opens is a colour, and the colour it currently holds
                   is the one thing the row cannot say in words. An outlined,
@@ -421,6 +531,35 @@
                   >
                     Default
                   </button>
+                </div>
+              {/if}
+              {#if recipeKey === key}
+                <!--
+                  Under the row rather than over it, for the palette's reason:
+                  the panel is a column with room to grow. One field today —
+                  the sweep's z, which is the box's height — and the label is
+                  the recipe's own word for the shape it sweeps, so a second
+                  recipe variant names its form from its `op` and `profile`,
+                  never from a string this side invented.
+                -->
+                <div class="bg-muted/40 mt-1 space-y-1 rounded-md p-1.5">
+                  <p class="text-muted-foreground px-0.5 text-[10px] tracking-wide uppercase">
+                    {recipeOfSelected(object)?.op} · {recipeOfSelected(object)?.profile}
+                  </p>
+                  <label class="flex items-center gap-1.5 px-0.5">
+                    <span class="text-muted-foreground w-14 shrink-0 text-[11px]">height</span>
+                    <Input
+                      bind:ref={heightField}
+                      bind:value={draftHeight}
+                      class="h-7 font-mono text-xs"
+                      aria-label="Height"
+                      inputmode="decimal"
+                      spellcheck="false"
+                      onkeydown={(event) => onRecipeKey(event, object)}
+                      onblur={() => commitRecipeEdit(object)}
+                    />
+                    <span class="text-muted-foreground text-[11px]">m</span>
+                  </label>
                 </div>
               {/if}
             {/if}

@@ -97,7 +97,7 @@ use aurora::kernel::topo::validate_solid;
 use aurora::kernel::topo::{Heightfield, SolidId, Topology};
 use aurora::model::{
     CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, LevelId,
-    MapConversion, ProjectedCrs, VerticalDatum,
+    MapConversion, ProjectedCrs, Recipe, VerticalDatum,
 };
 use aurora::persist::{
     import_dem_tiled, import_dem_with_prj, DemGrid, DemImportError, DemQuery, NodataFill,
@@ -301,6 +301,59 @@ export interface ImportSkip {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`RecipeSummary`] (TOOL-155).
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
+/// [`OBJECT_SUMMARY_TS`]'s rule applied one field at a time: **numbers and a
+/// word cross; the form is the chrome's.** The recipe is the model's own
+/// record of *what re-sweeps this element*, so every parameter the form shows
+/// is a field of it, not a copy — a second list of "the box's parameters"
+/// would drift from the recipe the moment a second recipe variant arrived.
+///
+/// One recipe variant today, and the word says which: `op` names the
+/// constructor ([`Recipe::extrusion`]'s, so `"extrusion"`), which is what a
+/// panel switches on to draw the form for *this* recipe rather than guessing
+/// from the fields. `sweep` is the vector in model space and metres, exactly
+/// as the recipe carries it; `profile` is the word for where the swept shape
+/// comes from (`"curve"` — `ProfileSource::Curve`'s one variant), so a panel
+/// labels the shape without re-deriving it from the geometry. The per-
+/// parameter edit surface the row's brief asks for is the form the chrome
+/// builds *over these named fields*, never a free-text re-mint.
+#[wasm_bindgen(typescript_custom_section)]
+const RECIPE_SUMMARY_TS: &str = r#"
+/**
+ * One derived element's recipe, as the object panel's parametric form edits
+ * it: the operation word, the sweep vector, and the profile's source word.
+ *
+ * `null` from `recipeOf` is an answer, not an omission: the element is
+ * `Authored`, so there is no recipe to edit — the panel renders no form, and
+ * the distinction between "authored" and "derived but recipeless" never
+ * crosses, because the second is a state a well-formed document does not
+ * hold. Numbers and words cross; the sentence is the chrome's.
+ */
+export interface RecipeSummary {
+    /**
+     * Which rebuild this recipe runs: `"extrusion"` today, the constructor's
+     * own word. A second recipe variant arrives with a new word beside it —
+     * the form switches on this, never on a field being present.
+     */
+    readonly op: string;
+    /**
+     * The sweep vector in model space and metres, `[x, y, z]` — the
+     * parameter the form edits. For a `Box` it is always `[0, 0, height]`,
+     * because the tool's own picks sweep straight along Z; the leaning wall
+     * is `extrude`'s reserved extension, not a box.
+     */
+    readonly sweep: Float64Array;
+    /**
+     * Where the swept profile comes from: `"curve"` — one closed drawn
+     * curve, `ProfileSource::Curve`'s one variant today. The form labels the
+     * shape from this word rather than re-deriving it from the geometry.
+     */
+    readonly profile: string;
+}
+"#;
+
 /// The TypeScript the chrome sees for [`TerrainSummary`] (`F9d`).
 ///
 /// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
@@ -431,6 +484,14 @@ extern "C" {
     /// A plain object for [`ImportSummary`]'s reason.
     #[wasm_bindgen(typescript_type = "TerrainSummary")]
     pub type TerrainSummary;
+
+    /// One derived element's recipe (TOOL-155): `{op, sweep, profile}`.
+    ///
+    /// A plain object for [`ImportSummary`]'s reason, one call stronger: this
+    /// one is read into a form and dropped, and a class would owe a `free()`
+    /// for a value that lives for one edit.
+    #[wasm_bindgen(typescript_type = "RecipeSummary")]
+    pub type RecipeSummary;
 }
 
 impl TerrainSummary {
@@ -543,6 +604,34 @@ impl ObjectSummary {
             "extent",
             &js_sys::Float64Array::from(&extent.to_array()[..]),
         );
+        summary.unchecked_into()
+    }
+}
+
+impl RecipeSummary {
+    /// Build one summary from the recipe the element carries (TOOL-155).
+    ///
+    /// A helper rather than a `From`, for `ObjectSummary::new`'s reason: the
+    /// summary composes values that have no reason to be a tuple anywhere
+    /// else in the crate. The words are the constructor's and the source
+    /// variant's own, so a second recipe variant is a new word here and a
+    /// form in the chrome, not a redesign — and neither is a guess the
+    /// boundary invents.
+    fn new(recipe: &aurora::model::Recipe) -> Self {
+        let summary = js_sys::Object::new();
+        // `op` and `profile` are the two words the form switches and labels
+        // on. Written as literals for the variant they name, for the same
+        // reason `OBJECT_SUMMARY_TS` writes its fields by hand: a second
+        // variant arrives as a compile error here until it is named, which is
+        // the pin that stops a new recipe crossing as an unlabelled
+        // `"extrusion"`.
+        set_value(&summary, "op", &JsValue::from_str("extrusion"));
+        set_value(
+            &summary,
+            "sweep",
+            &js_sys::Float64Array::from(&recipe.sweep().to_array()[..]),
+        );
+        set_value(&summary, "profile", &JsValue::from_str("curve"));
         summary.unchecked_into()
     }
 }
@@ -1180,6 +1269,92 @@ impl App {
             .map(|entry| entry.element)
     }
 
+    /// The recipe one `{index, generation}` pair names, or `None` when the
+    /// pair names no live entry — or names an authored one, which is the
+    /// answer the panel's form is built on: no recipe, no form. `Some` only
+    /// when the element is derived and carries one, because the two are the
+    /// same state by [`Element::replace_recipe`]'s own rule.
+    pub(super) fn recipe_by_handle(&self, index: u32, generation: u32) -> Option<Recipe> {
+        self.element_by_handle(index, generation)
+            .and_then(|id| self.state.document.element(id))
+            .and_then(Element::recipe)
+            .cloned()
+    }
+
+    /// Swap one derived element's recipe's sweep z and rebuild, taking one
+    /// undo record — the panel's parametric edit, in the only shape the model
+    /// offers it (`7.3`'s [`Document::replace_recipe`], which restores the
+    /// old recipe byte-for-byte on a refusal, so an edit that does not build
+    /// leaves the element exactly as it was).
+    ///
+    /// The sweep x and y are read back off the recipe the element carries:
+    /// the form edits *one parameter* — the box's height, which is the z —
+    /// and the other two are the recipe's own, never retyped by the chrome.
+    /// A `Box`'s sweep is `[0, 0, height]` by construction, so the read-back
+    /// is the identity for the one recipe the app mints today; the leaning
+    /// wall is `extrude`'s reserved extension, and when it arrives the form
+    /// edits the same three fields rather than a new shape.
+    ///
+    /// Returns `false` for the answers a panel edit can meet: a stale handle,
+    /// an element that is not derived (the form should not have been open),
+    /// or a recipe with no sweep z to set. The rebuild's own refusal is
+    /// logged and also answers `false` — the element is untouched either
+    /// way, which is the whole of `7.3`'s guarantee.
+    pub(super) fn set_recipe_sweep_z(&mut self, index: u32, generation: u32, z: f64) -> bool {
+        if !z.is_finite() {
+            log::warn!("aurora: setRecipeParam was passed a non-finite sweep z; nothing rebuilt");
+            return false;
+        }
+        let Some(element) = self.element_by_handle(index, generation) else {
+            log::warn!("aurora: setRecipeParam names no live object; nothing rebuilt");
+            return false;
+        };
+        let Some(recipe) = self
+            .state
+            .document
+            .element(element)
+            .and_then(Element::recipe)
+            .cloned()
+        else {
+            log::warn!(
+                "aurora: setRecipeParam names an authored element, which has no recipe; nothing rebuilt"
+            );
+            return false;
+        };
+        let mut sweep = recipe.sweep();
+        sweep.z = z;
+        let edited = Recipe::extrusion(recipe.feature(), recipe.profile(), sweep);
+        match self
+            .state
+            .document
+            .replace_recipe(element, edited, &mut self.state.topology)
+        {
+            Some(Ok(_)) => {
+                // After the change, which is `History::push`'s contract, and
+                // the primitive rather than a tool because this edit comes
+                // from a panel (`setObjectName`'s pattern, `Delete`'s and
+                // `Units`' precedent). One record for the whole edit.
+                self.history.push(&self.state);
+                // The solid the element carries changed, so the scene's own
+                // copy of it must be re-derived: a rebuild is a geometry
+                // change, not a display-channel one, and `resync` is the call
+                // that rebuilds the meshes a `Snapshot` restore would.
+                self.resync();
+                true
+            }
+            // `None` is a dead handle, ruled out by the resolution above;
+            // `Some(Err(_))` is the rebuild's own refusal, which `7.3` makes
+            // total — the element keeps the recipe and the solid it had, and
+            // nothing is recorded, which is the refusal's own shape.
+            other => {
+                log::warn!(
+                    "aurora: setRecipeParam was refused; the element is unchanged: {other:?}"
+                );
+                false
+            }
+        }
+    }
+
     /// Run one terrain import to completion: the pipeline, one undo record,
     /// the adoption scan, and the record the chrome shows.
     ///
@@ -1626,6 +1801,64 @@ impl Aurora {
             app.adopt_document_solids();
         }
         changed
+    }
+
+    /// The recipe one panel row's element carries, or `null` when it is
+    /// authored — the answer the ObjectPanel's parametric form is built from
+    /// (TOOL-155).
+    ///
+    /// **A pull, like every read here (D1).** The panel asks after doing
+    /// something that could have changed the model — a selection, an edit, an
+    /// undo — and `null` and a summary are equally answers: `null` is
+    /// "authored, so there is nothing to edit", which is why the form renders
+    /// only when this returns a value, and a malformed or stale handle is the
+    /// same `null` rather than a panic across the boundary.
+    ///
+    /// The summary crosses with the recipe's own fields and nothing else:
+    /// the operation word, the sweep vector, the profile's source word. A
+    /// second recipe variant arrives with a new `op` beside it and a form in
+    /// the chrome, not a redesign of this call — additive, as D12 requires.
+    #[wasm_bindgen(js_name = recipeOf)]
+    pub fn recipe_of(&self, id: ObjectHandle) -> Option<RecipeSummary> {
+        let (index, generation) = handle_parts(&id)?;
+        self.inner
+            .borrow()
+            .recipe_by_handle(index, generation)
+            .as_ref()
+            .map(RecipeSummary::new)
+    }
+
+    /// Set one parameter of the recipe one panel row's element carries —
+    /// today the sweep's z, which is a parametric box's height — and rebuild
+    /// the solid under the same element, as exactly one undo record
+    /// (TOOL-155).
+    ///
+    /// **The write half of the pair.** The form edits one named field of the
+    /// recipe, never the whole recipe as free text: the chrome reads the
+    /// sweep x and y back off the recipe and sets only the z, so the shape
+    /// the edit arrives in is the shape a second recipe variant edits — a
+    /// form over named fields, not a re-mint (the row's own D12 rule).
+    ///
+    /// `true` means the rebuild landed and the chrome should re-read what a
+    /// model edit alters: the panel's own fields, the dirty flag, the
+    /// autosave clock. `false` — a stale handle, an authored element, a
+    /// non-finite z, or the rebuild's own refusal — leaves the element
+    /// exactly as it was, which is `7.3`'s total-refusal guarantee asserted
+    /// from the panel path: a refusal restores the old recipe byte-for-byte,
+    /// and nothing is recorded.
+    ///
+    /// Refuses while a command is running, for [`App::refuse_while_running`]'s
+    /// reason: a parametric edit that landed under a half-answered `Box`
+    /// would take its undo record in the middle of the command's own.
+    #[wasm_bindgen(js_name = setRecipeParam)]
+    pub fn set_recipe_param(&self, id: ObjectHandle, z: f64) -> Result<bool, JsValue> {
+        let Some((index, generation)) = handle_parts(&id) else {
+            log::warn!("aurora: setRecipeParam was passed something that is not an object handle");
+            return Ok(false);
+        };
+        let mut app = self.inner.borrow_mut();
+        app.refuse_while_running().map_err(super::js_error)?;
+        Ok(app.set_recipe_sweep_z(index, generation, z))
     }
 
     /// Import `bytes` as a DEM, minting one `Site` element whose solid is the

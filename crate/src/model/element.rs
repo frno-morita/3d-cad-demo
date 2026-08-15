@@ -885,10 +885,16 @@ impl Element {
     /// derived before it gets here, so the `false` is a guard rather than a
     /// diagnostic.
     ///
-    /// `pub(super)` and no wider. Regeneration lives in [`regen`](super::regen),
-    /// which is a sibling module, and D25's refusal would be worth nothing if any
-    /// caller outside the model could claim to be a rebuild.
-    pub(super) fn set_derived_solid(&mut self, solid: SolidId) -> bool {
+    /// `pub(crate)`, widened from `pub(super)` by TOOL-155, and no wider. The
+    /// second caller is `command::tools::boxes`, whose parametric mint adopts
+    /// the solid `mint_extrusion` built into a derived element that was just
+    /// born with none — which *is* a rebuild, composed one function earlier
+    /// and one arena over, so the adoption writes through the same door
+    /// [`regen::rebuild`](super::regen::rebuild) does rather than claiming a
+    /// second way in. D25's refusal stands: an authored element is still
+    /// refused here, and no caller may claim to be a rebuild that did not
+    /// happen.
+    pub(crate) fn set_derived_solid(&mut self, solid: SolidId) -> bool {
         if !self.provenance.is_derived() {
             return false;
         }

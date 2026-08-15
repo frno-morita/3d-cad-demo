@@ -325,7 +325,11 @@ impl ElementOptions {
 /// can name. The spellings are the variant names, which are also IFC's minus the
 /// `Ifc` prefix for every class whose IFC name is not a mouthful
 /// (`IfcOpeningElement`, `IfcBuildingElementProxy`).
-const fn class_keyword(class: ElementClass) -> &'static str {
+///
+/// `pub(super)` so the parametric `Box` (TOOL-155) forwards its resolved
+/// `Class=` to the twin mint in the spelling the option accepts — one naming
+/// table, exactly as one spelling is the point of the `match`.
+pub(super) const fn class_keyword(class: ElementClass) -> &'static str {
     match class {
         ElementClass::Wall => "Wall",
         ElementClass::Slab => "Slab",
@@ -777,7 +781,11 @@ fn undo_mint(workspace: &mut Workspace<'_>, opening: ElementId, opening_solid: S
 
 /// The lowest point the swept solid will occupy: the footprint's lowest corner,
 /// and the far end of the sweep when it goes downwards.
-fn base_elevation(footprint: &[DVec3], height: f64) -> f64 {
+///
+/// `pub(super)` so the parametric `Box` (TOOL-155) resolves its level off the
+/// same underside the mint re-asks below — a second copy of "the floor is
+/// where the sweep ends" is exactly the drift one copy exists to prevent.
+pub(super) fn base_elevation(footprint: &[DVec3], height: f64) -> f64 {
     let lowest = footprint
         .iter()
         .map(|point| point.z)

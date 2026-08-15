@@ -10,8 +10,8 @@ impossible: `Recipe` is extrusion-only (feature + profile + sweep,
 destructures exactly that and calls `extrude`
 (`crate/src/model/regen.rs#pub fn rebuild`), `Element::set_solid` refuses a
 Derived element (`crate/src/model/element.rs#pub fn set_solid`), and
-`set_derived_solid` is `pub(super)` -- only `model::regen` may attach derived
-geometry (`crate/src/model/element.rs#pub(super) fn set_derived_solid`). Every
+`set_derived_solid` is crate-private -- only `model::regen` may attach derived
+geometry (`crate/src/model/element.rs#pub(crate) fn set_derived_solid`). Every
 `Surface::Heightfield` construction outside machinery is a test fixture (the
 `Surface::Heightfield(grid)` literals in `crate/src/kernel/topo/validate.rs`,
 `crate/src/kernel/tess.rs` and `crate/src/kernel/topo/topology.rs` test

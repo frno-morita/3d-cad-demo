@@ -1,4 +1,4 @@
-### TOOL-155 -- Parametric Box: Box gains Parametric= (default No, the Authored path bit-identical) minting through Document::add_derived_element, and a derived element selected in the ObjectPanel shows its recipe parameters as editable numbers, one edit running replace_recipe as one undo record -- the keystroke half of Phase 7 PLAN.md leaves unfiled
+### TOOL-155 -- Parametric Box: Box gains Parametric= (default No, the Authored path bit-identical) minting through Document::add_derived_element, and a derived element selected in the ObjectPanel shows its recipe parameters as editable numbers, one edit running replace_recipe as one undo record -- the keystroke half of Phase 7 PLAN.md leaves unfiled ... done 2026-08-15
 
 Filed by polaris.20260813-234030-0aa on 2026-08-13 via `task.sh file` (TOOL-98),
 from a user-ordered Innovation evaluation whose full report sits in this
