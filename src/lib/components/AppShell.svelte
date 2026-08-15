@@ -114,6 +114,24 @@
       return;
     }
 
+    if (event.key === "F8") {
+      // Rhino's own binding (D61): F8 TOGGLES persistent Ortho — off when on,
+      // on when off — a modeless SnapBar toggle given a keyboard path, never
+      // a held-temporary modifier (Shift is pan-and-extend, settled). It is
+      // not Delete's "only when idle" case: Ortho redefines the *next* pick,
+      // which is exactly what a running point prompt consumes, so toggling
+      // mid-command is the binding's core use, not a conflict with one.
+      // Through `setOrtho` and not `commandInput`: the change is modeless, so
+      // the command line must not flash a command; the SnapBar reads the core
+      // state back, so the bar and this key can never disagree. `state.svelte.ts`
+      // owns the read-back (this file maps keys to calls and nothing else),
+      // and a text field surrenders the key above — F8 while renaming edits
+      // nothing the user meant.
+      event.preventDefault();
+      aurora.setOrtho(!aurora.ortho);
+      return;
+    }
+
     // Focus-on-type, Rhino's type-to-command: a printable key with the focus
     // on nothing that wants it puts the caret in the command line. No
     // `preventDefault`, deliberately — the browser's default action, inserting

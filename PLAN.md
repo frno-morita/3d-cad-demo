@@ -3257,6 +3257,33 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       backend, not an adoption of the refused bump. Suite: 2038 tests pass,
       2 ignored.
 
+- [x] `TOOL-221` — F8 toggles persistent Ortho, on the binding D61 reserved.
+      **Done 2026-08-15** (`pulsar2.20260815-161252-109`). One branch in
+      `src/lib/components/AppShell.svelte#function onkeydown` beside Delete,
+      wired to the existing `setOrtho`/`isOrtho` round-trip, plus the SnapBar
+      Ortho tooltip naming the key so the binding is discoverable where a
+      user looks for it. Rhino's own semantics: F8 TOGGLES — off when on —
+      mid-command included, because Ortho redefines the *next* pick and a
+      running point prompt is exactly who consumes that; unlike Delete it
+      deliberately has no idle guard. It routes through `setOrtho`, not
+      `commandInput`: a modeless toggle never flashes a command on the line,
+      and the SnapBar's core read-back means the key and the bar cannot
+      disagree. A focused text field still surrenders the key
+      (`isTextField` above the branch). **The Shift-hold rejection is
+      recorded here so the next evaluation does not re-propose it:** D61
+      (above, line ~290) settled Shift as the pan-and-extend modifier —
+      pan ships in `src/lib/components/Viewport.svelte#function modeFor`,
+      and `2.12` books Shift+click for add-to-selection — and the press-once
+      pointer contract (`src/lib/components/Viewport.svelte`: pointer mode
+      is decided once, on the press, never re-decided mid-gesture) cannot
+      host a held-temporary Ortho regardless. Two seats of the 2026-08-14
+      usability panel rejected it independently before this row was scoped.
+      `acquire.rs`'s snap-outranks-Ortho precedence is untouched. D12 room:
+      the future keymap row D61 names is the extension; F8 is its first
+      occupant in spirit, hardcoded the way Ctrl+Z/Ctrl+S already are.
+      Suite: 2036 tests pass, 2 ignored; all four `check:core` legs green;
+      `svelte-check` 0 errors.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

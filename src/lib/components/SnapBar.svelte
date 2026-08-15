@@ -57,8 +57,8 @@
     pressed={aurora.ortho}
     onPressedChange={(pressed) => aurora.setOrtho(pressed)}
     disabled={!aurora.ready}
-    title="Constrain the next point to a construction plane axis through the last one"
-    aria-label="Ortho constraint"
+    title="Constrain the next point to a construction plane axis through the last one (F8)"
+    aria-label="Ortho constraint (F8)"
   >
     Ortho
   </Toggle>
