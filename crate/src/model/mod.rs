@@ -60,6 +60,25 @@
 //! | [`regen`] | Replaying a derived element's `Recipe` under the same id (`7.0`) |
 //! | [`document`] | `Document` root, the relation store, validation |
 //!
+//! ## The paper-space anchor (D96, `TOOL-288`)
+//!
+//! D25 reserves **paper space** as a fourth coordinate frame alongside D8's
+//! three, and D96 decides its type ahead of the first sheet row: `PaperPoint`,
+//! metres, f64, distinct from every model coordinate so the compiler — not a
+//! comment — refuses to store one as the other. Its home will be a
+//! `crate::model::paper` module beside these, added to the list above in the
+//! same commit that mints it. The unit is **metres**, matching the DXF writer's
+//! pinned `$INSUNITS=6`; mixed paper-units (mm paper, m model) is the classic
+//! 1:1-reads-as-1:1000 import bug and is refused on that hazard. A viewport
+//! NAMES a stored section/CPlane and positions it in paper coordinates — the
+//! reference shape, never a baked transform, which is what keeps D25's two
+//! frames distinct — and DXF R2000 (`AC1015`) viewports cannot carry a
+//! per-viewport UCS, so section viewports are pre-transformed to the sheet, an
+//! alignment `persist::export::plan`'s flat-at-z=0 section loops already
+//! consume. The frame TYPE and its first consumer land with the first sheet
+//! row; until then this anchor is the whole of paper space, and no paper
+//! coordinate may be stored as a `DVec2`/`DVec3` in model space.
+//!
 //! ## What `use crate::model::…` reaches
 //!
 //! **Every public type of every module here**, which is the point of the list at

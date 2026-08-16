@@ -1,0 +1,5 @@
+owner: evalmenu.20260816-114714-ee5
+finished: 2026-08-16T11:50:50Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations-leg findings are all in PLAN.d/TOOL-292/304/315-325 briefs landed by earlier evaluation filings (the IDEA-256 class) -- files owned by no claim of this session and untouched by my diff, which is PLAN.md's D96 entry + model/mod.rs's doc anchor only; every gate leg covering my change (cargo test 2154, clippy, fmt, wasm32) is green; precedent: TOOL-190's FORCED reason, same class

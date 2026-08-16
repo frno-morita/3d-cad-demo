@@ -332,6 +332,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D93 | **`e` aliases to Delete** — the Rhino/ACAD erase reflex is registered; the Delete command's name and the Delete-key route (`AppShell.svelte:112`) are untouched | User decision 2026-08-15, answering IDEA-252's `decide` during the solstice ideas pass. Exact-match-wins keeps both doors (`registry.rs`'s resolution order: exact name -> exact alias -> prefix), so `delete` still resolves by name and `erase` by prefix; nothing is renamed. D12: irreversible once taught — TOOL-212's table ships with the most-typed erase reflex in CAD rather than reserving `e` for a command no roadmap row names. TOOL-212's brief records it; the alias table registers it. |
 | D94 | **The chrome's terrain-import report crosses as the completed command's prompt message (`state.svelte.ts`'s `#settleTerrainNotice` reads `PromptState` when the armed `ImportTerrain` ends `Idle`), not as a `TerrainSummary` returned through the command flow — `TerrainSummary` stays `importDem`'s record, for a caller that never asks a question** | Taken by `TOOL-161` 2026-08-15, against its brief's literal reading ("the `TerrainSummary` the command path cannot show is surfaced in the file notice"). **The summary is `importDem`'s whole shape**: it crosses as the return value of the one-call door that takes no window, no datum and no base — every question the command asks is already answered with a default. The menu route the brief exists to wire submits the *command* so the user answers those prompts; piping a summary back through the command flow would either interleave the record with the prompt stream (a new seam in `commands.rs`, which the row does not own) or submit `importDem` instead and delete the very prompting the brief says to keep ("the user answers the window prompt exactly as if they had typed the command"). The sentence the command ends with (`terrain_report`) already carries every fact the notice owes — the datum decision said out loud, the fill, the base, the CRS declaration — and it crosses in `PromptState.message`, the channel the command line already renders; the file notice mirrors it from there. **The trigger is narrow on purpose**: a command ending `Idle` *with a message* is `ImportTerrain`'s shape alone today (`Command::perform`'s contract is that `Some(sentence)` lands in the prompt; every other command ends `Idle` with none), and the armed flag is spent on any ending, so an Escape — no message, nothing imported — shows nothing, which is the truth. **D12 — the room left**: a caller that wants the record without prompts calls `importDem`, whose `TerrainSummary` is untouched and un-mirrored; a typed `ImportTerrain` arms no notice and reports in the command line only. |
 | D95 | **Aurora's named IFC4 Reference View consumer is BIMvision** — the free, RV-focused Windows viewer; this is the "real consumer" the `ifc.rs` header's no-IFC2x3-until-named precedent (`crate/src/persist/export/ifc.rs` module docs, "no IFC2x3 … built only when a real consumer is named") was waiting for | User decision 2026-08-16, answering TOOL-228's brief ("the first run names which downstream viewer the user reads with", from the 2026-08-14 eval panel's usability seat). Chosen over Solibri (the model-checking class — stronger QA story, but commercial, and not what the user reads with) and BlenderBIM/web-ifc (closest to Aurora's own browser-hosted direction, but not the traditional consultant viewer). What it obligates, stated so it is not re-litigated: the consumer smoke fixture (TOOL-228's pinned census over the committed document) is the *structural* half of "a consultant's viewer accepts it" — the *visual* half, an actual open-and-read of the emitted `.ifc` in BIMvision, is user-side verification and not CI-gateable (D22 admits no viewer dependency). If an IFC2x3 fallback is ever requested, this row's named consumer is the evidence the request is measured against. |
+| D96 | **Paper space is a typed fourth frame, decided ahead of the first sheet row: `PaperPoint` (metres, f64) living in `crate/src/model/paper.rs`, a viewport association by REFERENCE (a viewport NAMES a stored section/CPlane and positions it in paper coordinates — never a baked transform), and a DXF-R2000 pre-transform rule (section viewports emit pre-transformed to the sheet, because AC1015 viewports cannot carry a per-viewport UCS)** | TOOL-288, 2026-08-16, taking the decision the paper-space sequencing rule (the section below) made a precondition of the first sheet row. Paper unit = model unit = **metres**: the DXF writer already pins `$INSUNITS=6` (`crate/src/persist/export/dxf.rs` header), and mm-paper against m-model is the classic 1:1-reads-as-1:1000 import bug, refused on that hazard rather than on taste. The reference shape is what keeps D25's two frames distinct: a baked transform would store model coordinates in a sheet and blur the frame boundary D25 obligates (*"a paper coordinate must never be stored as if it were a model metre"*). The R2000 alignment is named, not lucky: `crate/src/persist/export/plan.rs` already emits section loops flat in the section frame at z=0 — exactly what a pre-transformed sheet consumes. The type SKETCH (`PaperPoint`, its unit named in its doc, and the viewport-by-reference shape) is minted in `crate/src/model/mod.rs`'s map; the frame TYPE and the first consumer land with the first sheet row, per the sequencing rule. D12's named extension: a PDF exporter renders the same sheet model later — the decision is about the FRAME, not the DXF writer. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -624,8 +625,28 @@ of the `Placement` debt recorded against `IDEA-216`, which was rejected as a
 design observation precisely because it has not yet cost anything, and which
 gets more expensive per consumer added.
 
+**The decision the rule made a precondition is now taken (D96, TOOL-288).**
+Paper space's frame is `PaperPoint`: metres, f64, a type distinct from any
+model coordinate so the compiler — not a comment — refuses to store one as the
+other. Three findings bound it. (1) **Unit: paper = model = metres.** The DXF
+writer already pins `$INSUNITS=6` (metres) and `$ACADVER=AC1015`
+(`crate/src/persist/export/dxf.rs` header); mm-paper against m-model is the
+classic 1:1-reads-as-1:1000 import bug, and v1 has no consumer that needs it.
+(2) **The viewport association is the REFERENCE shape:** a viewport NAMES a
+stored section/CPlane and positions it in paper coordinates — never a baked
+transform, which would store model coordinates in a sheet and blur exactly the
+frame boundary D25 obligates. (3) **The R2000 rule is pre-transform:**
+`AC1015` viewports cannot carry a per-viewport UCS, so section viewports are
+emitted pre-transformed to the sheet — and `plan.rs` already emits section
+loops flat in the section frame at z=0, an alignment worth naming as designed,
+not lucky. The type SKETCH lives in `crate/src/model/mod.rs`'s map (a stated
+anchor); the frame type and its first consumer land with the first sheet row,
+which now has its rule and its answer.
+
 This does not authorise building sheets. D12 leaves room; it does not build the
-extension early.
+extension early. The named extension the decision must not foreclose: a PDF
+exporter renders the same sheet model later — D96 is about the FRAME, not the
+DXF writer.
 
 #### Exact-B-rep IFC import is the high-ceiling direction, and `F2`'s hook is its precondition
 
