@@ -1,0 +1,1 @@
+TOOL-364	0	TOOL-292	crate/src/model/mod.rs	Re-export the diff vocabulary from model/mod.rs: ChangeKind, ElementDiff and ElementFate are the only public model types reachable only as model::document::, and TOOL-296 (their consumer, in crate-service) owns neither mod.rs nor document.rs -- close the same re-export seam 0.6d closed for Provenance/Placement

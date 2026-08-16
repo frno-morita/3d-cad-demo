@@ -31,18 +31,18 @@
 //!    model. Same for the display unit. Both are pinned by tests, because both are
 //!    the kind of invariant that survives review and then quietly breaks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use glam::DVec3;
 
 use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::id::EntityId;
+use crate::kernel::topo::id::{EntityId, NameRole, PersistentName};
 use crate::kernel::topo::{SolidId, Topology};
 
 use super::curve::DrawnCurve;
-use super::element::{Element, ElementClass, GeometryError, Operation, Recipe};
+use super::element::{Element, ElementClass, GeometryError, Operation, ProfileSource, Recipe};
 use super::georef::MapConversion;
 use super::level::Level;
 use super::regen::{self, RegenError};
@@ -853,6 +853,233 @@ impl fmt::Display for ModelIssue {
                 curve(*c),
                 element(*site)
             ),
+        }
+    }
+}
+
+// -- comparing two documents of one lineage (`TOOL-292`) ---------------------
+
+/// What differs about one element between two documents — the payload of
+/// [`ElementFate::Paired`], and the vocabulary [`Document::diff`] reports in.
+///
+/// Four kinds and not one "changed" flag, because the four have four different
+/// readers: a schedule re-run cares about [`ChangeKind::PropertyChanged`], a
+/// coordination review about [`ChangeKind::GeometryChanged`], a phasing review
+/// about [`ChangeKind::LevelMoved`]. `Ord` is derived and the declaration order
+/// below is the order a pair's changes are reported in, so a row that carries
+/// several reads the same way on every run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChangeKind {
+    /// The element's shape, or where it sits: whether it carries a body at all,
+    /// its [`Recipe`]'s operation and sweep, the corners of the profile curve
+    /// that recipe names, or its
+    /// [`Placement`](super::element::Placement) frame. Measured against the
+    /// tolerance [`Document::diff`] was handed (`AGENTS.md` invariant 4).
+    ///
+    /// **Not the B-rep itself.** An element's solid is a
+    /// [`SolidId`] into a [`Topology`] that sits *beside* the document (a
+    /// `Snapshot` holds the pair), so the bytes of an authored body are not a
+    /// fact two `Document`s can be asked about. `TOOL-291`'s name-keyed
+    /// re-encode is that comparison, and it composes with this report through
+    /// [`ElementDiff::body`] — which is why an unchanged pair still gets a row.
+    GeometryChanged,
+    /// The element's [`PropertySet`](super::property::PropertySet)s differ —
+    /// added, removed, renamed, reordered, or one value changed.
+    ///
+    /// Compared exactly, not tolerantly, and deliberately: a property is a
+    /// recorded number rather than a measured one, and the tolerance bundle is
+    /// dimensionally a *length* — banding an `Area` or a `Count` with a linear
+    /// metre tolerance would be arithmetic on units that do not match.
+    PropertyChanged,
+    /// The element names a different [`Level`].
+    ///
+    /// The level's own facts are not this: a level renamed under an element, or
+    /// re-elevated by [`Document::reseat_level`], leaves every element where it
+    /// was. Levels are not diffed by this report at all — see
+    /// [`Document::diff`] for what is compared and what is left to the caller.
+    LevelMoved,
+    /// One of the element's remaining document-side facts differs: its
+    /// [`ElementClass`], its display name, its visibility, its colour override,
+    /// or its provenance.
+    ///
+    /// One variant for the five because they share a reader — someone asking
+    /// "what else moved" after the three above have answered — and because the
+    /// alternative, a variant per field, prices every new [`Element`] field as a
+    /// breaking change to this enum.
+    AttributeChanged,
+}
+
+/// Which side of a [`Document::diff`] holds one element, and — when both do —
+/// what differs about it.
+///
+/// An enum rather than a pair of `Option<ElementId>`s so that "neither side
+/// holds it" cannot be written down: every row of the report names at least one
+/// live element, and a reader never has to ask what an empty row would mean.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ElementFate {
+    /// Held by the document `diff` was *given*, and not by the one it was
+    /// called on.
+    Added(ElementId),
+    /// Held by the document `diff` was *called on*, and not by the one it was
+    /// given.
+    Removed(ElementId),
+    /// Held by both, under one key. The two handles may differ — that is the
+    /// whole point of keying on a body name (see [`Document::diff`]).
+    Paired {
+        /// Its handle in the document `diff` was called on.
+        before: ElementId,
+        /// Its handle in the document `diff` was given.
+        after: ElementId,
+        /// What differs, in [`ChangeKind`] order. **Empty is unchanged** — as
+        /// far as two decoded documents can see, which for an authored body is
+        /// not as far as `TOOL-291`'s byte comparison sees.
+        changes: Vec<ChangeKind>,
+    },
+}
+
+/// One element's fate between two documents of one lineage: a row of
+/// [`Document::diff`]'s report.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ElementDiff {
+    /// The body name this row was keyed on, when the element carries one that
+    /// is readable from the document alone — a derived element's, minted from
+    /// its [`Recipe`]'s
+    /// [`FeatureId`](crate::kernel::topo::id::FeatureId).
+    ///
+    /// `None` for an element paired by handle instead: an authored element's
+    /// body name lives on its [`Solid`](crate::kernel::topo::Solid) in the
+    /// topology beside the document, and this report is a function of the two
+    /// documents alone.
+    ///
+    /// This is the field a caller joins its own geometry comparison on
+    /// (`TOOL-291`, `TOOL-296`).
+    pub body: Option<PersistentName>,
+    /// Which side(s) hold it, and what differs.
+    pub fate: ElementFate,
+}
+
+impl ElementDiff {
+    /// Whether both documents hold this element and nothing this report can see
+    /// differs.
+    ///
+    /// Not "the element is identical": see [`ChangeKind::GeometryChanged`] for
+    /// the one fact two `Document`s cannot be asked about.
+    pub fn is_unchanged(&self) -> bool {
+        matches!(&self.fate, ElementFate::Paired { changes, .. } if changes.is_empty())
+    }
+}
+
+/// How [`Document::diff`] identifies one element across two documents.
+///
+/// Private, because which key a row was matched on is reported as
+/// [`ElementDiff::body`] — a `PersistentName` or nothing — and the handle half
+/// is an implementation of the lineage precondition rather than a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum DiffKey {
+    /// A derived element, keyed by the body name its recipe mints. Survives
+    /// every rebuild and every arena re-seating; see [`Document::diff`].
+    Body(PersistentName),
+    /// Everything else, keyed by its handle — sound only under the lineage
+    /// precondition, where PERSISTENCE.md §4.3.5 preserves slot index and
+    /// generation exactly (`crate/src/persist/wire.rs` writes empty slots and
+    /// the free list, so a save does not renumber anything).
+    Handle(ElementId),
+}
+
+impl DiffKey {
+    /// The key `element` is matched on. Ordering puts every named element
+    /// before every handle-keyed one, which is the order the report comes in.
+    fn of(id: ElementId, element: &Element) -> Self {
+        element.recipe().map_or(Self::Handle(id), |recipe| {
+            Self::Body(PersistentName::new(recipe.feature(), NameRole::Body))
+        })
+    }
+
+    /// The name this key carries, for the row it produced.
+    const fn body(self) -> Option<PersistentName> {
+        match self {
+            Self::Body(name) => Some(name),
+            Self::Handle(_) => None,
+        }
+    }
+}
+
+/// Whether two drawn curves are the same curve within `tol`.
+///
+/// Corner for corner rather than by `PartialEq`, because a profile that was
+/// re-picked at the same place is not an edit, and a raw `f64` comparison would
+/// call it one (`AGENTS.md` invariant 4). The `let` destructures both variants
+/// on purpose — the day [`DrawnCurve`] grows an arc, comparing two of them by
+/// their defining corners is a wrong answer, and this must fail to compile
+/// rather than quietly report an equal bulge.
+fn same_curve(a: &DrawnCurve, b: &DrawnCurve, tol: &Tolerance) -> bool {
+    let (DrawnCurve::Polyline(a), DrawnCurve::Polyline(b)) = (a, b);
+    a.is_closed() == b.is_closed()
+        && a.points().len() == b.points().len()
+        && a.points()
+            .iter()
+            .zip(b.points())
+            .all(|(&p, &q)| tol.same_point(p, q))
+}
+
+/// Whether two placement frames sit in the same place within `tol`.
+///
+/// All three axes, not the two that determine the third: an orthonormality
+/// argument is a claim about the frames being compared, and comparing the axis
+/// costs less than proving the claim.
+fn same_frame(a: CPlane, b: CPlane, tol: &Tolerance) -> bool {
+    tol.same_point(a.origin(), b.origin())
+        && tol.same_dir(a.x_axis(), b.x_axis())
+        && tol.same_dir(a.y_axis(), b.y_axis())
+        && tol.same_dir(a.z_axis(), b.z_axis())
+}
+
+impl fmt::Display for ChangeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::GeometryChanged => "geometry",
+            Self::PropertyChanged => "properties",
+            Self::LevelMoved => "level",
+            Self::AttributeChanged => "attributes",
+        })
+    }
+}
+
+/// House style, the same one [`ModelIssue`]'s report follows: lower case, no
+/// trailing stop, every id printed as its arena handle rather than a
+/// `Debug` dump of the arena's internals.
+impl fmt::Display for ElementDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.fate {
+            ElementFate::Added(id) => {
+                write!(f, "{} is in the second document only", element(*id))
+            }
+            ElementFate::Removed(id) => {
+                write!(f, "{} is in the first document only", element(*id))
+            }
+            ElementFate::Paired {
+                before,
+                after,
+                changes,
+            } => {
+                // The pair is named once when one handle serves for both, and
+                // twice when it does not — which is exactly the case body-name
+                // keying exists to report, so hiding it would hide the answer.
+                if before == after {
+                    write!(f, "{}", element(*before))?;
+                } else {
+                    write!(f, "{} (now {})", element(*before), element(*after))?;
+                }
+                if changes.is_empty() {
+                    return write!(f, " is unchanged");
+                }
+                write!(f, " changed:")?;
+                for (position, change) in changes.iter().enumerate() {
+                    let separator = if position == 0 { " " } else { ", " };
+                    write!(f, "{separator}{change}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2682,6 +2909,237 @@ impl Document {
             for &from in kind.cardinality().froms_per_to.excess(froms) {
                 issues.push(kind.issue(Finding::Excess, from, to));
             }
+        }
+    }
+
+    // -- comparison (`TOOL-292`) ----------------------------------------------
+
+    /// How `other`'s elements compare to this document's, element by element.
+    ///
+    /// **Both documents must descend from one lineage** — two saves of one
+    /// project, in either order. Nothing here can check that: a lineage is a
+    /// document id and the chain of parent revision hashes above it (`head.rs`),
+    /// which a decoded [`Document`] does not carry, so **refusing forked inputs
+    /// is the caller's** (`TOOL-296`, the service driver that reads two files).
+    /// Handed two unrelated documents this still returns rows; they are simply
+    /// not about anything.
+    ///
+    /// # What identifies an element
+    ///
+    /// A derived element is keyed on the **body name** its [`Recipe`] mints —
+    /// [`NameRole::Body`] on the recipe's
+    /// [`FeatureId`](crate::kernel::topo::id::FeatureId) — and within one
+    /// lineage that key is total: the feature id is minted once at birth, every
+    /// rebuild reuses it rather than reissuing (`regen.rs#fn
+    /// names_are_unambiguous_after_a_rebuild` proves a rebuild leaves no name on
+    /// two entities), a load *adopts* it rather than renumbering (the
+    /// feature-counter cross-check in `file.rs` refuses a file whose counter
+    /// sits behind a name already in it), and a name carried twice is reported
+    /// rather than silently resolved (`name_index.rs`). So a body name present
+    /// on one side and absent on the other is an add or a delete, and there is
+    /// **no fallback identity** for it: an element that was exploded
+    /// ([`Element::explode`] drops the recipe with the provenance) reads here as
+    /// one element removed and another added, which is what happened to its
+    /// body.
+    ///
+    /// Everything else — an authored element, whose body name lives on its
+    /// [`Solid`](crate::kernel::topo::Solid) in the topology *beside* the
+    /// document — is keyed on its [`ElementId`]. That is sound under the
+    /// precondition above and not otherwise: PERSISTENCE.md §4.3.5 has a save
+    /// preserve slot index, generation and free list exactly, so two saves of
+    /// one lineage agree on handles, but a document rebuilt by replaying its
+    /// features does not agree with the document it was replayed from. Body
+    /// names survive that; handles do not, which is the whole reason the first
+    /// key exists.
+    ///
+    /// Two alternatives were weighed and are not used. Keying everything on
+    /// [`ElementId`] loses exactly the case above — a body re-seated in the
+    /// arena by a rebuild reads as removed-and-added on a linear lineage, where
+    /// no fork check would ever fire. Keying on a content hash cannot tell
+    /// "edited within one lineage" from "independently forked" — it goes silent
+    /// precisely when two forked bodies diverge, which is the case that matters
+    /// — and it would widen a 48-byte `Copy` key that
+    /// [`PersistentName`](crate::kernel::topo::id::PersistentName) pins by test,
+    /// for a canonical-form-versus-bytes decision D27 deliberately deferred.
+    ///
+    /// # What a row says
+    ///
+    /// One [`ElementDiff`] per element on either side, **including the ones that
+    /// did not change**. The unchanged rows are not noise: they carry the
+    /// pairing, and a caller that computes a geometry verdict this report cannot
+    /// (`TOOL-291`'s name-keyed re-encode over the two topologies) needs the
+    /// pairing to know which two bodies to compare. Rows come in key order —
+    /// every body-named element by name, then every handle-keyed one by handle —
+    /// so the report is deterministic and, unlike a walk over either arena,
+    /// independent of the slot layout of both.
+    ///
+    /// Compared, per pair: the recipe's operation, sweep and profile corners,
+    /// the presence of a body, the placement frame ([`ChangeKind::GeometryChanged`],
+    /// the one leg that measures against `tol`), the property sets
+    /// ([`ChangeKind::PropertyChanged`]), the level the element names
+    /// ([`ChangeKind::LevelMoved`]), and class, display name, visibility, colour
+    /// and provenance ([`ChangeKind::AttributeChanged`]).
+    ///
+    /// Not compared: the **contents of an authored body**, which is not a fact
+    /// two `Document`s hold (see [`ChangeKind::GeometryChanged`]); levels,
+    /// drawn curves and relations as objects in their own right; and every
+    /// document-wide setting — tolerance, display unit, georeference — which are
+    /// one comparison each and belong to whoever reports them, not to a
+    /// per-element walk. Nothing is mutated on either side, and nothing here
+    /// knows that a service crate exists (`AGENTS.md` invariant 1).
+    ///
+    /// **D12 — the extension this leaves room for.** A caller holding both
+    /// topologies wants authored bodies keyed by name too. That is an addition:
+    /// this pairing is a function of the two documents alone, so a variant
+    /// taking the two topologies can widen [`DiffKey`] and fill in
+    /// [`ElementDiff::body`] for the rows that carry `None` today, without
+    /// changing what a row means or what this signature promises.
+    pub fn diff(&self, other: &Self, tol: &Tolerance) -> Vec<ElementDiff> {
+        let before = self.diff_index();
+        let after = other.diff_index();
+        let keys: BTreeSet<DiffKey> = before.keys().chain(after.keys()).copied().collect();
+
+        let mut rows = Vec::new();
+        for key in keys {
+            let mine = before.get(&key).map_or(&[][..], Vec::as_slice);
+            let theirs = after.get(&key).map_or(&[][..], Vec::as_slice);
+            // A key held more than once on a side is not reachable through a
+            // decoded document — the feature counter refuses a file carrying a
+            // name twice, and a handle is unique by construction — but "not
+            // reachable" is not "cannot be constructed", so the walk pairs them
+            // in slot order and reports the surplus as added or removed rather
+            // than dropping it.
+            for position in 0..mine.len().max(theirs.len()) {
+                let fate = match (mine.get(position), theirs.get(position)) {
+                    (Some(&(before_id, mine)), Some(&(after_id, theirs))) => ElementFate::Paired {
+                        before: before_id,
+                        after: after_id,
+                        changes: self.compare_element(mine, other, theirs, tol),
+                    },
+                    (Some(&(before_id, _)), None) => ElementFate::Removed(before_id),
+                    (None, Some(&(after_id, _))) => ElementFate::Added(after_id),
+                    // `position` is below one of the two lengths, so one side
+                    // holds an element here. The arm exists because that is a
+                    // fact about the loop bound, not one the compiler has.
+                    (None, None) => continue,
+                };
+                rows.push(ElementDiff {
+                    body: key.body(),
+                    fate,
+                });
+            }
+        }
+        rows
+    }
+
+    /// This document's elements by [`DiffKey`], each group in slot order.
+    fn diff_index(&self) -> BTreeMap<DiffKey, Vec<(ElementId, &Element)>> {
+        let mut index: BTreeMap<DiffKey, Vec<(ElementId, &Element)>> = BTreeMap::new();
+        for (id, element) in self.elements() {
+            index
+                .entry(DiffKey::of(id, element))
+                .or_default()
+                .push((id, element));
+        }
+        index
+    }
+
+    /// What differs between one paired element and its counterpart in `other`,
+    /// in [`ChangeKind`] order.
+    fn compare_element(
+        &self,
+        mine: &Element,
+        other: &Self,
+        theirs: &Element,
+        tol: &Tolerance,
+    ) -> Vec<ChangeKind> {
+        let mut changes = Vec::new();
+        if self.geometry_differs(mine, other, theirs, tol) {
+            changes.push(ChangeKind::GeometryChanged);
+        }
+        if mine.property_sets() != theirs.property_sets() {
+            changes.push(ChangeKind::PropertyChanged);
+        }
+        if !self.same_level(mine, other, theirs) {
+            changes.push(ChangeKind::LevelMoved);
+        }
+        if mine.class() != theirs.class()
+            || mine.name() != theirs.name()
+            || mine.visible() != theirs.visible()
+            || mine.color_override() != theirs.color_override()
+            || mine.provenance() != theirs.provenance()
+        {
+            changes.push(ChangeKind::AttributeChanged);
+        }
+        changes
+    }
+
+    /// Whether the two elements' *document-side* geometry differs: what they are
+    /// built from and where they are put, which is everything about their shape
+    /// that is not in the topology beside them.
+    ///
+    /// The profile is compared as the curve it resolves to, not as the
+    /// [`DrawnCurveId`] it names: a re-picked profile is an edit, a
+    /// re-numbered curve arena is not.
+    fn geometry_differs(
+        &self,
+        mine: &Element,
+        other: &Self,
+        theirs: &Element,
+        tol: &Tolerance,
+    ) -> bool {
+        if mine.solid().is_some() != theirs.solid().is_some()
+            || !same_frame(mine.placement().frame(), theirs.placement().frame(), tol)
+        {
+            return true;
+        }
+        match (mine.recipe(), theirs.recipe()) {
+            (Some(mine), Some(theirs)) => {
+                if mine.operation() != theirs.operation()
+                    || !tol.same_point(mine.sweep(), theirs.sweep())
+                {
+                    return true;
+                }
+                let (ProfileSource::Curve { outer: mine }, ProfileSource::Curve { outer: theirs }) =
+                    (mine.profile(), theirs.profile());
+                match (self.curve(mine), other.curve(theirs)) {
+                    (Some(mine), Some(theirs)) => !same_curve(mine, theirs, tol),
+                    // Two dangling profiles are two elements with nothing to
+                    // compare, not an edit; `validate`'s business, not this
+                    // walk's. One dangling and one live is a difference.
+                    (None, None) => false,
+                    _ => true,
+                }
+            }
+            // Both authored: the bodies are in the topology, and the document
+            // holds no fact about their contents. Both keys are handles here,
+            // because a body name is a recipe's (see [`DiffKey`]).
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether both elements name the same level.
+    ///
+    /// The same handle *or* the same level name, and the `or` is the point: a
+    /// handle survives a save and a load, a name survives a rebuild that
+    /// re-seats the level arena, and neither survives both. The residual case —
+    /// a document holding two levels of one name, with the element moved between
+    /// them — reads as no move; two levels with one name are indistinguishable
+    /// to the reader the report is written for.
+    fn same_level(&self, mine: &Element, other: &Self, theirs: &Element) -> bool {
+        match (mine.level(), theirs.level()) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => {
+                mine == theirs
+                    || match (self.level(mine), other.level(theirs)) {
+                        (Some(mine), Some(theirs)) => mine.name() == theirs.name(),
+                        // A dangling assignment has no name to read, and
+                        // `validate` reports the dangle itself.
+                        _ => false,
+                    }
+            }
+            _ => false,
         }
     }
 
@@ -6321,6 +6779,368 @@ mod tests {
         assert!(
             (volume - VOLUME).abs() < 1e-9,
             "{volume} m^3, expected {VOLUME}"
+        );
+    }
+
+    // -- Document::diff (`TOOL-292`) ------------------------------------------
+
+    /// The body name a derived element built from [`FEATURE`] is keyed on.
+    fn body_name() -> PersistentName {
+        PersistentName::new(FEATURE, NameRole::Body)
+    }
+
+    /// A document holding one derived wall over the parametric bench, plus one
+    /// authored slab — the two keying regimes in one document, which is what
+    /// makes a diff over it worth reading.
+    fn diff_bench() -> (Document, Recipe, ElementId, ElementId) {
+        let (mut document, recipe) = parametric_bench();
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        let slab = document.add_element(ElementClass::Slab);
+        (document, recipe, wall, slab)
+    }
+
+    /// The changes reported for the one paired element in `rows`, which must
+    /// hold exactly one row.
+    fn sole_change(rows: &[ElementDiff]) -> &[ChangeKind] {
+        let [row] = rows else {
+            panic!("expected one row, got {rows:?}");
+        };
+        let ElementFate::Paired { changes, .. } = &row.fate else {
+            panic!("expected a pair, got {:?}", row.fate);
+        };
+        changes
+    }
+
+    /// **A document compared with itself reports every element, and no change.**
+    /// The report is total on purpose — an unchanged pair is the row a caller
+    /// composing `TOOL-291`'s geometry verdict needs most, because it is exactly
+    /// where that verdict can change the answer — so "no changes" has to mean an
+    /// empty `changes` list on a full report, not an empty report.
+    #[test]
+    fn a_document_compared_with_itself_reports_every_element_and_no_change() {
+        let (document, _, wall, slab) = diff_bench();
+        let rows = document.diff(&document.clone(), &Tolerance::default());
+
+        assert_eq!(rows.len(), 2, "one row per element: {rows:?}");
+        assert!(
+            rows.iter().all(ElementDiff::is_unchanged),
+            "a document differs from its own clone: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].body,
+            Some(body_name()),
+            "the derived element is keyed on its body name, and sorts first"
+        );
+        assert_eq!(
+            rows[1].body, None,
+            "the authored element is keyed by handle"
+        );
+        assert_eq!(
+            rows.iter().map(|row| &row.fate).collect::<Vec<_>>(),
+            [
+                &ElementFate::Paired {
+                    before: wall,
+                    after: wall,
+                    changes: Vec::new(),
+                },
+                &ElementFate::Paired {
+                    before: slab,
+                    after: slab,
+                    changes: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// **The counterexample the body-name key exists for.** The same wall, built
+    /// from the same feature, sitting in a different arena slot: a rebuild
+    /// reuses a recipe's [`FeatureId`] and re-seats the element, so an
+    /// [`ElementId`]-keyed diff would report an unchanged wall as removed and
+    /// added — on a linear lineage, where no fork check would ever fire. Keyed
+    /// on the body name it is one pair with nothing to say.
+    #[test]
+    fn a_body_name_pairs_a_wall_the_arena_re_seated() {
+        let (before, recipe) = parametric_bench();
+        let mut before = before;
+        let first = before.add_derived_element(ElementClass::Wall, recipe.clone());
+
+        // The same wall in a document that minted and dropped something else
+        // first: the free list hands the slot back with its generation advanced.
+        let (mut after, recipe) = parametric_bench();
+        let filler = after.add_element(ElementClass::Generic);
+        assert!(after.remove_element(filler));
+        let second = after.add_derived_element(ElementClass::Wall, recipe);
+
+        assert_ne!(
+            first, second,
+            "the handles must differ, or this test proves nothing"
+        );
+        let rows = before.diff(&after, &Tolerance::default());
+        assert_eq!(
+            rows,
+            [ElementDiff {
+                body: Some(body_name()),
+                fate: ElementFate::Paired {
+                    before: first,
+                    after: second,
+                    changes: Vec::new(),
+                },
+            }],
+            "the re-seated wall is one unchanged pair, not an add and a delete"
+        );
+    }
+
+    /// **An edited parameter is a geometry change**, and only that: the sweep is
+    /// the one fact that moved, so nothing else may be reported alongside it.
+    #[test]
+    fn an_edited_sweep_reports_geometry_changed() {
+        let (mut before, recipe) = parametric_bench();
+        before.add_derived_element(ElementClass::Wall, recipe.clone());
+
+        let (mut after, edited) = parametric_bench();
+        let edited = Recipe::extrusion(FEATURE, edited.profile(), recipe.sweep() * 2.0);
+        after.add_derived_element(ElementClass::Wall, edited);
+
+        assert_eq!(
+            sole_change(&before.diff(&after, &Tolerance::default())),
+            [ChangeKind::GeometryChanged]
+        );
+    }
+
+    /// **The profile is compared as geometry, against the tolerance.** A ring
+    /// re-picked inside the linear band is the same ring — a diff that called it
+    /// an edit would report every save round-trip as a change — and one moved
+    /// half a metre is not. This is the leg `AGENTS.md` invariant 4's explicit
+    /// `&Tolerance` is for.
+    #[test]
+    fn a_profile_is_compared_within_the_tolerance_it_was_handed() {
+        let tol = Tolerance::default();
+        let (mut before, recipe) = parametric_bench();
+        before.add_derived_element(ElementClass::Wall, recipe.clone());
+        let ProfileSource::Curve { outer } = recipe.profile();
+
+        let nudged = |distance: f64| {
+            let mut after = before.clone();
+            after
+                .curve_mut(outer)
+                .expect("the bench holds the ring")
+                .transform(DAffine3::from_translation(DVec3::X * distance), &tol)
+                .expect("a translation keeps a ring a ring");
+            after
+        };
+
+        assert!(
+            sole_change(&before.diff(&nudged(tol.linear() / 10.0), &tol)).is_empty(),
+            "a corner re-picked inside the linear band is the same corner"
+        );
+        assert_eq!(
+            sole_change(&before.diff(&nudged(0.5), &tol)),
+            [ChangeKind::GeometryChanged]
+        );
+    }
+
+    /// **A property edit is not a geometry edit.** The two travel to different
+    /// readers — a schedule re-run and a coordination review — which is why the
+    /// report says which one happened rather than that something did.
+    #[test]
+    fn a_property_edit_reports_property_changed() {
+        let (before, _, wall, _) = diff_bench();
+        let mut after = before.clone();
+        let mut set = PropertySet::new("Pset_WallCommon");
+        set.set("IsExternal", PropertyValue::boolean(true));
+        after.element_mut(wall).expect("live").add_property_set(set);
+
+        let rows = before.diff(&after, &Tolerance::default());
+        let changed: Vec<_> = rows.iter().filter(|row| !row.is_unchanged()).collect();
+        assert_eq!(
+            changed.len(),
+            1,
+            "one element was edited, so one row may be changed: {rows:?}"
+        );
+        assert_eq!(
+            changed[0].body,
+            Some(body_name()),
+            "the edited element is the derived wall"
+        );
+        assert_eq!(sole_change(&rows[..1]), [ChangeKind::PropertyChanged]);
+    }
+
+    /// **Moving an element to another level is reported as the move it is.**
+    #[test]
+    fn an_element_reassigned_to_another_level_reports_level_moved() {
+        let (mut before, recipe) = parametric_bench();
+        let ground = before.add_level(level("Ground Floor", 0.0));
+        let first = before.add_level(level("Level 1", 3.0));
+        let wall = before.add_derived_element(ElementClass::Wall, recipe);
+        assert!(before.assign_level(wall, Some(ground)));
+
+        let mut after = before.clone();
+        assert!(after.assign_level(wall, Some(first)));
+
+        assert_eq!(
+            sole_change(&before.diff(&after, &Tolerance::default())),
+            [ChangeKind::LevelMoved]
+        );
+    }
+
+    /// **A level re-seated in its own arena moves nobody.** The level key is the
+    /// handle *or* the name for this case: a document whose levels were rebuilt
+    /// holds "Ground Floor" under a different handle, and every element on it
+    /// stayed exactly where the user put it.
+    #[test]
+    fn a_level_re_seated_in_the_arena_moves_nobody() {
+        let mut before = Document::new();
+        let ground = before.add_level(level("Ground Floor", 0.0));
+        let slab = before.add_element(ElementClass::Slab);
+        assert!(before.assign_level(slab, Some(ground)));
+
+        let mut after = Document::new();
+        let filler = after.add_level(level("scratch", 9.0));
+        assert!(after.remove_level(filler));
+        let reseated = after.add_level(level("Ground Floor", 0.0));
+        assert_ne!(ground, reseated, "the level handles must differ");
+        let same_slab = after.add_element(ElementClass::Slab);
+        assert_eq!(slab, same_slab, "the element handles must not");
+        assert!(after.assign_level(same_slab, Some(reseated)));
+
+        assert!(
+            sole_change(&before.diff(&after, &Tolerance::default())).is_empty(),
+            "a level arena re-seating is not an element moving"
+        );
+    }
+
+    /// **An element on one side only is an add or a delete**, and which one
+    /// depends on which document was asked.
+    #[test]
+    fn an_element_only_one_document_holds_is_added_and_the_other_way_removed() {
+        let (before, _, wall, slab) = diff_bench();
+        let mut after = before.clone();
+        let door = after.add_element(ElementClass::Generic);
+
+        let rows = before.diff(&after, &Tolerance::default());
+        assert_eq!(
+            rows.iter().map(|row| &row.fate).collect::<Vec<_>>(),
+            [
+                &ElementFate::Paired {
+                    before: wall,
+                    after: wall,
+                    changes: Vec::new(),
+                },
+                &ElementFate::Paired {
+                    before: slab,
+                    after: slab,
+                    changes: Vec::new(),
+                },
+                &ElementFate::Added(door),
+            ]
+        );
+        assert!(
+            after
+                .diff(&before, &Tolerance::default())
+                .contains(&ElementDiff {
+                    body: None,
+                    fate: ElementFate::Removed(door),
+                }),
+            "the same pair of documents, asked the other way round"
+        );
+    }
+
+    /// **An exploded element reads as one body gone and one arrived**, which is
+    /// what happened: [`Element::explode`] drops the recipe, and with it the
+    /// only body name a document can read. The rule this pins is the one
+    /// [`Document::diff`] states — a name on one side only is an add or a
+    /// delete, with **no** fallback to the handle, which here still matches.
+    #[test]
+    fn an_exploded_element_reads_as_a_body_removed_and_one_added() {
+        let (before, recipe, wall, _) = diff_bench();
+        let mut after = before.clone();
+        assert!(after.element_mut(wall).expect("live").explode());
+        assert_eq!(
+            before.element(wall).expect("live").recipe(),
+            Some(&recipe),
+            "the first document still holds the derived element"
+        );
+
+        let rows = before.diff(&after, &Tolerance::default());
+        assert!(
+            rows.contains(&ElementDiff {
+                body: Some(body_name()),
+                fate: ElementFate::Removed(wall),
+            }) && rows.contains(&ElementDiff {
+                body: None,
+                fate: ElementFate::Added(wall),
+            }),
+            "the handle matched on both sides and must not have been used: {rows:?}"
+        );
+    }
+
+    /// **Renaming an element is neither geometry nor a property.** The fifth
+    /// class of document-side fact gets its own kind so that "what else moved"
+    /// has an answer that is not silence.
+    #[test]
+    fn a_renamed_element_reports_an_attribute_change() {
+        let (before, _, wall, _) = diff_bench();
+        let mut after = before.clone();
+        after
+            .element_mut(wall)
+            .expect("live")
+            .set_name(Some("W-101".to_owned()));
+
+        assert_eq!(
+            sole_change(&before.diff(&after, &Tolerance::default())[..1]),
+            [ChangeKind::AttributeChanged]
+        );
+    }
+
+    /// **Every row names its elements in words, not an arena dump** — the same
+    /// rule [`ModelIssue`]'s report follows, tested the same way, because a
+    /// report a service prints is read by someone who has never heard of a
+    /// generational index.
+    #[test]
+    fn every_row_names_its_elements_in_words_not_an_arena_dump() {
+        let (before, recipe) = parametric_bench();
+        let mut before = before;
+        let wall = before.add_derived_element(ElementClass::Wall, recipe.clone());
+        let mut after = before.clone();
+        after
+            .element_mut(wall)
+            .expect("live")
+            .set_name(Some("W-101".to_owned()));
+        let gone = after.add_element(ElementClass::Generic);
+
+        let rows = before.diff(&after, &Tolerance::default());
+        let sentences: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            sentences,
+            [
+                "element 0v0 changed: attributes".to_owned(),
+                format!(
+                    "element {}v{} is in the second document only",
+                    gone.entity().index(),
+                    gone.entity().generation()
+                ),
+            ]
+        );
+        for sentence in &sentences {
+            assert!(
+                !sentence.contains("EntityId"),
+                "a report showed the arena's internals: {sentence}"
+            );
+        }
+
+        // The pair whose two handles differ names both, because that difference
+        // is the answer body-name keying gives.
+        let (mut re_seated, recipe) = parametric_bench();
+        let filler = re_seated.add_element(ElementClass::Generic);
+        assert!(re_seated.remove_element(filler));
+        re_seated.add_derived_element(ElementClass::Wall, recipe);
+        assert_eq!(
+            before
+                .diff(&re_seated, &Tolerance::default())
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["element 0v0 (now element 0v1) is unchanged".to_owned()]
         );
     }
 }
