@@ -1,0 +1,5 @@
+owner: stardust.20260816-122211-8c5
+finished: 2026-08-16T12:38:05Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg red on 42 D24-frozen findings in 12 other tasks' PLAN.d briefs (TOOL-292/304/315/317-325; IDEA-256 recurrence) -- none owned by TOOL-332 or any live claim; my 4 legs + typecheck green; user-ordered 2026-08-16

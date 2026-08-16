@@ -11,6 +11,7 @@
     StandardView,
   } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
+  import * as Dialog from "$lib/components/ui/dialog";
   import { Separator } from "$lib/components/ui/separator";
   import { Toggle } from "$lib/components/ui/toggle";
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
@@ -197,35 +198,44 @@
   // cannot bring the objects back; then `F3`'s blur autosave writes the
   // emptied document over the OPFS recovery copy the moment the tab loses
   // focus. A mis-click plus a tab switch therefore destroys unsaved work
-  // permanently. This function is only the interlock — Clear stays
+  // permanently. The dialog below is only the interlock — Clear stays
   // non-undoable, which is `2.5`'s call and not reopened here.
   //
-  // **`globalThis.confirm` and not a modal.** The chrome has no dialog
-  // primitive and adding a package for one is what D22 refuses;
-  // `state.svelte.ts`'s own discard-unsaved-work prompt already answers this
-  // question the same way, so this is the established spelling rather than a
-  // second convention. A future in-app modal system replaces this one call and
-  // nothing else — which is why the call sits in a named function instead of
-  // inline in the handler.
+  // **The chrome's dialog, not `globalThis.confirm`.** The interlock's first
+  // spelling was the native browser confirm, with the comment here explaining
+  // the chrome had no dialog primitive; `TOOL-219` has since landed one
+  // (`components/ui/dialog/`), and the DXF/IFC export dialogs already compose
+  // it, so `TOOL-332` routed this prompt through the same wrapper. A native
+  // confirm also answers to the *browser's* chrome — unthemed, blocking the
+  // whole tab — where the rest of this shell's questions are its own.
   //
   // **Not a two-step armed button.** Arming is a hidden mode on a row that has
   // no width to relabel (see the draw-toolbar comment below), and the second
   // click of an accidental double-click lands straight in it — which is the
   // gesture being defended against.
   //
-  // The count is in the sentence because it is what distinguishes a mis-click
-  // from an intended wipe: "Delete all 14 objects" is recognisable in a way
+  // The count is in the title because it is what distinguishes a mis-click
+  // from an intended wipe: "Delete all 14 objects?" is recognisable in a way
   // "Are you sure?" is not.
   //
-  // Cancel returns without touching the model, the undo ring or storage. A
-  // browser that fires window blur for its own dialog will run `F3`'s autosave
-  // while the prompt is up, but that captures the model *as it still stands* —
-  // the same write a tab switch would have made a moment earlier, and the
-  // state worth recovering either way.
+  // The open state lives here rather than in `state.svelte.ts`: what Clear
+  // does and when its guard fires are unchanged, and the prompt is this bar's
+  // own question — the DXF/IFC dialogs live in the store because the core
+  // waits on their answer, which nothing does here. Closing without
+  // confirming — Cancel, Escape, a click outside — returns without touching
+  // the model, the undo ring or storage, exactly as the native confirm's
+  // Cancel did.
+  let clearConfirmOpen = $state(false);
+
+  // The title's object count, derived at render rather than frozen at click:
+  // the dialog can only be opened against this many objects, and it reads the
+  // same sentence the native confirm built at click time.
+  const clearCount = $derived(
+    aurora.objects.length === 1 ? "1 object" : `${aurora.objects.length} objects`,
+  );
+
   function clearAll() {
-    const count = aurora.objects.length;
-    const objects = count === 1 ? "1 object" : `${count} objects`;
-    if (!globalThis.confirm(`Delete all ${objects}? This cannot be undone.`)) return;
+    clearConfirmOpen = false;
     aurora.clear();
   }
 
@@ -407,12 +417,38 @@
     size="sm"
     title="Remove every object from the scene; asks first, and cannot be undone"
     disabled={!aurora.ready || aurora.objects.length === 0}
-    onclick={clearAll}
+    onclick={() => (clearConfirmOpen = true)}
   >
     <Trash2 />
     Clear
   </Button>
 </header>
+
+<!--
+  The Clear interlock (`TOOL-332`): the same `components/ui/dialog/` chrome
+  the export dialogs compose, asking the one question Clear has. Escape,
+  Cancel and a click outside all close it without touching the model; only
+  the Delete button runs `aurora.clear()`. The button above opens it; nothing
+  else does, and nothing waits on it in `state.svelte.ts`.
+-->
+<Dialog.Root bind:open={clearConfirmOpen}>
+  <Dialog.Portal>
+    <Dialog.Overlay />
+    <Dialog.Content>
+      <Dialog.Title>Delete all {clearCount}?</Dialog.Title>
+      <Dialog.Description>
+        Every object in the scene is removed. This cannot be undone.
+      </Dialog.Description>
+
+      <div class="mt-4 flex justify-end gap-2">
+        <Button variant="ghost" size="sm" onclick={() => (clearConfirmOpen = false)}>
+          Cancel
+        </Button>
+        <Button variant="destructive" size="sm" onclick={clearAll}>Delete</Button>
+      </div>
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
 
 <!--
   The command tools, on their own row: the drawing group, then the transform
