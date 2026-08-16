@@ -9,7 +9,7 @@
   import Save from "@lucide/svelte/icons/save";
   import Share from "@lucide/svelte/icons/share";
 
-  import { aurora, MODEL_EXPORTS, type DxfOptions } from "$lib/aurora/state.svelte";
+  import { aurora, MODEL_EXPORTS, type DxfOptions, type IfcOptions } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import * as Dialog from "$lib/components/ui/dialog";
   import { Label } from "$lib/components/ui/label";
@@ -41,17 +41,19 @@
   // than "Export…" because the format is the whole of the decision — the
   // receiving tool has already named it.
   //
-  // DXF is the one export that asks something (`TOOL-210`): its two options
-  // (which fact names a layer, local or site coordinates) are arguments the
-  // core takes, so the button opens the dialog below instead of a picker, and
-  // `state.svelte.ts` holds the confirmed set. The dialog's chrome is
-  // `components/ui/dialog/` (`TOOL-219`); its content is composed here,
-  // because what the dialog *does* is this row's, not the wrapper's.
+  // DXF is one of two exports that ask something (`TOOL-210`): its two
+  // options (which fact names a layer, local or site coordinates) are
+  // arguments the core takes, so the button opens the dialog below instead of
+  // a picker, and `state.svelte.ts` holds the confirmed set. The dialog's
+  // chrome is `components/ui/dialog/` (`TOOL-219`); its content is composed
+  // here, because what the dialog *does* is this row's, not the wrapper's.
   //
-  // IFC (`F6b`) does not join that wait: its writer takes no options at all,
-  // and the one value it needs — the document identity its GlobalIds derive
-  // from — is the core's own header rather than anything to ask the user for.
-  // The refusal it can throw ("save it to mint one") is the same
+  // IFC joined that wait in `TOOL-283`: its writer takes the layer policy as
+  // an argument, which TOOL-227 added precisely so a dialog replaces the
+  // constant — one radio group, the same choreography as DXF's. The one other
+  // value it needs — the document identity its GlobalIds derive from — is the
+  // core's own header rather than anything to ask the user for, and the
+  // refusal it can throw ("save it to mint one") is the same
   // `aurora.fileError` sentence every other file action reports below.
   //
   // Import is one button and it is **not** in that group (`F7a`). The mesh
@@ -110,6 +112,12 @@
   // groups, the disabled-with-reason site option, the confirm — stays here,
   // because that is TOOL-210's content, not the wrapper's.
   let dxfDraft = $state<DxfOptions>({ layers: "PerLevel", coordinates: "Local" });
+
+  // The IFC options dialog's draft (`TOOL-283`): `dxfDraft`'s twin for the
+  // one question IFC asks — which fact names a presentation layer. Re-seeded
+  // from the last confirmed set every time the dialog opens, so a cancel
+  // changes nothing.
+  let ifcDraft = $state<IfcOptions>({ layers: "PerLevel" });
 </script>
 
 <div class="flex min-w-0 items-center gap-1">
@@ -405,6 +413,68 @@
             Cancel
           </Button>
           <Button size="sm" onclick={() => void aurora.confirmDxfOptions(dxfDraft)}>
+            Export
+          </Button>
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
+
+  <!--
+    The IFC options dialog (`TOOL-283`). `aurora.ifcDialog` holds the entry
+    waiting on it — IFC and DXF are the only formats that set their fields,
+    so its non-null is the open state. One radio group: which fact names a
+    presentation layer (the DXF dialog's Layers half; IFC has no coordinates
+    question). The chrome is `components/ui/dialog/`'s (`TOOL-219`); only the
+    content lives here.
+  -->
+  <Dialog.Root
+    open={aurora.ifcDialog !== null}
+    onOpenChange={(open) => {
+      if (open) ifcDraft = { ...aurora.ifcOptions };
+      else aurora.cancelIfcOptions();
+    }}
+  >
+    <Dialog.Portal>
+      <Dialog.Overlay />
+      <Dialog.Content>
+        <Dialog.Title>IFC export options</Dialog.Title>
+        <Dialog.Description>
+          The building as a consultant filters it: which fact groups elements
+          into presentation layers.
+        </Dialog.Description>
+
+        <div class="mt-3 flex flex-col gap-1.5">
+          <Label class="text-xs font-medium">Layers</Label>
+          <RadioGroup.Root bind:value={ifcDraft.layers} class="flex flex-col gap-1">
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="PerLevel"
+                id="ifc-layers-level"
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border"
+              />
+              <Label for="ifc-layers-level" class="text-xs font-normal"
+                >One layer per level</Label
+              >
+            </div>
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="PerClass"
+                id="ifc-layers-class"
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border"
+              />
+              <Label for="ifc-layers-class" class="text-xs font-normal"
+                >One layer per element class</Label
+              >
+            </div>
+          </RadioGroup.Root>
+        </div>
+
+        <div class="mt-4 flex justify-end gap-2">
+          <Button variant="ghost" size="sm" onclick={() => aurora.cancelIfcOptions()}>
+            Cancel
+          </Button>
+          <Button size="sm" onclick={() => void aurora.confirmIfcOptions(ifcDraft)}>
             Export
           </Button>
         </div>

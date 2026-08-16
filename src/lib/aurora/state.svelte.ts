@@ -854,6 +854,24 @@ export interface DxfOptions {
 }
 
 /**
+ * The IFC export's one answer, as the options dialog edits it (`TOOL-283`).
+ *
+ * Same shape as {@link DxfOptions} and for the same reason: the string is the
+ * radio's value and the boundary's enum name at once, so the dialog and this
+ * object are the same values with no mapping table between them; `writeIfc`
+ * is the one place it crosses. This interface is the seam the brief's `D12`
+ * paragraph names: every future IFC option (a PredefinedType vocabulary, an
+ * IFC2x3 fallback when a consumer is named) arrives as a field added here.
+ *
+ * Session state, deliberately not persisted, for `DxfOptions`'s reason: the
+ * choice is per-export intent, not a preference about the drawing.
+ */
+export interface IfcOptions {
+  /** Which fact groups the presentation layers: `LayerPolicy.PerLevel` or `.PerClass`. */
+  layers: string;
+}
+
+/**
  * The five, in the order the menu shows them: the BIM tier, then the mesh tier
  * richest first, then the drafting tier.
  *
@@ -880,10 +898,13 @@ export const MODEL_EXPORTS: readonly ModelExport[] = [
     // which an IFC-SPF file is — there is no registered `*/ifc` — so it is what
     // the picker filters on beside the extension the user recognises.
     format: { extension: ".ifc", description: "IFC4 (STEP Part 21)", mime: "model/step" },
-    // The layer policy is a constant here, exactly as `exportDxf`'s two options
-    // were until TOOL-210's dialog: the core takes it as an argument so an
-    // options dialog replaces the constant and nothing across the boundary
-    // changes (TOOL-227). The document's identity, which every GlobalId derives
+    // The layer policy is the dialog's answer since TOOL-283, exactly as
+    // `exportDxf`'s two options became TOOL-210's: the core takes it as an
+    // argument so the options dialog replaces the constant and nothing across
+    // the boundary changes. Kept the constant as the entry's fallback rather
+    // than a throw, for the DXF entry's reason: a call that skips
+    // `exportModel` — there is none today — gets the core's own default, not
+    // a broken export. The document's identity, which every GlobalId derives
     // from, is still read from the core's own header rather than passed from
     // here, so there is no second place identity lives; a document that has
     // never had one refuses with a sentence saying to save it, which the boot
@@ -942,6 +963,22 @@ function writeDxf(aurora: Aurora, options: DxfOptions): Uint8Array {
   return aurora.exportDxf(
     options.layers === "PerClass" ? LayerPolicy.PerClass : LayerPolicy.PerLevel,
     options.coordinates === "Site" ? PlanCoordinates.Site : PlanCoordinates.Local,
+  );
+}
+
+/**
+ * The IFC entry's writer, with the option the dialog last confirmed
+ * (`TOOL-283`).
+ *
+ * `writeDxf`'s twin, on its own door: `write` takes only the core handle, so
+ * the one route from dialog state to the export call is
+ * {@link AuroraState.exportModel} swapping this in — the label comparison is
+ * the closed roster's own key, and it cannot collide because the table is
+ * closed.
+ */
+function writeIfc(aurora: Aurora, options: IfcOptions): Uint8Array {
+  return aurora.exportIfc(
+    options.layers === "PerClass" ? LayerPolicy.PerClass : LayerPolicy.PerLevel,
   );
 }
 
@@ -1252,6 +1289,16 @@ export class AuroraState {
    */
   dxfOptions = $state<DxfOptions>({ layers: "PerLevel", coordinates: "Local" });
   /**
+   * The IFC export's option as the dialog last confirmed it (`TOOL-283`).
+   *
+   * Session state, per the interface's doc: the choice is per-export intent,
+   * not a preference, so it starts at the core's own default on every load
+   * rather than being remembered in storage. Written only by
+   * {@link AuroraState.confirmIfcOptions}; read by {@link writeIfc} at the
+   * export itself.
+   */
+  ifcOptions = $state<IfcOptions>({ layers: "PerLevel" });
+  /**
    * The export waiting on its options dialog, or `null` when none is
    * (`TOOL-210`).
    *
@@ -1262,6 +1309,15 @@ export class AuroraState {
    * run yet, so abandoning the dialog abandons nothing.
    */
   dxfDialog = $state<ModelExport | null>(null);
+  /**
+   * The IFC export waiting on its options dialog, or `null` (`TOOL-283`).
+   *
+   * `dxfDialog`'s twin on a second field: the two dialogs are different
+   * content (IFC has no coordinates question), so the format whose dialog is
+   * open is the field that is non-null, and `exportModel`'s re-entry reads
+   * the one it set.
+   */
+  ifcDialog = $state<ModelExport | null>(null);
   /**
    * The recovery question boot is waiting on, or `null` outside that moment.
    *
@@ -2389,12 +2445,16 @@ export class AuroraState {
    */
   async exportModel(chosen: ModelExport): Promise<void> {
     // The options dialog goes first, before the busy flag and before the
-    // picker (`TOOL-210`): DXF is the one format whose writer takes answers,
-    // and asking after the destination is chosen would strand a cancelled
-    // dialog with a file already picked. The label is the closed roster's own
-    // key — see `writeDxf`.
+    // picker (`TOOL-210`): DXF and IFC are the formats whose writers take
+    // answers, and asking after the destination is chosen would strand a
+    // cancelled dialog with a file already picked. The label is the closed
+    // roster's own key — see `writeDxf`/`writeIfc`.
     if (chosen.label === "DXF" && this.dxfDialog === null) {
       this.dxfDialog = chosen;
+      return;
+    }
+    if (chosen.label === "IFC" && this.ifcDialog === null) {
+      this.ifcDialog = chosen;
       return;
     }
     await this.#whileBusy(`Could not export ${chosen.label}`, async () => {
@@ -2406,7 +2466,11 @@ export class AuroraState {
       );
       if (destination === null) return;
       const write =
-        chosen.label === "DXF" ? (a: Aurora) => writeDxf(a, this.dxfOptions) : chosen.write;
+        chosen.label === "DXF"
+          ? (a: Aurora) => writeDxf(a, this.dxfOptions)
+          : chosen.label === "IFC"
+            ? (a: Aurora) => writeIfc(a, this.ifcOptions)
+            : chosen.write;
       await destination.write(copyOf(write(aurora)));
     });
   }
@@ -2431,6 +2495,25 @@ export class AuroraState {
   /** The options dialog's Cancel: nothing chosen, nothing exported. */
   cancelDxfOptions(): void {
     this.dxfDialog = null;
+  }
+
+  /**
+   * The IFC options dialog's Export button (`TOOL-283`): keep the answer and
+   * run the export the dialog was opened for. `confirmDxfOptions`' twin: the
+   * answer is copied out of the dialog's draft, so a cancel leaves the
+   * *previous* confirmed set standing.
+   */
+  async confirmIfcOptions(options: IfcOptions): Promise<void> {
+    const chosen = this.ifcDialog;
+    if (chosen === null) return;
+    this.ifcOptions = { ...options };
+    this.ifcDialog = null;
+    await this.exportModel(chosen);
+  }
+
+  /** The IFC options dialog's Cancel: nothing chosen, nothing exported. */
+  cancelIfcOptions(): void {
+    this.ifcDialog = null;
   }
 
   /**

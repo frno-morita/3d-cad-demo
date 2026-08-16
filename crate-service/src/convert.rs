@@ -10,6 +10,43 @@ use crate::input;
 use crate::refusal::Refusal;
 use crate::request::Request;
 
+/// The export options a conversion answers with.
+///
+/// Today: which fact names an IFC presentation layer. `Option<LayerPolicy>`
+/// rather than the enum itself so the default stays the core's — a caller
+/// that never names a policy converts byte-identically to one from before the
+/// flag existed, which is the compatibility the CLI's narrow surface promises
+/// (`--layers` joined the accepted flags in TOOL-283; adding an accepted form
+/// is backwards-compatible, removing one is not).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConvertOptions {
+    layers: Option<LayerPolicy>,
+}
+
+impl ConvertOptions {
+    /// Which fact names an IFC presentation layer: `per-level` (the core's
+    /// default) or `per-class`.
+    ///
+    /// The spellings are the CLI's (`--layers per-class`), kept beside the
+    /// field they set so the parse and the refusal's roster cannot drift.
+    /// Exact and lower case, like `OutputFormat::parse`: a spelling is the
+    /// step that cannot be taken back.
+    #[must_use]
+    pub fn parse_layers(name: &str) -> Option<Self> {
+        let layers = match name {
+            "per-level" => LayerPolicy::PerLevel,
+            "per-class" => LayerPolicy::PerClass,
+            _ => return None,
+        };
+        Some(Self {
+            layers: Some(layers),
+        })
+    }
+
+    /// The spellings `--layers` accepts, for a refusal that lists them.
+    pub const LAYERS_ALL: [&'static str; 2] = ["per-level", "per-class"];
+}
+
 /// One converted document, and what it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversion {
@@ -69,6 +106,25 @@ impl Conversion {
 /// empty, oversized, of unknown or unreadable type, from a newer Aurora,
 /// damaged, unsound, or in a format pair this build has no path for.
 pub fn convert(request: &Request<'_>, to: OutputFormat) -> Result<Conversion, Refusal> {
+    convert_with(request, to, ConvertOptions::default())
+}
+
+/// Convert one upload to `to`, with the export options the caller named
+/// (`TOOL-283`).
+///
+/// `convert`'s body with the defaults explicit rather than implied: a caller
+/// that answers nothing (`ConvertOptions::default()`) gets byte-identical
+/// output to `convert`, which is what makes the flag a pure addition.
+///
+/// # Errors
+///
+/// [`convert`]'s, unchanged: the options choose among outputs, they do not
+/// add refusals.
+pub fn convert_with(
+    request: &Request<'_>,
+    to: OutputFormat,
+    options: ConvertOptions,
+) -> Result<Conversion, Refusal> {
     let from = input::resolve(request)?;
     match from {
         InputFormat::Aurora => {
@@ -81,7 +137,7 @@ pub fn convert(request: &Request<'_>, to: OutputFormat) -> Result<Conversion, Re
             }
             Ok(Conversion {
                 format: to,
-                bytes: write(&file, to)?,
+                bytes: write(&file, to, &options)?,
             })
         }
         // `import_dxf` yields a neutral drawing — model-space f64 linework — and
@@ -97,7 +153,11 @@ pub fn convert(request: &Request<'_>, to: OutputFormat) -> Result<Conversion, Re
 ///
 /// The refusals are the writers' own, wrapped and not modified: this function
 /// adds no rule, which is what keeps a sixth format a one-line change.
-fn write(file: &DocumentFile, to: OutputFormat) -> Result<Vec<u8>, Refusal> {
+fn write(
+    file: &DocumentFile,
+    to: OutputFormat,
+    options: &ConvertOptions,
+) -> Result<Vec<u8>, Refusal> {
     let snapshot = &file.snapshot;
     Ok(match to {
         OutputFormat::Aurora => encode(file).map_err(Refusal::Save)?,
@@ -109,9 +169,13 @@ fn write(file: &DocumentFile, to: OutputFormat) -> Result<Vec<u8>, Refusal> {
         .map_err(Refusal::Export)?
         .into_bytes(),
         OutputFormat::Glb => export_glb(snapshot).map_err(Refusal::Export)?,
-        OutputFormat::Ifc => export_ifc(snapshot, file.head.document, LayerPolicy::default())
-            .map_err(Refusal::Export)?
-            .into_bytes(),
+        OutputFormat::Ifc => export_ifc(
+            snapshot,
+            file.head.document,
+            options.layers.unwrap_or_default(),
+        )
+        .map_err(Refusal::Export)?
+        .into_bytes(),
         OutputFormat::Obj => export_obj(snapshot).map_err(Refusal::Export)?.into_bytes(),
         OutputFormat::Stl => export_stl(snapshot).map_err(Refusal::Export)?,
     })
@@ -246,6 +310,63 @@ mod tests {
             ),
             Err(Refusal::Damaged(_))
         ));
+    }
+
+    /// The `--layers` answer reaches the IFC writer (`TOOL-283`): per-class
+    /// grouping writes an `IfcPresentationLayerAssignment` named by class,
+    /// per-level by storey, and an unnamed option is byte-identical to the
+    /// default the service always passed. The fixture holds one wall, so the
+    /// two layer names are both present to be looked for.
+    #[test]
+    fn the_layers_flag_reaches_the_ifc_writer() {
+        for spelling in ConvertOptions::LAYERS_ALL {
+            assert!(
+                ConvertOptions::parse_layers(spelling).is_some(),
+                "the roster lists what parse accepts: {spelling}"
+            );
+        }
+        for rejected in ["perlevel", "PerClass", "class", ""] {
+            assert_eq!(
+                ConvertOptions::parse_layers(rejected),
+                None,
+                "accepted {rejected:?}"
+            );
+        }
+
+        let request = Request::new(FIXTURE_V1);
+        let level = convert_with(
+            &request,
+            OutputFormat::Ifc,
+            ConvertOptions::parse_layers("per-level").expect("accepted"),
+        )
+        .expect("per-level converts");
+        let class = convert_with(
+            &request,
+            OutputFormat::Ifc,
+            ConvertOptions::parse_layers("per-class").expect("accepted"),
+        )
+        .expect("per-class converts");
+        let level_text = String::from_utf8(level.into_bytes()).expect("IFC is text");
+        let class_text = String::from_utf8(class.into_bytes()).expect("IFC is text");
+        assert_ne!(level_text, class_text, "the option changed the output");
+        assert!(
+            class_text.contains("IFCPRESENTATIONLAYERASSIGNMENT('Wall'"),
+            "per-class names the class: {}",
+            class_text
+                .lines()
+                .find(|line| line.contains("LAYERASSIGNMENT"))
+                .unwrap_or("<none>")
+        );
+        assert!(
+            !level_text.contains("IFCPRESENTATIONLAYERASSIGNMENT('Wall'"),
+            "per-level names the storey, not the class"
+        );
+
+        // The default is the core's own: no flag, the same bytes as ever.
+        let unnamed = convert_with(&request, OutputFormat::Ifc, ConvertOptions::default())
+            .expect("the default converts");
+        let plain = convert(&request, OutputFormat::Ifc).expect("convert converts");
+        assert_eq!(unnamed, plain, "an unnamed option changes nothing");
     }
 
     /// A drawing is refused for every output, by name and with the reason —

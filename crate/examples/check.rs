@@ -132,7 +132,7 @@ fn main() -> ExitCode {
     let file = file.expect("a document with no findings loaded");
 
     if let Some((format, out)) = &invocation.export {
-        let written = match export(&file, *format) {
+        let written = match export(&file, *format, invocation.layers) {
             Ok(written) => written,
             Err(refusal) => {
                 eprintln!("cannot export as {format}: {refusal}");
@@ -163,7 +163,8 @@ const EXPORT_REFUSED: u8 = 4;
 
 /// What `--help` would print, and what a refusal prints under itself.
 const USAGE: &str = "usage: cargo run --example check -- <file.aurora> \
-                     [--export <dxf|glb|ifc|obj|stl> --out <path>]";
+                     [--export <dxf|glb|ifc|obj|stl> --out <path>] \
+                     [--layers <per-level|per-class>]";
 
 /// One interchange format, and the writer behind it.
 ///
@@ -225,6 +226,9 @@ struct Invocation {
     input: PathBuf,
     /// The export to write once the document checks out, if one was asked for.
     export: Option<(Format, PathBuf)>,
+    /// Which fact names an IFC presentation layer; the core's default when
+    /// the flag was never typed (`TOOL-283`).
+    layers: LayerPolicy,
 }
 
 /// Why a command line was refused.
@@ -244,6 +248,8 @@ enum Refusal {
     MissingValue(&'static str),
     /// A `--export` value that is not one of [`Format::ALL`].
     UnknownFormat(String),
+    /// A `--layers` value that names no policy.
+    UnknownLayers(String),
     /// `--export` without `--out`, or `--out` without `--export`.
     HalfAnExport,
 }
@@ -265,11 +271,39 @@ impl fmt::Display for Refusal {
                 }
                 Ok(())
             }
+            Self::UnknownLayers(name) => {
+                write!(f, "unknown layer policy {name}: expected one of ")?;
+                for (index, (spelling, _)) in LAYERS_ALL.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(spelling)?;
+                }
+                Ok(())
+            }
             Self::HalfAnExport => {
                 f.write_str("--export and --out are given together or not at all")
             }
         }
     }
+}
+
+/// The accepted `--layers` spellings, in the order the refusal lists them
+/// (`TOOL-283`).
+///
+/// Exact and lower case, like [`Format::parse`]: accepting a spelling is the
+/// step that cannot be taken back.
+const LAYERS_ALL: [(&str, LayerPolicy); 2] = [
+    ("per-level", LayerPolicy::PerLevel),
+    ("per-class", LayerPolicy::PerClass),
+];
+
+/// The policy `name` spells, or `None`.
+fn parse_layers(name: &str) -> Option<LayerPolicy> {
+    LAYERS_ALL
+        .iter()
+        .find(|(spelling, _)| *spelling == name)
+        .map(|(_, policy)| *policy)
 }
 
 /// Read one command line.
@@ -283,6 +317,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Refusal> {
     let mut input: Option<PathBuf> = None;
     let mut format: Option<Format> = None;
     let mut out: Option<PathBuf> = None;
+    let mut layers = LayerPolicy::default();
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -294,6 +329,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Refusal> {
             Some("--out") => {
                 let value = args.next().ok_or(Refusal::MissingValue("--out"))?;
                 out = Some(PathBuf::from(value));
+            }
+            Some("--layers") => {
+                let value = args.next().ok_or(Refusal::MissingValue("--layers"))?;
+                let name = value.to_string_lossy().into_owned();
+                layers = parse_layers(&name).ok_or(Refusal::UnknownLayers(name))?;
             }
             // A path is whatever is not a flag. The leading dash decides, so a
             // file genuinely named `-x` is out of reach; that is the trade every
@@ -315,6 +355,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Refusal> {
     Ok(Invocation {
         input: input.ok_or(Refusal::NoInput)?,
         export,
+        layers,
     })
 }
 
@@ -397,14 +438,19 @@ fn summary(path: &Path, file: &DocumentFile) -> String {
 /// nothing. The refusals are the writers' own, unwrapped and unmodified — this
 /// function adds no rule of its own, which is what keeps a future format a
 /// one-line change here.
-fn export(file: &DocumentFile, format: Format) -> Result<Vec<u8>, ExportError> {
+///
+/// `layers` is the command line's `--layers` answer (`TOOL-283`), read only by
+/// the IFC arm — the one writer that takes a layer policy.
+fn export(
+    file: &DocumentFile,
+    format: Format,
+    layers: LayerPolicy,
+) -> Result<Vec<u8>, ExportError> {
     let snapshot = &file.snapshot;
     Ok(match format {
         Format::Dxf => export_dxf(snapshot, &[], &DxfOptions::default())?.into_bytes(),
         Format::Glb => export_glb(snapshot)?,
-        Format::Ifc => {
-            export_ifc(snapshot, file.head.document, LayerPolicy::default())?.into_bytes()
-        }
+        Format::Ifc => export_ifc(snapshot, file.head.document, layers)?.into_bytes(),
         Format::Obj => export_obj(snapshot)?.into_bytes(),
         Format::Stl => export_stl(snapshot)?,
     })
@@ -451,6 +497,7 @@ mod tests {
             Ok(Invocation {
                 input: PathBuf::from("model.aurora"),
                 export: None,
+                layers: LayerPolicy::PerLevel,
             })
         );
         assert_eq!(
@@ -458,6 +505,7 @@ mod tests {
             Ok(Invocation {
                 input: PathBuf::from("model.aurora"),
                 export: Some((Format::Ifc, PathBuf::from("m.ifc"))),
+                layers: LayerPolicy::PerLevel,
             })
         );
         // Order is not significant: the flags are named, so a caller that puts
@@ -467,6 +515,26 @@ mod tests {
             Ok(Invocation {
                 input: PathBuf::from("model.aurora"),
                 export: Some((Format::Obj, PathBuf::from("m.obj"))),
+                layers: LayerPolicy::PerLevel,
+            })
+        );
+        // `--layers` joins the accepted flags (`TOOL-283`): the IFC writer's
+        // policy is the command line's answer, and an untyped flag is the
+        // core's default the tool always passed.
+        assert_eq!(
+            parse(args(&[
+                "model.aurora",
+                "--export",
+                "ifc",
+                "--out",
+                "m.ifc",
+                "--layers",
+                "per-class"
+            ])),
+            Ok(Invocation {
+                input: PathBuf::from("model.aurora"),
+                export: Some((Format::Ifc, PathBuf::from("m.ifc"))),
+                layers: LayerPolicy::PerClass,
             })
         );
     }
@@ -489,7 +557,7 @@ mod tests {
     /// different part of the line they typed.
     #[test]
     fn a_line_that_does_not_parse_says_which_part() {
-        let cases: [(&[&str], Refusal); 7] = [
+        let cases: [(&[&str], Refusal); 8] = [
             (&[], Refusal::NoInput),
             (&["--export", "obj", "--out", "m.obj"], Refusal::NoInput),
             (&["a.aurora", "b.aurora"], Refusal::TwoInputs),
@@ -503,6 +571,10 @@ mod tests {
                 Refusal::UnknownFormat("dwg".into()),
             ),
             (&["a.aurora", "--export", "obj"], Refusal::HalfAnExport),
+            (
+                &["a.aurora", "--layers", "per-storey"],
+                Refusal::UnknownLayers("per-storey".into()),
+            ),
         ];
         for (line, expected) in cases {
             assert_eq!(parse(args(line)), Err(expected.clone()), "for {line:?}");
@@ -595,7 +667,8 @@ mod tests {
         let file = file.expect("v1 opens");
         let mut written = Vec::new();
         for (_, format) in Format::ALL {
-            let bytes = export(&file, format).unwrap_or_else(|e| panic!("{format}: {e}"));
+            let bytes = export(&file, format, LayerPolicy::default())
+                .unwrap_or_else(|e| panic!("{format}: {e}"));
             assert!(!bytes.is_empty(), "{format} wrote nothing");
             assert!(!written.contains(&bytes), "{format} wrote another format");
             written.push(bytes);
@@ -624,12 +697,12 @@ mod tests {
         let mut file = load(FIXTURE_V1).0.expect("v1 opens");
         file.head.document = DocumentId::NIL;
         assert_eq!(
-            export(&file, Format::Ifc),
+            export(&file, Format::Ifc, LayerPolicy::default()),
             Err(ExportError::NoDocumentIdentity)
         );
         // ...and the mesh tier does not care about identity, so the refusal is
         // the IFC writer's own rule rather than a document-wide fault.
-        assert!(export(&file, Format::Obj).is_ok());
+        assert!(export(&file, Format::Obj, LayerPolicy::default()).is_ok());
     }
 
     /// An existing output is refused rather than overwritten. The reserved

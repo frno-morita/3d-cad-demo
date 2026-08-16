@@ -1895,6 +1895,66 @@ mod tests {
         );
     }
 
+    /// The committed fixture's layers are the DXF plan's layers, name for
+    /// name (`TOOL-283`): a consultant filtering the IFC by the layer names
+    /// they already know from the plan finds the same split under both
+    /// policies, because the two exports name them through the one shared
+    /// rule (`layer_names`). The census pins the *count*; this pins the
+    /// *names* and their parity with the drafting tier, where the divergence
+    /// a second naming rule would cause is the kind that ships silently.
+    #[test]
+    fn the_consumer_smoke_fixture_s_ifc_layers_are_its_dxf_layers() {
+        use super::super::dxf::{export_dxf, DxfOptions};
+        let snapshot = everything_snapshot();
+
+        for policy in [LayerPolicy::PerLevel, LayerPolicy::PerClass] {
+            let ifc_layers: BTreeSet<String> = layer_assignments(&export_with(&snapshot, policy))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            let dxf = export_dxf(&snapshot, &[], &DxfOptions::default().with_layers(policy))
+                .expect("a plan");
+            let dxf_layers: BTreeSet<String> = parse_dxf_tags(&dxf)
+                .into_iter()
+                .filter(|(code, _)| *code == 8)
+                .map(|(_, value)| value)
+                .collect();
+            // As in `dxf_and_ifc_never_diverge_on_a_documents_layer_names`:
+            // the plan adds its own curve and section layers, which are not
+            // elements, so the IFC's set is a subset — and here it is a
+            // non-empty one, since the fixture holds bodies on two storeys.
+            assert!(
+                ifc_layers.is_subset(&dxf_layers),
+                "policy {policy:?}: IFC {ifc_layers:?} vs DXF {dxf_layers:?}"
+            );
+            assert!(!ifc_layers.is_empty(), "the fixture exports bodies");
+        }
+
+        // The names themselves, under each policy: per-level the two storeys
+        // (the fixture's level-less elements are body-less, so the
+        // `Unassigned` bucket has nothing to hold), per-class the classes a
+        // body was minted for. These are the strings a consultant reads;
+        // pinning them is what makes a rename in the shared rule a deliberate
+        // act.
+        let per_level: Vec<String> = layer_assignments(&export(&snapshot))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(per_level, ["Ground", "First"]);
+        let per_class: BTreeSet<String> =
+            layer_assignments(&export_with(&snapshot, LayerPolicy::PerClass))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        assert_eq!(
+            per_class,
+            ["Door", "Opening", "Slab", "Wall"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+    }
+
     /// The fixture behind the two structural sweeps and the consumer smoke
     /// gate: two levels, a wall and a slab on them, a space on a level, a
     /// level-less space and proxy, a hosted opening, property sets and a

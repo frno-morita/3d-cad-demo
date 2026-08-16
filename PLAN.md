@@ -3632,6 +3632,35 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       absorb a reorder. Suite: 2125 tests pass, 2 ignored; all four
       `check:core` legs green.
 
+ - [x] `TOOL-283` — parametric `Box` `Name=` adoption plus the IFC layer
+      policy plumbed to every surface. **Done 2026-08-16**
+      (`skyglow.20260816-070459-bff`). (a) A typed `Name= Parametric=Yes`
+      no longer mints a nameless box: `commit_parametric` adopts the
+      twin's name beside its placement and solid (the recipe stays
+      geometry — the name is document data, written once, on the derived
+      element), pinned by a test that finds `W1` after the twin's removal
+      AND after a `replace_recipe` rebuild. (b) The chrome's IFC constant
+      is gone the way TOOL-210 removed DXF's: an `IfcOptions` dialog
+      (one radio group — per level / per class) reusing the dialog
+      choreography, `writeIfc` the twin of `writeDxf`, and `ifcDialog`
+      beside `dxfDialog`; `FileMenu.svelte` joined the row's files because
+      the dialog's content lives there (TOOL-210's seam, done and
+      lint-ordered). (c) `--layers <per-level|per-class>` on
+      `aurora-service convert` (via `convert_with` + `ConvertOptions`,
+      defaults byte-identical to before) and on the `check` example; an
+      unknown policy refuses with the roster. (d) TOOL-228's consumer
+      smoke fixture now asserts the IFC layer NAMES (`Ground`, `First`
+      per level; the four body classes per class) and their subset-parity
+      with the DXF plan's group-8 layers under both policies — the count
+      was pinned, the names were not. (e) The registry-wide
+      `ElementOptions::declare` sweep is **TOOL-285**: mint.rs's
+      five-spec hand list stays because the exhaustive tool list lives in
+      the wasm-gated `command_registry` no host test can enumerate — the
+      sweep belongs beside TOOL-50's source-text half of
+      `registry_reachability.rs`, a file this row does not own. Suite:
+      2145 tests pass, 2 ignored; all four `check:core` legs green;
+      `svelte-check` clean.
+
  - [x] `TOOL-277` — the `Trim`/`Extend` pair for drawn curves: click a
       curve near the end to keep, click the boundary — or Enter for the
       implied nearest-crossing one. **Done 2026-08-16**

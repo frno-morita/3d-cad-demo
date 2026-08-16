@@ -89,7 +89,7 @@ mod report;
 mod request;
 mod validate;
 
-pub use convert::{convert, Conversion};
+pub use convert::{convert, convert_with, Conversion, ConvertOptions};
 pub use format::{sniff, InputFormat, OutputFormat};
 pub use refusal::Refusal;
 pub use report::{Finding, FindingKind, Outcome, Report, Summary};

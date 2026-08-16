@@ -194,7 +194,7 @@ impl BoxTool {
         let mut twin_options = ElementOptions::default();
         self.options.forward(&mut twin_options);
         let twin = mint_extrusion(workspace, &footprint, height, &twin_options)?;
-        let (solid, placement) = workspace
+        let (solid, placement, name) = workspace
             .state
             .document
             .element(twin)
@@ -202,6 +202,7 @@ impl BoxTool {
                 (
                     twin.solid().expect("mint_extrusion wired one"),
                     twin.placement(),
+                    twin.name().map(str::to_string),
                 )
             })
             .expect("the twin was minted this call");
@@ -211,6 +212,13 @@ impl BoxTool {
             .element_mut(id)
             .is_some_and(|element| {
                 element.set_placement(placement);
+                // The name is adopted, not forwarded into the recipe: a name
+                // is document data and the recipe is geometry (the brief's
+                // boundary), so it takes the same door the placement takes —
+                // written on the derived element before the twin it was
+                // minted on is removed. A rebuild re-derives geometry only,
+                // so this is the one write a typed `Name=` ever gets.
+                element.set_name(name);
                 element.set_derived_solid(solid)
             });
         debug_assert!(adopted, "the element was minted derived one call above");
@@ -792,6 +800,46 @@ mod tests {
             element.placement(),
             super::super::mint::placement_on(&bench.state.document, Some(first)),
             "the D49 frame of the level it is on"
+        );
+    }
+
+    /// A typed `Name=` survives the twin swap: the derived element — not the
+    /// authored twin the name was forwarded to — carries it, before the twin
+    /// is removed and after a rebuild (which re-derives geometry only, so the
+    /// adoption write is the one the name ever gets). TOOL-283's regression:
+    /// the twin was removed with the name still on it and the box the user
+    /// kept was nameless.
+    #[test]
+    fn a_typed_name_lands_on_the_derived_box_and_survives_a_rebuild() {
+        let mut bench = Bench::default();
+        let mut tool = BoxTool::default();
+        tool.set_option("Name", Some("W1"));
+        tool.set_option("Parametric", Some("Yes"));
+        draw(&mut tool, (0.0, 0.0, 0.0), (5.0, 4.0, 0.0), 3.0);
+        tool.commit(&mut bench.workspace()).expect("a box");
+
+        assert_eq!(
+            bench.only_element().name(),
+            Some("W1"),
+            "adopted, not lost with the twin"
+        );
+
+        let (id, _) = bench.state.document.elements().next().expect("one element");
+        let before = bench.state.document.element(id).expect("live").clone();
+        let edited = Recipe::extrusion(
+            before.recipe().expect("minted").feature(),
+            before.recipe().expect("minted").profile(),
+            DVec3::Z * 5.0,
+        );
+        let rebuilt = bench
+            .state
+            .document
+            .replace_recipe(id, edited, &mut bench.state.topology);
+        assert!(matches!(rebuilt, Some(Ok(_))), "{rebuilt:?}");
+        assert_eq!(
+            bench.state.document.element(id).expect("still live").name(),
+            Some("W1"),
+            "a rebuild re-derives geometry; the name is the element's"
         );
     }
 

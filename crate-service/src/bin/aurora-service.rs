@@ -53,7 +53,8 @@ use std::process::ExitCode;
 
 use aurora::kernel::tol::Tolerance;
 use aurora_service::{
-    convert, validate, InputFormat, OutputFormat, Refusal, Request, MAX_INPUT_BYTES,
+    convert_with, validate, ConvertOptions, InputFormat, OutputFormat, Refusal, Request,
+    MAX_INPUT_BYTES,
 };
 
 fn main() -> ExitCode {
@@ -103,7 +104,7 @@ fn main() -> ExitCode {
             }
         }
         Operation::Convert(to) => {
-            let conversion = match convert(&request, to) {
+            let conversion = match convert_with(&request, to, invocation.options) {
                 Ok(conversion) => conversion,
                 Err(refusal) => {
                     eprintln!("{refusal}");
@@ -143,7 +144,7 @@ const USAGE: &str = "usage: aurora-service validate [--format <aurora|dxf|ifc>] 
                      [--join <metres>] [--limit <bytes>] < body\n       \
                      aurora-service convert --to <aurora|dxf|glb|ifc|obj|stl> \
                      [--format <aurora|dxf|ifc>] [--join <metres>] [--limit <bytes>] \
-                     < body > out";
+                     [--layers <per-level|per-class>] < body > out";
 
 /// Which refusal maps to which failure.
 ///
@@ -186,6 +187,8 @@ struct Invocation {
     format: Option<InputFormat>,
     tolerance: Option<Tolerance>,
     limit: usize,
+    /// The export options the flags named; all-default when none did.
+    options: ConvertOptions,
 }
 
 /// Why a command line was refused.
@@ -212,6 +215,8 @@ enum Bad {
     NotANumber(&'static str, String),
     /// A `--join` value that is not a usable tolerance.
     UnusableTolerance(f64),
+    /// A `--layers` value that names no policy.
+    UnknownLayers(String),
     /// `convert` with no `--to`.
     NoOutputFormat,
     /// `validate` with a `--to`.
@@ -237,6 +242,10 @@ impl fmt::Display for Bad {
                 names(f, OutputFormat::ALL.iter().map(|(spelling, _)| *spelling))
             }
             Self::NotANumber(flag, value) => write!(f, "{flag} wants a number, not {value}"),
+            Self::UnknownLayers(name) => {
+                write!(f, "unknown layer policy {name}: expected one of ")?;
+                names(f, ConvertOptions::LAYERS_ALL.iter().copied())
+            }
             Self::UnusableTolerance(join) => write!(
                 f,
                 "--join {join} is not a usable tolerance: it must be finite, positive and no \
@@ -273,6 +282,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
     let mut to: Option<OutputFormat> = None;
     let mut join: Option<f64> = None;
     let mut limit = MAX_INPUT_BYTES;
+    let mut options = ConvertOptions::default();
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -296,6 +306,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
                 limit = text
                     .parse::<usize>()
                     .map_err(|_| Bad::NotANumber("--limit", text))?;
+            }
+            Some("--layers") => {
+                let name = value(&mut args, "--layers")?;
+                options = ConvertOptions::parse_layers(&name).ok_or(Bad::UnknownLayers(name))?;
             }
             // A word is whatever is not a flag. The leading dash decides, which
             // is the trade every flag parser makes.
@@ -335,6 +349,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
         format,
         tolerance,
         limit,
+        options,
     })
 }
 
@@ -386,13 +401,29 @@ mod tests {
                 .operation,
             Operation::Convert(OutputFormat::Glb)
         );
+
+        // `--layers` joins the accepted flags (`TOOL-283`): it parses to the
+        // options the conversion answers with, and an unnamed policy is the
+        // default the service always passed.
+        let layered = parse(args(&["convert", "--to", "ifc", "--layers", "per-class"]))
+            .expect("a layer policy named");
+        assert_eq!(
+            layered.options,
+            ConvertOptions::parse_layers("per-class").expect("the same spelling")
+        );
+        assert_eq!(
+            parse(args(&["convert", "--to", "ifc"]))
+                .expect("no flag")
+                .options,
+            ConvertOptions::default()
+        );
     }
 
     /// Each refusal is its own sentence, because each sends the reader to a
     /// different part of the line they typed.
     #[test]
     fn a_line_that_does_not_parse_says_which_part() {
-        let cases: [(&[&str], Bad); 9] = [
+        let cases: [(&[&str], Bad); 11] = [
             (&[], Bad::NoOperation),
             (&["--format", "dxf"], Bad::NoOperation),
             (&["check"], Bad::UnknownOperation("check".into())),
@@ -408,6 +439,14 @@ mod tests {
             ),
             (&["convert"], Bad::NoOutputFormat),
             (&["validate", "--to", "glb"], Bad::OutputWithoutConversion),
+            (
+                &["convert", "--to", "ifc", "--layers", "per-storey"],
+                Bad::UnknownLayers("per-storey".into()),
+            ),
+            (
+                &["convert", "--to", "ifc", "--layers"],
+                Bad::MissingValue("--layers"),
+            ),
         ];
         for (line, expected) in cases {
             assert_eq!(parse(args(line)), Err(expected.clone()), "for {line:?}");
