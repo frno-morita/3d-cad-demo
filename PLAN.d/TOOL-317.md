@@ -44,7 +44,13 @@ behavior (that is TOOL-318's row, waived-unorderable with this one: either
 order composes -- 317 makes the constant platform-derived, 318's enforcement
 logic is unchanged either way). Do not touch dem.rs's retained formula
 terms (gridx3 + 72.V + 24.T prices f64 data, width-invariant) or
-tess.rs's u32 index format (a recorded decision, tess.rs:326-336).
+tess.rs's u32 index format (a recorded decision, tess.rs:326-336). Do not
+touch tess.rs's test module (`mod tests`, tess.rs:2275) or the
+ChordBudget/sagitta apparatus: TOOL-307/309/314 own tess.rs's test-only
+edits and depend on this row, so 317 keeps its own diff to the
+`DISPLAY_BYTE_BUDGET` doc-and-constant region and its consumers (draw.rs,
+pick.rs citations) -- a whole-file `cargo fmt` churning the test module is
+the realistic collision, and the ordering is exactly what makes it cheap.
 
 **The extension it leaves room for (D12).** Named: `from_address_space(bytes:
 u64)` -- the constructor TOOL-315's dual-build column lands, selected at
