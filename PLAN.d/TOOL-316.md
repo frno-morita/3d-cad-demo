@@ -1,4 +1,4 @@
-### TOOL-316 -- Watch wgpu v31 for the wasm64 web backend (PR 9836); on release re-probe the wasm32+memory64 and wasm64 builds (nightly + build-std, wasm-pack 0.15.0) and post the evidence table to TOOL-315's record
+### TOOL-316 -- Watch wgpu v31 for the wasm64 web backend (PR 9836); on release re-probe the wasm32+memory64 and wasm64 builds (nightly + build-std, wasm-pack 0.15.0) and post the evidence table to TOOL-315's record ... done 2026-08-16 (first checkpoint: v31 NOT released; re-probe deferred -- see the watch log at the foot)
 
 Filed by the 2026-08-16 Innovation evaluation panel (interop seat's row 1/4).
 Deps TOOL-300: both own PLAN.md (the lint overlap leg ordered it); 300's sweep
@@ -46,3 +46,27 @@ re-run: each wgpu release refreshes one row of it until TOOL-315's
 preconditions are all met, at which point the dual-build column flips without
 a new decision. If TOOL-315's record concludes the trigger never fires, this
 row closes as satisfied-by-record.
+
+**Watch log (newest first; the cadence made concrete).** Each entry is one
+check; a claimed run of this row either runs the re-probe (v31 exists) or
+appends one line and completes. Any session touching Cargo.lock for a wgpu
+bump reads the newest line first -- it names where to look and what "shipped"
+means, so the check costs one curl, never a re-derivation.
+
+- 2026-08-16 (`noctilucent.20260816-190416-176`): **v31 NOT released.**
+  crates.io index (the authoritative check:
+  `curl -s https://index.crates.io/wg/pu/wgpu` -- API v1's max_version field
+  returns null in this environment) lists 65 versions, newest `30.0.0`
+  (2026-07-01, our pin) plus 29.0.1..4 patch backports; no 31.x anywhere,
+  and `wgpu-types` agrees at 30.0.0, so no release-candidate split hides in
+  the family. PR #9836's entry sits intact in trunk CHANGELOG.md's
+  `## Unreleased` ("Support the wasm64-unknown-unknown target for the web
+  backend... requires a nightly toolchain with -Z build-std=std,panic_abort").
+  No course change recorded (done state (b) untouched). Local state
+  unchanged from the brief: stable-only toolchain, no
+  wasm64-unknown-unknown target installed; Cargo.lock pins wgpu 30.0.0,
+  wasm-bindgen 0.2.126 (>= 0.2.120, wasm64-ready), glow 0.17 (0.18 arrives
+  WITH v31, not before). **Next checkpoint:** any wgpu minor/major bump in
+  Cargo.lock, or the first `31.x` line in that index -- then the re-probe
+  (nightly + build-std, wasm-pack 0.15.0, both targets per the table above)
+  runs in a scratch tree.
