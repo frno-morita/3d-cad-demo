@@ -1,0 +1,1 @@
+TOOL-360	0	-	crate/tests/registry_reachability.rs	declare_consumer_files per-literal attribution: anchor each ElementOptions::declare to its CommandSpec::new literal in the same impl block (spec_in_impl's pattern) -- today's file-scoped sweep passes green when a two-literal file declares only one, so a minting tool in a mixed file can skip Class/Level/Name undeclared (IDEA-276)
