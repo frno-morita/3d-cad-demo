@@ -25,6 +25,11 @@
 //!   than silently chorded, because sweeping one wants a cylindrical
 //!   [`Surface`] variant that does not exist yet — accepting an input form later
 //!   is backwards-compatible, changing what an accepted form *means* is not.
+//!   The rejection is this channel's *runtime* guard — the value door, with no
+//!   compile tripwire, where the [`DrawnCurve`](crate::model::DrawnCurve) door
+//!   is a closed enum whose readers stop compiling. That asymmetry, both doors'
+//!   guards and every consumer's kind are audited in one place:
+//!   `model/curve.rs`, "The arc guard, audited" (TOOL-313).
 //!
 //! # Conventions
 //!

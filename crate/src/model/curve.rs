@@ -83,6 +83,61 @@
 //! same trade `crate/src/persist/topo.rs` already makes for
 //! [`Curve::Arc`](crate::kernel::topo::Curve::Arc): accepting a form later is
 //! backwards-compatible, withdrawing one is not.
+//!
+//! # The arc guard, audited (TOOL-313, 2026-08-16) — who breaks the build, who refuses at runtime
+//!
+//! An arc enters the codebase through exactly **two doors**, and the doors are
+//! guarded differently **by design**: a [`DrawnCurve`] is a closed enum, so
+//! its readers hold a *compile* guard, while a kernel
+//! [`Profile`](crate::kernel::ops::extrude::Profile) is an open struct of
+//! [`Curve`](crate::kernel::topo::Curve) rings assembled by value, so the one
+//! entry point there holds a *runtime* guard instead. This is the one place
+//! the asymmetry is stated; it is a checklist, not a unification — each call
+//! site's guard kind is that site's own design, and this audit changes none
+//! of them.
+//!
+//! **Compile guard — the irrefutable destructure.** `let DrawnCurve::Polyline(..)`
+//! with no fallback arm stops compiling the day the variant lands. Every live
+//! consumer holds it:
+//!
+//! | Consumer | Site | What it would owe an arc |
+//! | --- | --- | --- |
+//! | `Trim`/`Extend` engine | `command/tools/trim.rs:343` (boundary 361, walk 369) | segment intersection over a curved boundary |
+//! | `ExtrudeCrv` | `command/tools/extrude_crv.rs:198` | chord it, or refuse it — never sweep corners |
+//! | `Offset` | `command/tools/offset.rs:154` | a curved offset curve (the kernel takes a `PlanarCurve`, so the guard rides `DrawnCurve`'s) |
+//! | `Wall` axis | `command/tools/wall.rs:472` | a curved wall body — a wall is a swept profile |
+//! | Regen `profile_of` | `model/regen.rs:250` | as `ExtrudeCrv`: chord, or refuse |
+//! | `Drape` | `command/tools/drape.rs:152` | draping a curve reads its corners only |
+//! | Plan export | `persist/export/plan.rs:756` | a `PlanShape` has no arc form — chord on export |
+//! | `DOC ` save | `persist/doc.rs:1084` | the reserved tag `1`, in the section above |
+//! | Scene draw | `geometry/draw.rs:1971` | chording the arc is the variant author's |
+//! | Snap candidates | `snap.rs:1538` | an arc offers no `End`/`Mid`/`Center` as corners |
+//!
+//! (The remaining destructures are all in `#[cfg(test)]` code, which breaks
+//! the build alongside them; `Document::add_curve`/`curve` and
+//! [`DrawnCurve::transform`] handle the enum opaquely and need no guard.)
+//!
+//! **Runtime guard — the named refusal.** The `Profile` value channel cannot
+//! hold a compile guard: `Profile::new` takes `Vec<Curve>` and the kernel's
+//! [`Curve`](crate::kernel::topo::Curve) already has its `Arc` variant, so an
+//! arc enters by value with no type error anywhere downstream. The guard is
+//! [`ExtrudeError::CurvedProfileEdge`](crate::kernel::ops::extrude::ExtrudeError),
+//! refused per edge in `ring_corners` (`kernel/ops/extrude.rs:807`) — a match
+//! deliberately written without a catch-all so a *new* `Curve` variant is a
+//! compile error there, while today's `Arc` is the typed `Err`. Its
+//! load-bearing consequence is documented where it lives: containment is
+//! decided from corners, which bound a ring only while every edge is
+//! straight, so lifting the refusal is a behaviour change no compiler signs —
+//! the day `Curve::Arc` becomes sweepable, `kernel/ops/extrude.rs:1004`
+//! ("What it does not catch") owns that reasoning, and
+//! `an_arc_reaches_the_curved_edge_guard_before_containment` ties the two
+//! together.
+//!
+//! **The day `DrawnCurve::Arc` is minted:** the ten compile-guarded rows
+//! above stop the build — that is the tripwire — and the runtime-guarded
+//! `Profile` channel is this checklist's one written reminder that removing
+//! `CurvedProfileEdge` is a semantic act, not a refactor. The audit found no
+//! consumer holding neither guard.
 
 use crate::kernel::tol::Tolerance;
 use glam::{DAffine3, DVec3};

@@ -1,4 +1,4 @@
-### TOOL-313 -- Compile-guard audit: every DrawnCurve consumer holds either the irrefutable-match type guard or a named runtime refusal
+### TOOL-313 -- Compile-guard audit: every DrawnCurve consumer holds either the irrefutable-match type guard or a named runtime refusal -- done 2026-08-16 (`zodiacal.20260816-185550-64d`)
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (Geometry &

@@ -339,7 +339,9 @@ fn commit(run: &mut Run, workspace: &mut Workspace<'_>) -> Result<Effect, ToolEr
     // Irrefutable today, and written so the day `DrawnCurve::Arc` is
     // minted this stops compiling — the same guard `draw_curves` and the
     // pick keep, for the same reason. The engine walks *segments*, so the
-    // variant is the one fact it needs.
+    // variant is the one fact it needs. Every consumer's guard, and the one
+    // channel that holds a runtime refusal instead, is audited in
+    // `model/curve.rs` — "The arc guard, audited" (TOOL-313).
     let DrawnCurve::Polyline(subject_polyline) = subject;
 
     // The boundary as a flat walk: one picked curve, or every other curve

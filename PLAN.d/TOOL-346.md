@@ -13,6 +13,11 @@ the class recurred in its single-finding form — one **anchor** finding in
 landed `PLAN.d/TOOL-359.md` (a bare-basename citation of draw.rs's `outline`,
 where the checker wants the path form
 `crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
+landed `PLAN.d/TOOL-359.md` (a basename-form citation of `fn outline` in
+draw.rs — `cite:unchecked`: the broken form is quoted here as evidence and
+nothing in the repo carries it any more, TOOL-306's own commit repaired the
+cited file — where the checker wants the
+path form `crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
 file) blocked an unrelated `done`. The anchor leg has **no** `--only-frozen`
 landed `PLAN.d/TOOL-359.md` (the broken form was a bare-basename draw.rs
 anchored at fn outline — written without backticks here because the anchor
