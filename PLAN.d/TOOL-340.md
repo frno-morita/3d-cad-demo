@@ -6,7 +6,9 @@ consensus: three seats strongly agree, none dispute). Deps TOOL-300 (sweep
 first, so the schema change lands on a clean wave leg), TOOL-328/329/338
 (live scripts/task.sh owners the overlap leg orders it behind); it
 **supersedes TOOL-301 and TOOL-329** -- both shrink to deletion of the
-column they were filed to police.
+column they were filed to police. (TOOL-301's supersession EXECUTED
+2026-08-16, user-directed: done-superseded by
+borealis.20260816-184929-88d; this row now supersedes TOOL-329 alone.)
 
 **The evidence.** The stored wave column is the D41 failure shape in pure
 form: derivable data, stored, drifting, then read back as premise.
@@ -37,9 +39,9 @@ stored column exists"; the same-wave-as-dep class TOOL-301 was filed to
 flag cannot exist under derivation. `file` derives-and-compares against
 nothing (the write of the column disappears). Selftest fixtures assert
 the derived value, including the TOOL-287 case (a row with deep deps
-prints its depth, not a stored numeral). TOOL-301 and TOOL-329 are marked
-done-superseded by this row's completion (their subject no longer
-exists). Docs that name the column (task-proposal SKILL.md's row-format
+prints its depth, not a stored numeral). TOOL-329 is marked
+done-superseded by this row's completion (its subject no longer exists);
+TOOL-301 already is (2026-08-16, user-directed, see its own brief). Docs that name the column (task-proposal SKILL.md's row-format
 section) are updated in the same commit.
 
 **What it must not do.** Do not keep the column as a cache "for

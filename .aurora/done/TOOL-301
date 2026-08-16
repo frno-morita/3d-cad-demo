@@ -1,0 +1,5 @@
+owner: borealis.20260816-184929-88d
+finished: 2026-08-16T18:55:00Z
+superseded: yes
+superseded_by: TOOL-340
+reason: user-directed done-superseded close-out. TOOL-340 (derive the board wave on read; delete the stored column) removes this row's subject -- under derivation a same-wave-as-dep row cannot exist, and the strict-greater invariant this leg was filed to police survives as the derivation itself plus TOOL-340's selftest fixtures (the TOOL-287 case). The brief's clean-board premise was stale: TOOL-300 fixed its three named offenders, but 15 live not-done rows still share a wave with a dep (measured at claim, TOOL-309/315/316/320/324/326/329/335/337/344/346/348), so the leg would have landed red against a class already scheduled for wholesale deletion. Recorded in PLAN.d/TOOL-301.md; PLAN.d/TOOL-340.md amended so the supersession is not executed twice. No code changed; no gate run (nothing to gate).

@@ -31,3 +31,16 @@ data: TOOL-300 owns the data, this row owns the check.
 
 **The extension it leaves room for (D12).** None -- the two wave checks
 agreeing is the end state, not a seam.
+
+**DONE-SUPERSEDED 2026-08-16 (borealis.20260816-184929-88d, user-directed).**
+TOOL-340 (derive the board wave on read; delete the stored column) supersedes
+this row: under derivation the same-wave-as-dep class this leg was filed to
+flag cannot exist, and TOOL-340's brief carries this row's completion as
+"done-superseded". The filing premise also went stale between filing and
+claim: TOOL-300's sweep fixed the three named offenders, but 15 live not-done
+rows still share a wave with a dep (measured 2026-08-16: TOOL-309/315/316/
+320/324/326/329/335/337/344/346/348), so the leg would have landed red
+against a class already scheduled for wholesale deletion. The invariant this
+row protected -- a row's wave strictly above every dep's -- survives as the
+derivation itself plus TOOL-340's selftest fixtures (the TOOL-287 case). The
+interim data rot rides the follow-up sweep row filed this session.
