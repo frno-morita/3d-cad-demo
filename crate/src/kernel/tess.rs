@@ -939,7 +939,14 @@ impl TessCache {
     /// the band it sits in plus its neighbours, never the whole stride
     /// ladder. The number cites TOOL-176's probes and is allowed to move
     /// when they do; the *policy* is the deliverable.
-    pub const DISPLAY_BYTE_BUDGET: u64 = 384 * 1024 * 1024;
+    ///
+    /// Since `TOOL-317` the number is **derived, not stated**: it reads
+    /// [`PlatformBudget::wasm32_default`]'s
+    /// [`tess_display_byte_budget`](crate::kernel::budget::PlatformBudget::tess_display_byte_budget),
+    /// so the address-space assumption behind it moves with the import
+    /// ceiling and the undo-ring policy or not at all.
+    pub const DISPLAY_BYTE_BUDGET: u64 =
+        crate::kernel::budget::PlatformBudget::wasm32_default().tess_display_byte_budget();
 
     /// An empty cache whose meshes will be built against `origin`, evicting
     /// against [`TessCache::DISPLAY_BYTE_BUDGET`].

@@ -18,7 +18,9 @@
 //! | [`topo`] | 0.3, 0.4 | `Vertex`/`Edge`/`Loop`/`Face`/`Shell`/`Solid`, naming, validation |
 //! | [`ops`] | Phase 3 | Modelling operations that build solids |
 //! | [`tess`] | 0.5b | `Solid -> MeshData`; the f64->f32 and origin-offset boundary |
+//! | [`budget`] | TOOL-317 | `PlatformBudget`: the 4 GiB assumption, owned once |
 
+pub mod budget;
 pub mod geom;
 pub mod geotrait;
 pub mod ops;

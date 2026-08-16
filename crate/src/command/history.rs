@@ -216,7 +216,14 @@ impl History {
     /// [`History::heightfield_bytes`]. Revisable as ever:
     /// [`History::with_capacity`] exists for a caller that wants a different
     /// depth.
-    pub const DEFAULT_CAPACITY: usize = 64;
+    ///
+    /// Since `TOOL-317` the number is **derived, not stated**: it reads
+    /// [`PlatformBudget::wasm32_default`]'s
+    /// [`undo_ring_capacity`](crate::kernel::budget::PlatformBudget::undo_ring_capacity),
+    /// so the depth policy moves with the import ceiling and the display
+    /// budget or not at all.
+    pub const DEFAULT_CAPACITY: usize =
+        crate::kernel::budget::PlatformBudget::wasm32_default().undo_ring_capacity();
 
     /// A history whose only state is `initial`, retaining
     /// [`DEFAULT_CAPACITY`](History::DEFAULT_CAPACITY) undos.

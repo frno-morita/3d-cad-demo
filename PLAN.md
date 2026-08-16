@@ -3578,6 +3578,40 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       Suite: 1899 lib tests pass, 2 ignored; all four `check:core` legs
       green.
 
+- [x] `TOOL-317` — `PlatformBudget`: the 4 GiB assumption owned once, in
+      the pure kernel. **Done 2026-08-16** (`moonlit.20260816-184719-3a0`).
+      The address-space premise behind the terrain budget was scattered
+      across four independent constants, each carrying a prose citation of
+      the same tab wall — `RETAINED_IMPORT_CEILING_BYTES` ("one tab-wall
+      (~4 GB) minus the document"), `SIZE_WARNING_THRESHOLD_BYTES`,
+      `TessCache::DISPLAY_BYTE_BUDGET` and `History::DEFAULT_CAPACITY` — so
+      any one edited alone drifted from the others, and the wasm refusal
+      sentence cites numbers *derived* from them (a dishonest refusal is
+      worse than none, the architect seat). New
+      `crate/src/kernel/budget.rs` holds `PlatformBudget`, a fieldless
+      pure-kernel type whose sole inhabitant is `wasm32_default()` and
+      whose derived reads — `retained_import_ceiling_bytes`,
+      `size_warning_threshold_bytes`, `tess_display_byte_budget`,
+      `undo_ring_capacity` — are what the four associated constants now
+      read (a `const fn` chain: `TessCache::new`/`History::new` are const
+      constructors, so the constants stay the value surface and the type
+      stays the derivation). The undo-ring policy read
+      `undo_ring_heightfield_bytes(&History)` **consumes**
+      `History::heightfield_bytes()` — TOOL-242's measured distinct-grids
+      model stays the single source; the budget never re-prices the ring.
+      Zero behaviour change, pinned by the type's own tests: each derived
+      read asserted equal to the constant it replaced, and the ring read
+      asserted identical to the measure over a real terrain `History`.
+      Constants only — no runtime detection, no `cfg`, no
+      `from_address_space` yet: that constructor is the recorded extension
+      TOOL-315's dual-build column lands, and when it does the diff touches
+      this file's constructor set only. Suite: 2003 lib tests pass, 2
+      ignored; all four `check:core` legs green. `done` needed one
+      pre-existing anchor repair: `PLAN.d/TOOL-359.md`'s bare
+      `draw.rs#fn outline` resolved nowhere (a path-form repair under
+      TOOL-306 had shortened it past the checker) — re-pointed at
+      `crate/src/geometry/draw.rs#fn outline`.
+
 - [x] `TOOL-318` — the summed multi-Site retained budget enforced at
       terrain import: the warn-only seam becomes refusal-with-advice past
       the ceiling. **Done 2026-08-16** (`thunder.20260816-122346-178`).

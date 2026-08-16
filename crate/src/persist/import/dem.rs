@@ -183,7 +183,14 @@ pub const MODEL_DOMAIN_HALF_EXTENT: f64 = 1e4;
 /// (`TOOL-149`) the same threshold applies to the *summed* estimate
 /// [`DemEstimate::grid_bytes`] returns for a window list, so the number needs
 /// no revisiting — only its caller changes.
-pub const SIZE_WARNING_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+///
+/// Since `TOOL-317` the number is **derived, not stated**: it reads
+/// [`PlatformBudget::wasm32_default`]'s
+/// [`size_warning_threshold_bytes`](crate::kernel::budget::PlatformBudget::size_warning_threshold_bytes),
+/// so the address-space assumption behind it moves with the retained ceiling
+/// and the display budget or not at all.
+pub const SIZE_WARNING_THRESHOLD_BYTES: u64 =
+    crate::kernel::budget::PlatformBudget::wasm32_default().size_warning_threshold_bytes();
 
 /// The **retained-set** estimate past which an `ImportTerrain` run **refuses**
 /// rather than warns: **3 GiB** (task `TOOL-213`).
@@ -239,7 +246,14 @@ pub const SIZE_WARNING_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 /// one import, and the verdict [`DemEstimate::retained_verdict`] returns
 /// refuses it whole when the tiles' summed retained set passes this number,
 /// which is what stops N sub-ceiling tiles accumulating past it.
-pub const RETAINED_IMPORT_CEILING_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+///
+/// Since `TOOL-317` the number is **derived, not stated**: it reads
+/// [`PlatformBudget::wasm32_default`]'s
+/// [`retained_import_ceiling_bytes`](crate::kernel::budget::PlatformBudget::retained_import_ceiling_bytes),
+/// so the address-space assumption behind it moves with the warning
+/// threshold and the display budget or not at all.
+pub const RETAINED_IMPORT_CEILING_BYTES: u64 =
+    crate::kernel::budget::PlatformBudget::wasm32_default().retained_import_ceiling_bytes();
 
 /// How many lines a valid ESRI ASCII grid header can occupy before its first
 /// sample row: the six known keys in any order. A seventh key-shaped line is
