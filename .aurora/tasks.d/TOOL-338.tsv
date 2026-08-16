@@ -1,0 +1,1 @@
+TOOL-338	0	-	scripts/task.sh	Filing-rate tripwire: when >N rows are filed from evaluation passes in one day without an intervening product commit, task.sh file prints a one-line advisory naming the count (35 rows vs 1 commit on 2026-08-16 was only visible because a panel counted by hand; advisory, never a gate)
