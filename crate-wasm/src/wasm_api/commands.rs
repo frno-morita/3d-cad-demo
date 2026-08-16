@@ -862,6 +862,71 @@ fn catalog_entry(spec: &CommandSpec) -> String {
     }
 }
 
+/// The sentence one event owes the user, channelled.
+///
+/// **The channel is the type, not a convention.** [`App::settle`] learns which
+/// of the two a sentence is — a tool's commit refusal, a performed command's
+/// refusal, a query's readout, an import's report — and the export at the top
+/// of the call stack honours it: a [`Settled::Refusal`] is written into
+/// [`PromptState::error`] (the chrome's destructive `fileError` styling), a
+/// [`Settled::Report`] into the session's message and so the muted `fileNotice`
+/// record styling. Until TOOL-275 both crossed as the one `Option<String>`
+/// return, which `command_input` wrote into `error` — so a *refusal* the
+/// `ImportTerrain` placement produced (the memory guard's "would retain ~X past
+/// the ceiling", `import_terrain_core`'s `Err`) styled itself as a record beside
+/// genuine import reports: TOOL-220's lie in the other direction. Splitting the
+/// type is what lets a refusal reach the error channel while a report keeps the
+/// message one, with no change to what either says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// Nothing to say — a command that asked its next question or ended with no
+    /// readout owed.
+    Silent,
+    /// A refusal: the command did not happen. Crosses in `PromptState::error`.
+    Refusal(String),
+    /// A record or readout: the command happened, or answered a query. Crosses
+    /// in the session's message (`PromptState::message`).
+    Report(String),
+}
+
+impl Settled {
+    /// The channel for a *performed* command's `Option<String>` (`perform` and
+    /// the answers this file owns, which share its contract): the sentence is a
+    /// refusal — the command did not happen — in every arm but the listing
+    /// reports. A performed command that ran owes no sentence, so `Some` here is
+    /// always a refusal.
+    fn from_perform(sentence: Option<String>) -> Settled {
+        match sentence {
+            Some(sentence) => Settled::Refusal(sentence),
+            None => Settled::Silent,
+        }
+    }
+
+    /// The channel for an `ImportTerrain` run's `Result<Option<String>,
+    /// String>`: `Ok(Some)` is the import's report (a record, the message
+    /// channel), `Err` a refusal (the error channel), `Ok(None)` a mid-flight
+    /// question (the first corner asked the second's — nothing to say yet).
+    /// This is the seam TOOL-275 draws — a refusal that crossed as a message
+    /// read as a record beside genuine import reports.
+    fn from_import(result: Result<Option<String>, String>) -> Settled {
+        match result {
+            Ok(Some(report)) => Settled::Report(report),
+            Ok(None) => Settled::Silent,
+            Err(refusal) => Settled::Refusal(refusal),
+        }
+    }
+
+    /// Collapse to the bare sentence for the one caller that predates the split
+    /// and reports through the error channel either way — the click's refusal
+    /// seam (`pointer.rs`), where every sentence it can carry is a refusal.
+    pub(super) fn into_sentence(self) -> Option<String> {
+        match self {
+            Settled::Silent => None,
+            Settled::Refusal(sentence) | Settled::Report(sentence) => Some(sentence),
+        }
+    }
+}
+
 /// Which way along the undo ring one step is taken.
 ///
 /// **One parameter rather than two near-identical methods.** Undo and redo
@@ -911,7 +976,7 @@ impl App {
     /// `Document` on purpose, so the fact is pushed in here, per event — see the
     /// comment on the assignment for why that beats telling it at each of the
     /// four places a document's unit can change.
-    pub(super) fn dispatch(&mut self, event: CommandEvent) -> Option<String> {
+    pub(super) fn dispatch(&mut self, event: CommandEvent) -> Settled {
         // The session reads an unsuffixed typed length in the document's
         // display unit (`1.7`), and this is where it is told what that unit is:
         // the one path in the app that hands *text* to the parser.
@@ -987,7 +1052,7 @@ impl App {
     /// can be refused by the kernel, and it is the last pick of the command, so
     /// there is no next prompt to carry the sentence. [`App::click`] hands it on
     /// to the export that can show it.
-    pub(super) fn answer(&mut self, answer: &Answer) -> Option<String> {
+    pub(super) fn answer(&mut self, answer: &Answer) -> Settled {
         let before = self.before_command();
         let curves = self.selected_curve_ids();
         // The pick a click named, recorded by `pointer.rs` on the way here
@@ -1149,7 +1214,7 @@ impl App {
     /// stack ([`Aurora::command_input`] and [`Aurora::pointer_click`]) already
     /// hand back a [`PromptState`], and both write it into
     /// [`PromptState::error`].
-    pub(super) fn settle(&mut self, outcome: Outcome, before: &Before) -> Option<String> {
+    pub(super) fn settle(&mut self, outcome: Outcome, before: &Before) -> Settled {
         // A tool that refuses to commit says why in the kernel's own terms
         // (`ToolError`), and the command has already ended by the time it does.
         // The sentence is *both* logged and returned: the log is for whoever is
@@ -1197,7 +1262,10 @@ impl App {
         // which is the only case this file performs.
         if let Reply::Started(id) = outcome.reply {
             if !self.runner.is_running() && outcome.commit.is_none() {
-                return self.perform(id);
+                // A performed command's sentence is a refusal in every arm but
+                // the listing reports, so the whole return takes the refusal
+                // channel — see `Settled::from_perform`.
+                return Settled::from_perform(self.perform(id));
             }
         }
 
@@ -1216,20 +1284,25 @@ impl App {
         // above cannot have run, and neither can the match below (`2.15`). The
         // two sentences cannot coexist — a commit is `Ok` or `Err`, never both.
         if self.runner.is_running() || outcome.commit.is_some() {
-            return refused.or(report);
+            return refused
+                .map(Settled::Refusal)
+                .or_else(|| report.map(Settled::Report))
+                .unwrap_or(Settled::Silent);
         }
         match (&outcome.reply, self.running_command().as_deref()) {
             (Reply::Answered(Answer::Keyword(keyword)), Some(UNITS)) => {
                 let keyword = keyword.clone();
-                self.apply_display_unit(&keyword)
+                Settled::from_perform(self.apply_display_unit(&keyword))
             }
             // `New` is the listing prompt's only keyword and the session
             // resolves an answer against that list, so the keyword is not
             // re-read here: there is nothing else it can be.
-            (Reply::Answered(Answer::Keyword(_)), Some(LEVEL)) => self.ask_level_elevation(),
+            (Reply::Answered(Answer::Keyword(_)), Some(LEVEL)) => {
+                Settled::from_perform(self.ask_level_elevation())
+            }
             (Reply::Answered(Answer::Number(elevation)), Some(LEVEL)) => {
                 let elevation = *elevation;
-                self.create_level(elevation)
+                Settled::from_perform(self.create_level(elevation))
             }
             // Two keywords ride this command (`F7b`): `Clear` on the first
             // prompt, `Skip` on the two optional ones. The scratch count is
@@ -1238,34 +1311,38 @@ impl App {
             // and each prompt declares only its own, so a word that resolved
             // is the one that prompt offered.
             (Reply::Answered(Answer::Keyword(_)), Some(SITE_LOCATION)) => {
-                match self.site_scratch.collected() {
+                Settled::from_perform(match self.site_scratch.collected() {
                     0 => self.clear_georef(),
                     // Rotation skipped: ask the scale question instead of
                     // answering it.
                     3 => self.ask_site_scale(),
                     // Scale skipped: place with the defaults.
                     _ => self.place_site_location(),
-                }
+                })
             }
             (Reply::Answered(Answer::Number(value)), Some(SITE_LOCATION)) => {
                 let value = *value;
-                self.answer_site_location(value)
+                Settled::from_perform(self.answer_site_location(value))
             }
             // The z-interval is the only number this command asks for.
             (Reply::Answered(Answer::Number(interval)), Some(CONTOUR)) => {
                 let interval = *interval;
-                self.place_contour(interval)
+                Settled::from_perform(self.place_contour(interval))
             }
-            // The whole grid, or the `Window=` bbox: one keyword on the first
-            // prompt, and no other keyword rides this command.
+            // `ImportTerrain`, the row this split exists for. A run that ends
+            // here either placed the terrain — its report is a record, the
+            // message channel — or refused it (the memory guard's "would
+            // retain ~X past the ceiling", `import_terrain_core`'s `Err`), and
+            // a refusal styled as a record is the lie TOOL-275 removes. The
+            // `Result` the placement now returns carries the difference.
             (Reply::Answered(Answer::Keyword(_)), Some(IMPORT_TERRAIN)) => {
-                self.place_import_terrain()
+                Settled::from_import(self.place_import_terrain())
             }
             (Reply::Answered(Answer::Point(point)), Some(IMPORT_TERRAIN)) => {
                 let corner = *point;
-                self.answer_import_terrain_window(corner)
+                Settled::from_import(self.answer_import_terrain_window(corner))
             }
-            _ => None,
+            _ => Settled::Silent,
         }
     }
 
@@ -2399,11 +2476,11 @@ impl App {
     /// asks for the second; the second places. Both arrive as model points and
     /// cross into the grid's easting/northing at the placement — one
     /// conversion, at the one place both are known.
-    fn answer_import_terrain_window(&mut self, corner: DVec3) -> Option<String> {
+    fn answer_import_terrain_window(&mut self, corner: DVec3) -> Result<Option<String>, String> {
         if !self.state.document.is_georeferenced() {
             // The prompt said corners are unavailable here; a scripted or
             // stale answer is ordinary input, refused with the reason.
-            return Some(
+            return Err(
                 "the document is not georeferenced; answer `All` and the window re-anchors"
                     .to_owned(),
             );
@@ -2421,7 +2498,9 @@ impl App {
                     log::error!("aurora: the ImportTerrain window prompt could not be asked");
                     self.session.finish();
                 }
-                None
+                // The first corner asked the second's question; the run is
+                // mid-flight and owes no sentence yet.
+                Ok(None)
             }
             // The second corner: place with both.
             Some(_) => self.place_import_terrain(),
@@ -2430,7 +2509,7 @@ impl App {
             // refusal one prompt later.
             None => {
                 self.session.finish();
-                Some("no terrain file was read; pick a .asc first".to_owned())
+                Err("no terrain file was read; pick a .asc first".to_owned())
             }
         }
     }
@@ -2446,20 +2525,20 @@ impl App {
     /// TOOL-140's horizontal rule); `Base=`, `Stride=` and `Fill=` arrive in
     /// the units their questions state, and `Datum=` reads exactly like
     /// [`App::site_location_datum`], the seam TOOL-138 shaped for this reuse.
-    fn place_import_terrain(&mut self) -> Option<String> {
+    fn place_import_terrain(&mut self) -> Result<Option<String>, String> {
         let import = match self.terrain_import_options() {
             Ok(import) => import,
             Err(refusal) => {
                 self.session.finish();
                 TERRAIN_SCRATCH.with(|scratch| *scratch.borrow_mut() = None);
-                return Some(refusal);
+                return Err(refusal);
             }
         };
         let held = TERRAIN_SCRATCH.with(|scratch| scratch.borrow_mut().take());
         let Some(held) = held else {
             log::error!("aurora: ImportTerrain placed with no DEM bytes held");
             self.session.finish();
-            return Some("no terrain file was read; pick a .asc first".to_owned());
+            return Err("no terrain file was read; pick a .asc first".to_owned());
         };
         let mut import = import;
         // The sidecar rides with the bytes it was delivered beside: the CRS
@@ -2514,7 +2593,7 @@ impl App {
                     ),
                     None => String::new(),
                 };
-                return Some(format!(
+                return Err(format!(
                     "this import would retain ~{} — grid, display and pick meshes, \
                      bounds cache and undo records — past the {} ceiling the WASM tab \
                      holds (~4 GB; the measured 8192² tile is 5.7 GB at display \
@@ -2527,8 +2606,8 @@ impl App {
         let result = self.import_terrain(&held.bytes, &import);
         self.session.finish();
         match result {
-            Ok((_, outcome)) => Some(terrain_report(&outcome)),
-            Err(refusal) => Some(refusal),
+            Ok((_, outcome)) => Ok(Some(terrain_report(&outcome))),
+            Err(refusal) => Err(refusal),
         }
     }
 
@@ -3130,13 +3209,18 @@ impl Aurora {
     #[wasm_bindgen(js_name = commandInput)]
     pub fn command_input(&self, text: &str) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        let refusal = app.dispatch(CommandEvent::Input(text.to_owned()));
+        let settled = app.dispatch(CommandEvent::Input(text.to_owned()));
         let mut prompt: PromptState = app.session.prompt_state().into();
-        // Only on refusal, for `rewind`'s reason: on any other path the
-        // session's own error stands, and a performed command must not dismiss
-        // a message it had nothing to do with.
-        if refusal.is_some() {
-            prompt.error = refusal;
+        // A refusal crosses in `error`, for `rewind`'s reason: on any other
+        // path the session's own message stands, and a performed command must
+        // not dismiss one it had nothing to do with. A report crosses in
+        // `message` — `finish` cleared the session's, so this is what the
+        // chrome's `fileNotice` shows as the record. The `Settled` type
+        // decides which; the string never carries its own channel (TOOL-275).
+        match settled {
+            Settled::Refusal(refusal) => prompt.error = Some(refusal),
+            Settled::Report(report) => prompt.message = report,
+            Settled::Silent => {}
         }
         prompt
     }

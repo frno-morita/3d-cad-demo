@@ -332,7 +332,11 @@ impl App {
         // just taken to the same cursor. Without it a typed distance after a
         // click would be refused until the user nudged the mouse (`1.10`).
         self.sync_aim();
-        refusal
+        // A click's sentence is always a refusal — the pick that completed the
+        // command is the one the kernel could refuse — so it collapses to the
+        // bare sentence and keeps the error channel it always had (TOOL-275's
+        // `Settled` split: the refusal/report difference lives in `settle`).
+        refusal.into_sentence()
     }
 
     /// Resolve a pointer position, in device pixels within the viewport, to the
