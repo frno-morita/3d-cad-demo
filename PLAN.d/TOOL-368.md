@@ -23,8 +23,8 @@ the fix shape: a ring resampled to every edge sample has deviation exactly 0
 kept grid's perimeter one sample at a time (the strided import's kept
 samples, far edge included), instead of the four corners; a rough-edged
 fixture that refuses today imports cleanly; the ring construction is shared
-or mirrored with `geometry/seed.rs#fn terrain_boundary` and says so; the
-refusal path for genuinely bad boundaries is unchanged.
+or mirrored with `crate/src/geometry/seed.rs#fn terrain_boundary` and says
+so; the refusal path for genuinely bad boundaries is unchanged.
 
 **What it must not do.** Do not touch `crate/src/kernel/ops/terrain.rs` —
 the builder's chord check is correct and is TOOL-310's file; the fix is
