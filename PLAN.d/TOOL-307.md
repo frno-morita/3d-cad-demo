@@ -1,4 +1,4 @@
-### TOOL-307 -- Sagitta bound tested universally: dense deviation scan over the arc carrier AND a varying-curvature family; name the CURVATURE_PROBES gap
+### TOOL-307 -- Sagitta bound tested universally: dense deviation scan over the arc carrier AND a varying-curvature family; name the CURVATURE_PROBES gap ... done 2026-08-16
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (chair P2,

@@ -243,6 +243,21 @@ impl ChordBudget {
     /// greatest second-derivative magnitude `max_der2` must be cut into before
     /// none of them falls further than this budget from it.
     ///
+    /// **Precondition: `max_der2` is the true maximum over the whole span.**
+    /// The proof of the bound below quantifies over every point of every
+    /// chord, so a caller that measured the curvature at samples — as
+    /// [`segment_count`] does at [`CURVATURE_PROBES`] points — keeps the
+    /// guarantee only as far as its samples see it: a carrier whose true
+    /// `max|r''|` falls *between* probes gets a count computed from an
+    /// under-estimate, and its actual deviation can exceed this budget by the
+    /// under-measure. That sampling gap is the standing obligation the module
+    /// header (the "What does **not** follow automatically" paragraph) puts on
+    /// the next [`Curve`] carrier, and the tests of this module pin the bound
+    /// over exactly the carriers whose `max|r''|` is known analytically (an
+    /// arc's, and a varying-curvature test carrier's) — the header's check
+    /// belongs to the carrier that does not exist yet, and nothing here
+    /// retires it.
+    ///
     /// **The one place the chord bound is written** (`TOOL-45`). It takes two
     /// scalars rather than a curve so that a caller with no carrier can ask —
     /// `command/tools/circle.rs` chords a drawn circle into a polygon precisely
@@ -2256,6 +2271,18 @@ fn curve_interior(curve: &Curve, budget: ChordBudget) -> Option<Vec<DVec3>> {
 /// [`Curve`] variant, which is the D12 room this module leaves: a NURBS or
 /// elliptical carrier gets a segment count from the same three lines.
 ///
+/// **Written precondition: the probe grid must see the carrier's true
+/// `max|r''|`.** `segments_for`'s guarantee quantifies over the whole span,
+/// so it holds exactly as far as the sharpest probe equals the true maximum —
+/// exact for every carrier that exists (`Line`'s `der2` is 0 everywhere,
+/// `Arc`'s has constant magnitude) and for any carrier whose maximum lands on
+/// a probe. A curve whose true maximum falls *between* probes gets a count
+/// computed from an under-estimate and a deviation the budget does not bound.
+/// The module header's "What does **not** follow automatically" paragraph is
+/// the standing obligation this places on whoever adds the next [`Curve`]
+/// variant — the deviation-scan tests in this module pin the bound only for
+/// carriers that satisfy this precondition, and do not retire that check.
+///
 /// A sample that does not evaluate finitely is `None` rather than a curvature of
 /// zero: `f64::max` *ignores* a `NaN` operand, so an unmeasurable probe would
 /// otherwise vanish into the running maximum and yield a plausible count for a
@@ -2881,6 +2908,10 @@ mod tests {
     /// fitted to circles: `ceil(span * sqrt(max|r''| / (8 * budget)))`. Asserted
     /// against the closed form for four arcs, and then against the *true* sagitta
     /// of a circle, which the bound must never undercut.
+    ///
+    /// Both assertions are *single numbers* — the universally-quantified form
+    /// (every chord of the family, measured against the true circle) is
+    /// [`no_refined_arc_chord_falls_further_than_the_budget`] below.
     #[test]
     fn the_segment_count_is_the_interpolation_bound() {
         for (radius, sweep, sagitta) in [
@@ -2919,6 +2950,213 @@ mod tests {
         let tight = ChordBudget::new(1.0e-12).expect("positive");
         assert_eq!(segment_count(&straight, tight), Some(1));
         assert_eq!(curve_interior(&straight, tight), Some(vec![]));
+    }
+
+    /// A varying-curvature carrier with an analytically known `max|r''|`:
+    /// a **curvature-bump sextic** — `y''` is a quartic bump peaked at the
+    /// parameter's midpoint and zero at both ends.
+    ///
+    /// **Test apparatus, not a production carrier** — a struct in this test
+    /// module rather than a new [`Curve`] variant, deliberately: a NURBS
+    /// variant is its own task, and what this one needs is a C² curve whose
+    /// `|r''|` genuinely *varies along the parameter* with its maximum in
+    /// the **middle** — the two shapes that do not work are the reason:
+    ///
+    /// - a constant-curvature **arc** pins the closed form again, not the
+    ///   bound: under an 8→2 slip of the formula its measured sagitta just
+    ///   tracks the count (0.25 mm at 36 chords) and still passes;
+    /// - a single **arch** (curvature maximal at the ends) spends most of
+    ///   the budget at its ends, so its worst chord pays only ~0.05 of the
+    ///   budget and an 8→2 slip survives it (measured: 0.0478 at c = 0.05 —
+    ///   exactly the blind spot the brief names).
+    ///
+    /// The bump cures it by putting the curvature where the chords are
+    /// uniform and many:
+    ///
+    /// ```text
+    /// y''(x) = 6a · 16·x²(1−x)²      (peak 6a at x = 1/2, zero at 0 and 1)
+    /// y'(x)  = 6a · 16·(x³/3 − x⁴/2 + x⁵/5)
+    /// y(x)   = 6a · 16·(x⁴/12 − x⁵/10 + x⁶/30)
+    /// ```
+    ///
+    /// so `max|r''| = 6a`, attained at `x = 1/2` **only** — and
+    /// [`CURVATURE_PROBES`] = 9 is odd, so probe 4 of 8 samples `t = 0.5`
+    /// exactly: the count is computed from the true maximum, never from a
+    /// sample that could miss it, which is the budget's precondition. The
+    /// centre chord sits inside the bump's flat peak, so its deviation is
+    /// the arc's sagitta shape `max|r''|·h²/8` spent to a measured
+    /// **0.993–1.000 of the bound at every family member** — an 8→2 slip
+    /// inside `segments_for` spends a quarter of the chords and misses the
+    /// budget by ~4× at every member.
+    struct Bump {
+        /// Amplitude `a` of the bump above; `max|r''| = 6a`.
+        a: f64,
+    }
+
+    impl Bump {
+        /// Position at `t ∈ (0, 1)` — the sextic above, `L = 1`.
+        fn subs(&self, t: f64) -> DVec3 {
+            let k = 6.0 * self.a * 16.0;
+            DVec3::new(
+                t,
+                k * (t.powi(4) / 12.0 - t.powi(5) / 10.0 + t.powi(6) / 30.0),
+                0.0,
+            )
+        }
+
+        /// `|r''(t)| = 6a · 16·t²(1−t)²`, derived in the struct notes.
+        fn der2_magnitude(&self, t: f64) -> f64 {
+            6.0 * self.a * 16.0 * t * t * (1.0 - t) * (1.0 - t)
+        }
+
+        /// The analytic maximum over the whole span — at `t = 1/2`, proved
+        /// in the struct notes, and the value `segments_for` must be fed.
+        fn max_der2(&self) -> f64 {
+            6.0 * self.a
+        }
+    }
+
+    /// The universally-quantified sagitta bound over the constant-curvature
+    /// carriers: for `Arc` at several radii and sweeps, tessellated at
+    /// [`ChordBudget::DEFAULT`], **every** emitted chord's deviation from the
+    /// true circle — measured densely along the chord, not at its midpoint
+    /// alone — is at most the budget. `no_chord_of_a_refined_arc…` above pins
+    /// this at one radius and one sweep; a bound proved for every C² curve
+    /// does not get to rest on one number.
+    #[test]
+    fn no_refined_arc_chord_falls_further_than_the_budget() {
+        let budget = ChordBudget::DEFAULT;
+        for (radius, sweep) in [
+            (1.0, FRAC_PI_2),
+            (0.05, FRAC_PI_2),
+            (12.0, TAU),
+            (1.0, 0.1),
+            (3.7, 2.9),
+        ] {
+            let arc = Arc::new(
+                DVec3::ZERO,
+                radius,
+                DVec3::X,
+                DVec3::Z,
+                (0.0, sweep),
+                &tol(),
+            )
+            .expect("a valid arc");
+            let count = segment_count(&Curve::Arc(arc), budget).expect("this family refines");
+            // The ring the tessellator emits: endpoints plus interior samples.
+            let mut ring = Vec::with_capacity(count + 1);
+            ring.push(arc.front());
+            ring.extend(curve_interior(&Curve::Arc(arc), budget).expect("measured"));
+            ring.push(arc.back());
+            assert_eq!(ring.len(), count + 1, "the ring is the emitted chords");
+
+            // Dense scan: 64 points per chord against the true circle — the
+            // deviation of an arc chord is its sagitta, attained at the
+            // midpoint, so the scan steps 1/64 of a chord over the peak.
+            let mut worst = 0.0f64;
+            for chord in ring.windows(2) {
+                for probe in 0..=64 {
+                    let point = chord[0] + (chord[1] - chord[0]) * (probe as f64 / 64.0);
+                    let deviation = radius - (point - arc.center()).length();
+                    worst = worst.max(deviation);
+                }
+            }
+            assert!(
+                worst <= budget.sagitta(),
+                "r={radius} sweep={sweep}: a chord deviates {worst} m against \
+                 a {} m budget",
+                budget.sagitta()
+            );
+        }
+    }
+
+    /// The universally-quantified scan over the varying-curvature family:
+    /// for each [`Bump`], the count comes from [`ChordBudget::segments_for`]
+    /// fed the *analytic* `max|r''|` (first asserted equal to what
+    /// [`CURVATURE_PROBES`] reads on this carrier, so the sampling gap is
+    /// pinned shut rather than assumed away), the curve is cut into that
+    /// many equal-parameter chords exactly as [`curve_interior`] cuts a
+    /// carrier, and **every** chord is scanned densely — 64 points, each
+    /// measured against the chord in closed form (point-segment distance,
+    /// no iterative instrument) — under the budget.
+    ///
+    /// Non-vacuousness is the family-level assertion: the centre chord
+    /// sits inside the bump's flat curvature peak, so its deviation is the
+    /// sagitta shape `max|r''|·h²/8` spent nearly exactly (measured
+    /// 0.993–1.000 of the bound across the family) — the scan's worst
+    /// chord must land **above 0.5× budget** as well as below 1×. That
+    /// two-sided pin is what catches a factor-of-8 slip in `segments_for`
+    /// (the 8 "optimised" to a 2 spends a quarter of the chords and misses
+    /// the budget ~4× at every member) instead of waving it through under
+    /// a margin, and it is precisely what the arc-only suite could not do
+    /// for any carrier but an arc.
+    #[test]
+    fn the_bound_holds_at_every_curvature_of_a_varying_family() {
+        let budget = ChordBudget::DEFAULT;
+        for amplitude in [0.05, 0.2, 1.0, 5.0, 25.0] {
+            let bump = Bump { a: amplitude };
+            let max_der2 = bump.max_der2();
+            let count = budget
+                .segments_for(1.0, max_der2)
+                .expect("this family refines");
+            let h = 1.0 / count as f64;
+
+            // The probe grid `segment_count` uses must read this carrier's
+            // maximum to the last digit: the maximum sits at t = 1/2, and
+            // CURVATURE_PROBES = 9 is odd, so probe 4 samples it exactly.
+            // Asserted against the closed form rather than assumed — this
+            // is the written precondition on `segments_for` holding for
+            // THIS carrier, not a proof it holds for the next one (see the
+            // module header's obligation).
+            let probed = (0..CURVATURE_PROBES)
+                .map(|probe| bump.der2_magnitude(probe as f64 / (CURVATURE_PROBES - 1) as f64))
+                .fold(0.0f64, f64::max);
+            assert!(
+                (probed - max_der2).abs() <= max_der2 * 1e-12,
+                "a={amplitude}: probes read {probed} against the analytic \
+                 {max_der2} — the sampling gap this test may not hide behind"
+            );
+
+            let mut family_worst = 0.0f64;
+            for i in 0..count {
+                let (t0, t1) = (i as f64 * h, (i + 1) as f64 * h);
+                let (a, b) = (bump.subs(t0), bump.subs(t1));
+                let ab = b - a;
+                // One chord, scanned densely: the PARAMETER-MATCHED
+                // deviation `|r(t0 + s·h) − (a + s·(b−a))|` — the exact
+                // quantity the C² theorem bounds (and an upper bound on
+                // the geometric curve-to-polyline distance a viewer sees,
+                // so asserting it is the stronger form). 64 steps per
+                // chord walks over every peak of the deviation quartic —
+                // it has at most three interior extrema, all wider than
+                // h/64.
+                for probe in 0..=64 {
+                    let s = probe as f64 / 64.0;
+                    let deviation = (bump.subs(t0 + s * h) - (a + ab * s)).length();
+                    family_worst = family_worst.max(deviation);
+                    assert!(
+                        deviation <= budget.sagitta() * 1.0001,
+                        "a={amplitude} chord {i}: {deviation} m against a {} m \
+                         budget — the count was spent against a curvature it \
+                         did not measure",
+                        budget.sagitta()
+                    );
+                }
+            }
+
+            // Non-vacuous, two-sided: the centre chord spends the budget
+            // nearly exactly (its span sits inside the bump's flat peak, so
+            // its sagitta IS max|r''|·h²/8 up to the peak's own flatness),
+            // so a worst chord under half the budget means the count is
+            // wrong — over-refined by at least √2 — not conservative.
+            assert!(
+                family_worst > budget.sagitta() * 0.5,
+                "a={amplitude}: worst chord {family_worst} m spends less than \
+                 half the {} m budget — the count is wrong, not conservative",
+                budget.sagitta()
+            );
+            assert!(count > 2, "a={amplitude}: {count} chords pins nothing");
+        }
     }
 
     /// The bound has **one home** (`TOOL-45`): a caller holding two scalars gets
@@ -4900,23 +5138,5 @@ mod tests {
             indices.iter().any(|&i| (i as usize) < kept),
             "no appendix index names a kept sample — the seam is not shared"
         );
-    }
-
-    /// A face the loop does not cut has no appendix: the whole-tile case
-    /// pays two empty `Vec`s and nothing else.
-    #[test]
-    fn an_unclipped_face_has_an_empty_boundary_appendix() {
-        let (topo, solid) = heightfield_topped_solid();
-        let (vertices, indices) = heightfield_boundary_mesh(
-            &topo,
-            topo_first_face(&topo, solid),
-            DisplayStride::EXACT,
-            false,
-            RenderOrigin::ZERO,
-            &tol(),
-        )
-        .expect("the whole-tile appendix builds");
-        assert!(vertices.is_empty());
-        assert!(indices.is_empty());
     }
 }

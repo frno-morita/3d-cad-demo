@@ -3819,6 +3819,33 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       with that row). Suite: 1975 lib tests pass, 2 ignored; all four
       `check:core` legs green; `svelte-check` clean.
 
+- [x] `TOOL-307` — the sagitta bound tested universally, not at one
+      number. **Done 2026-08-16** (`cirrus.20260816-190745-92f`). The C²
+      chord bound (`ChordBudget::segments_for`, tess.rs) was pinned only
+      at constant-curvature carriers — the closed form again, not the
+      bound, so a factor-of-8 slip in the formula was catchable for no
+      carrier but an arc. Two dense deviation scans now quantify it:
+      (1) `no_refined_arc_chord_falls_further_than_the_budget` — five
+      arc family members (radius 0.05–12 m, sweep 0.1–TAU) cut by
+      `segment_count`, every chord scanned at 65 points against the true
+      circle; (2) `the_bound_holds_at_every_curvature_of_a_varying_family`
+      — a curvature-bump sextic test carrier (`y'' = 6a·16·x²(1−x)²`,
+      `max|r''| = 6a` at `t = 1/2` only, zero at the ends; five
+      amplitudes spanning 0.3–150) whose parameter-matched deviation is
+      asserted ≤ budget on every chord AND > 0.5× budget at the family
+      worst — the two-sided pin that catches an 8→2 slip (~4× miss at
+      every member) instead of waving it through under a margin. A
+      single-arch Bézier was measured and rejected as apparatus (worst
+      chord pays 0.048 of the budget — the slip survives it). The
+      `CURVATURE_PROBES = 9` sampling gap is now a **written
+      precondition** on both `segments_for` ("max_der2 is the true
+      maximum over the whole span") and `segment_count` ("the probe grid
+      must see the carrier's true max|r''|"), each naming the module
+      header's obligation on the next `Curve` variant as still standing —
+      the new tests pin carriers that satisfy the precondition and retire
+      nothing. Suite: 2004 lib tests pass, 2 ignored; all four
+      `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
