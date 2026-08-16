@@ -1,0 +1,1 @@
+TOOL-297	37	TOOL-295,TOOL-296	crate/src/command/registry.rs,crate-service/src/lib.rs,crate-service/src/bin/aurora-service.rs	Machine-readable command grammar: registry to JSON schema, served by aurora-service

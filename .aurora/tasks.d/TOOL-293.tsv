@@ -1,0 +1,1 @@
+TOOL-293	0	TOOL-291	crate/src/persist/doc.rs	persist: retire the stale put_recipe guard comment; unify the Operation tag table with TOOL-158's accessor

@@ -1,0 +1,1 @@
+TOOL-292	0	-	crate/src/model/document.rs	Document::diff seam: element-level identity comparison over two decoded Documents (the kernel half of service diff)

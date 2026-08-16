@@ -1,0 +1,1 @@
+TOOL-294	36	7.3,TOOL-114,TOOL-280,TOOL-291,TOOL-292,TOOL-293	crate/src/model/element.rs,crate/src/model/regen.rs,crate/src/model/document.rs,crate/src/persist/doc.rs,crate/src/command/tools/wall.rs,crate/src/command/tools/mint.rs	Wall recipe, single-feature slice: Parametric=Yes mints a derived wall; openings stay authored, manually re-cut
