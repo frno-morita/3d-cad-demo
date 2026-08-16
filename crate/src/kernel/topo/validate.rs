@@ -859,6 +859,11 @@ fn probe_vertices(
 
 /// Axis-aligned bounds of a shell's **vertices**. `None` if a handle is dead or
 /// a coordinate is not finite.
+///
+/// Vertex bounds **under-bound an arc shell** — the arcs can bulge past every
+/// corner they connect — so the [`boxes_apart`] skip built on them is exact for
+/// planar shells only: the day an arc-bounded shell exists (D17), the skip
+/// becomes an unsound one and silently loses defects.
 fn shell_bounds(topo: &Topology, shell: ShellId) -> Option<(DVec3, DVec3)> {
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
@@ -885,6 +890,14 @@ fn boxes_apart((min_a, max_a): (DVec3, DVec3), (min_b, max_b): (DVec3, DVec3)) -
 /// approximated — refusing to answer near a face is what keeps both of those
 /// from being reported as defects. Over-refusing is the safe direction; a caller
 /// must treat `None` as "do not report anything".
+///
+/// **The refusal band follows the vertex-bounded chord hull.** Refusing near a
+/// face decides nothing only where the *real* boundary could lie — and on a
+/// planar shell the band covers that completely, because a plane's chord hull
+/// contains the face: sound for planar shells by that precondition, not by
+/// theorem. Where the real surface can leave the chord hull (D17's arcs), the
+/// band does not follow it, and a point sitting in the gap is *decided*
+/// against a boundary the model never built.
 ///
 /// **The band is against the trimmed face, not against the unbounded surface**
 /// (`0.4j`). The cheap form — refuse the moment any face's *surface* comes
@@ -982,6 +995,12 @@ pub fn shell_contains_point(
 /// a finer polygon here, not a rewrite of the containment walk. The flattening
 /// is an isometry for a plane and a tangent approximation for anything else,
 /// which is the same standing this module's other loop tests already have.
+///
+/// **On a heightfield face the band and the foot are both measured against the
+/// *seeded cell's* local foot** (`carrier.rs`'s `distance_to_point` contract):
+/// a probe displaced laterally past a ridge is answered against the cell the
+/// seed chose — `Some`, never refused. The refusal band is local to the seed,
+/// and a cross-ridge containment answer is the seeded cell's own.
 ///
 /// Holes are excluded rather than ignored: a point projecting into a face's hole
 /// is not on the face, and in a closed shell the faces bounding that hole get
@@ -4182,6 +4201,69 @@ mod tests {
                 "same defects, same order, across runs"
             );
         }
+    }
+
+    /// The refusal-limit adversarial case, pinned: a void floating **outside**
+    /// its solid whose every probe vertex sits within `join` of *some* face of
+    /// the outer shell. The void is a slab of thickness `join`, crossing the
+    /// block's mid-plane wall-to-wall, so each of its eight corners is on a cap
+    /// plane and within half the slab thickness of the wall face above or below
+    /// it. [`shell_contains_point`] refuses at every corner, `probe_vertices`
+    /// reads each refusal as no evidence — and a body whose cavity removes no
+    /// material validates **clean**.
+    ///
+    /// known gap: refusal-limit; see validate.rs:84-92.
+    ///
+    /// This asserts **today's** verdict and nothing more: the day a sampler
+    /// strengthening lands — probing beyond the vertices, or a band that follows
+    /// the real boundary — this test is the thing that flips, loudly, and the
+    /// flip is the review of that change. Until then the known gap is carried
+    /// where the next reader looks for it.
+    #[test]
+    fn a_thin_void_in_the_refusal_band_reports_clean() {
+        let t = tol();
+        let half = t.join() / 2.0;
+        let mut topo = Topology::new();
+        let block = add_prism(
+            &mut topo,
+            &[&rectangle(DVec2::ZERO, DVec2::splat(3.0))],
+            0.0,
+            3.0,
+            1,
+            false,
+        );
+        let void = add_prism(
+            &mut topo,
+            &[&rectangle(DVec2::ZERO, DVec2::splat(3.0))],
+            1.5 - half,
+            2.0 * half,
+            2,
+            true,
+        );
+        let outer_shell = topo.add_shell(block.faces).expect("live faces");
+        let void_shell = topo.add_shell(void.faces).expect("live faces");
+        let solid = topo
+            .add_solid(outer_shell, vec![void_shell], body())
+            .expect("live shells");
+
+        // Every one of the eight probe vertices is inside the band of some
+        // face, which is the precondition the clean verdict rests on: refuse
+        // at one and the test must say so before claiming the gap.
+        for &v in &topo.shell_vertices(void_shell).expect("live") {
+            let p = topo.vertex(v).expect("live").point();
+            assert_eq!(
+                shell_contains_point(&topo, outer_shell, p, &t),
+                None,
+                "probe vertex {p:?} must be refused for the gap to apply"
+            );
+        }
+        let defects = validate_solid(&topo, solid, &t);
+        assert!(
+            defects.is_empty(),
+            "known gap: refusal-limit; see validate.rs:84-92 — a sampler \
+             strengthening is expected to flip this, loudly: {}",
+            report(&defects)
+        );
     }
 
     /// Two voids removing the same material remove it twice. Disjoint ones are
