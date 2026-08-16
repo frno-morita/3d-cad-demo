@@ -1,0 +1,1 @@
+TOOL-370	0	-	crate/src/command/tools/transform.rs,crate-wasm/src/wasm_api/commands.rs,src/lib/components/Toolbar.svelte	Rotate command: selection + base point + typed-degrees or two-pick angle through transform_solid (the gumball already proves the kernel path); registration beside Move/Copy + Transform-group button (usability eval P2, user-ordered 2026-08-16)

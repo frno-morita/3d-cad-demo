@@ -1,0 +1,1 @@
+TOOL-371	0	TOOL-370	src/lib/components/Toolbar.svelte,src/lib/components/AppShell.svelte,src/lib/aurora/state.svelte.ts	Help button in the header opening the TOOL-222 Commands overlay + gesture/osnap cheatsheet -- the catalogue is reachable today only by typing Commands, help locked behind knowing help exists (usability eval P4, user-ordered 2026-08-16)
