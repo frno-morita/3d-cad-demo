@@ -15,9 +15,9 @@ parser (`import_dxf`, the trace-the-survey workflow's parser half) exists,
 is tested, and is unreachable from the running app. PLAN.md's roadmap
 records the importer as *done* and names the app hook "a separate filing"
 that was never made. The DEM importer shows the whole shape of the route:
-`crate-wasm/src/wasm_api/objects.rs#js_name importDem` exposes a
-one-call door with defaults, `App::import_terrain` is its free-standing
-core, and the FileMenu/drag-drop chrome hands it bytes. Aurora's category
+`crate-wasm/src/wasm_api/objects.rs#fn import_dem` (the `importDem`
+export) is a one-call door with defaults, `App::import_terrain` is its
+free-standing core, and the FileMenu/drag-drop chrome hands it bytes. Aurora's category
 difference (PLAN.md's drafting-tier prose) is "an imported model you can
 snap to, cut, and export exactly" -- the survey-DXF import is the
 cheapest importer on which to prove the seam, and IFC-in's precondition
