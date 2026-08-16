@@ -58,6 +58,7 @@ signed-area arm is what keeps the band refused rather than condemned.
 destructures it). `test_shapes::prism` accepted the counterexample unchanged.
 Suite: 2001 lib tests pass, 2 ignored; all four `check:core` legs green. Also
 shipped, as the `done` citations leg demanded: `PLAN.d/TOOL-346.md`'s own
-evidence paragraph quoted the broken `draw.rs#fn outline` citation verbatim and
-so failed the very anchor leg it documents — re-quoted at the resolving path
-form (stronger evidence: it shows what the checker wanted).
+evidence paragraph quoted the broken bare-basename citation of
+`crate/src/geometry/draw.rs#fn outline` verbatim and so failed the very anchor
+leg it documents — re-quoted at the resolving path form (stronger evidence:
+it shows what the checker wanted).
