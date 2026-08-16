@@ -1,4 +1,4 @@
-### TOOL-344 -- Repair the done-blocking citations leg: anchor the 42 frozen D24 line-number citations across 12 landed PLAN.d briefs (TOOL-292/304/315/317..325) that make scripts/check_citations.sh -- and therefore every task's done gate -- fail on the pristine tree (verified 2026-08-16 via git stash at 4dc2e9e). Converts file.rs:LINE to file.rs#anchor in live sections; no code change. Deps TOOL-299+TOOL-304 so those available tasks anchor their own briefs first rather than collide with a repair edit. Blocks the whole board: no task can done until this lands. IDEA-279, IDEA-256.
+### TOOL-344 -- Repair the done-blocking citations leg: anchor the 42 frozen D24 line-number citations across 12 landed PLAN.d briefs (TOOL-292/304/315/317..325) that make scripts/check_citations.sh -- and therefore every task's done gate -- fail on the pristine tree (verified 2026-08-16 via git stash at 4dc2e9e). Converts file.rs:LINE to file.rs#anchor in live sections; no code change. Deps TOOL-299+TOOL-304 so those available tasks anchor their own briefs first rather than collide with a repair edit. Blocks the whole board: no task can done until this lands. IDEA-279, IDEA-256. done 2026-08-16
 
 Filed by airglow.20260816-122139-da6 on 2026-08-16 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
@@ -43,3 +43,44 @@ and converts what is left rather than editing under a live claim.
 frozen citations to the D24 form that already exists. The preventative half
 (refusing the class at filing time) is TOOL-299's, deliberately not folded
 in here: this row unblocks the board, that one stops the recurrence.
+
+**Closed 2026-08-16 by verification, not by a second repair**
+(`australis.20260816-192406-08f`). The 42 findings were already gone when
+this row was claimed: commit `9f84f10` — TOOL-318's landing, seven hours
+after this row was filed — swept them as its stated "plus unblock", and
+its diff touches all 12 briefs this row owns. Re-editing them would have
+produced no change and risked rewording landed prose, so this session
+verified the row's own "what done looks like" clause instead, three ways:
+
+- **At the filed base.** `git archive 4dc2e9e` into a scratch tree,
+  `scripts/check_citations.sh` there: exactly **42** `frozen` findings, in
+  the 12 named briefs and in the per-file counts the evidence section
+  predicted. The row's premise was real and is reproducible; it was not a
+  mis-measurement.
+- **At the integration tip.** The same script at `7e82272`: **0 findings,
+  1378 anchored citations**, source-comment half clean. The pristine-tree
+  clause is therefore satisfied on the line this row would have landed to.
+- **Through the gate.** `task.sh done` on this claim passed both citation
+  legs (`citations OK`, `citations (own brief, frozen) OK`) alongside 2170
+  tests, clippy, fmt and the wasm32 leg — the second half of the clause,
+  measured rather than inferred.
+
+The conversions are also *correct*, not merely absent: spot-checked anchors
+from the sweep resolve in source today — `retained_import_bytes`,
+`RETAINED_IMPORT_CEILING_BYTES` and
+`the_ceiling_admits_what_the_tab_holds_and_refuses_what_it_cannot` in
+`crate/src/persist/import/dem.rs`, `entry_charge` and `vertex_headroom` in
+`crate/src/kernel/tess.rs`, `import_terrain_core` in
+`crate-wasm/src/wasm_api/objects.rs`. Each replaced span became the
+enclosing item's anchor, and the two-location citations became two anchors
+rather than one carrying two spans — the shape this brief asked for.
+
+**What the next agent must know.** TOOL-346 is *not* closed by this and is
+not a duplicate: its live half owns `scripts/task.sh`, and it asks the
+harder question this row deliberately excluded — the **anchor** leg still
+has no `--only-frozen` equivalent, so a broken anchor in a landed brief no
+live claim owns can still redden an unrelated `done` (TOOL-306 hit exactly
+that, and both `c628c2d` and `d09e02a` are sessions paying the toll in
+someone else's file). TOOL-299 shipped the scoped hook for the frozen class
+only. The recurrence this row's premise describes is prevented at filing
+time for line numbers and still open for anchors.
