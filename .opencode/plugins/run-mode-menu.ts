@@ -7,7 +7,7 @@ import type { Plugin } from "@opencode-ai/plugin"
 // should never have to type "go" first. The menu itself is specified in
 // .opencode/run-mode.md; this plugin only makes the first message exist.
 //
-// Four measured facts shaped this implementation:
+// Five measured facts shaped this implementation:
 //
 // 1. `session.created` never fires at TUI startup — the TUI creates its
 //    session lazily, on the first submitted message, i.e. only after the
@@ -36,33 +36,68 @@ import type { Plugin } from "@opencode-ai/plugin"
 //    screen in a project that has history". An append+submit fired during
 //    the blind window lands in the RESUMED conversation as an LLM turn
 //    (measured: injected ~2.2 s, processed as a turn ~3.4 s into the resume).
-//    The soundest gate available without that signal is a startup history
-//    query over the session list, combining the two facts that DO
-//    separate the common cases: a resume displays a populated session, and —
-//    in the dominant resume-after-crash / resume-of-recent-work case — that
-//    session's `time.updated` is recent. So the trigger stands down when the
-//    newest session here is populated AND updated within RESUME_FRESH_MS.
-//    (TOOL-260 added a third leg — `session.status` busy — to let a start
-//    right after a session CLOSED still fire; that leg is REMOVED below,
-//    because busy also marks a CONCURRENT session mid-work in another
-//    terminal, measured 2026-08-15: a fresh `opencode .` during the
-//    TOOL-213 finish was suppressed on "resumed and busy" while nothing
-//    was resumed. A concurrent busy session is not a resume, and the
-//    trigger lands only in this TUI's fresh empty home screen — opencode
-//    creates a NEW session for it, so the concurrent conversation is
-//    never touched — so busy is no reason to stand down.) A fresh
-//    `opencode .` the next morning has a newest session whose
-//    `time.updated` is hours-to-days old, so the menu still fires. The
-//    residue the API gap cannot cover: a resumed session sitting open at
-//    IDLE (suppressed by the timestamp alone — conservative and correct),
-//    and resuming a session last touched long ago — both are documented,
-//    the typed path (run-mode.md) covers them, and if opencode later
-//    exposes a session-resume/selected event or a displayed-session
-//    getter this gate should be replaced by it.
+//
+//    Every history-query gate built on that gap has failed the same way —
+//    and the 2026-08-16 measurement closed the case: the newest session's
+//    `time.updated` is stamped by the previous window's CLOSING turns, so
+//    under the agent fleet (back-to-back windows are the normal day) a
+//    recency gate reads a DEAD session as a live resume on most ordinary
+//    starts (21 suppressions vs 3 deliveries that day, pairs of them
+//    seconds apart — exactly TOOL-260's "dominant case" measurement,
+//    reproduced). TOOL-260's own third leg (`session.status` busy) was no
+//    better: busy also marks a CONCURRENT session mid-work in another
+//    terminal, and suppressing on it cost the menu on clean starts while
+//    protecting nothing (measured 2026-08-15). Timestamp and status both
+//    answer the wrong question; the only signal that separates "displayed"
+//    from "merely newest" is what ARRIVES on this process's own bus:
+//
+//    THIS TUI CREATES ITS OWN SESSION. A first prompt on the home screen
+//    makes opencode CREATE a fresh session, and that creation is a bus
+//    event (`session.created`). A resume displays a session created in
+//    another process — nothing arrives. And subagent activity in OTHER
+//    windows (the reason an own-created flag alone is not enough:
+//    `task.sh start` spawns claim/mint subagents immediately, before the
+//    fleet window's user can answer the menu) is identified on the SAME
+//    bus the plugin already listens to: `session.created` /
+//    `session.updated` carry the full Session object, whose `parentID`
+//    marks a subagent (TOOL-260's brief asked for exactly this signal —
+//    "any signal the opencode API exposes that separates displayed from
+//    newest"; 1.18.13 exposes it, verified against the bundled SDK types
+//    and the binary). So the gate is three legs, all local to this
+//    process:
+//
+//      OWN-CREATED  a root session was created on this bus -> THIS TUI's
+//                   home screen turned into a conversation: stand down.
+//      OWN-ACTIVITY a bus event naming a session this process created
+//                   (root or child): own pipeline at work: stand down.
+//      FOREIGN      `parentID`-bearing `session.created`/`session.updated`
+//                   with no root of ours on this bus: a concurrent
+//                   window's fleet: stand down (the trigger would land on
+//                   a home screen the user is not watching; the menu
+//                   belongs to the window that opens on purpose).
+//
+//    No sessions on the bus at all after the TUI connects is a fresh
+//    start and the menu fires — including the back-to-back fleet start
+//    every recency gate killed, because a dead predecessor publishes
+//    nothing. A resume stays silent and is stood down by the RESUME
+//    grace below; an idle-open resume is equally silent, and equally
+//    correct to skip.
+//
+// 5. The RESUME grace is the one conservative residue: a user can resume
+//    and type within the window between `server.connected` and the first
+//    own/foreign signal, and that typed prompt IS this TUI's activity —
+//    it lands in the resumed session as `message.updated` naming a
+//    session this process never created. That is indistinguishable from
+//    noise by parentage alone, and injecting into a session the user is
+//    actively typing in is the one failure this plugin was built to never
+//    have. So any `message.*` traffic naming a non-own session inside
+//    RESUME_GRACE_MS of connect still stands the trigger down; the same
+//    traffic after the grace (a fleet window's subagent finally emitting)
+//    is covered by the parentID legs and does not suppress.
 //
 // Degradation: headless modes (`opencode run`, `opencode serve`) have no TUI;
 // the cycle drains and logs a warning. `opencode run <prompt>` submits
-// immediately, so bus activity is seen and the plugin stands down. Any
+// immediately, so own-activity is seen and the plugin stands down. Any
 // session this plugin fails to reach still shows the same menu when the user
 // types anything, via run-mode.md.
 
@@ -75,7 +110,9 @@ const TRIGGER =
 const WAIT_FOR_CONNECT_MS = 2500 // max wait for server.connected before deciding blind
 const CONNECT_POLL_MS = 100
 const SETTLE_AFTER_CONNECT_MS = 350 // TUI subscribed -> prompt box usable
-const RESUME_FRESH_MS = 30000 // a session updated this recently was just resumed
+const RESUME_GRACE_MS = 1500 // after connect, ANY message traffic naming a session
+// this process did not create is treated as the user typing into a resumed
+// session (the one case parentage cannot separate from noise) — stand down
 const ATTEMPTS = 10
 const EFFECT_POLLS = 6 // per attempt: 6 × 250 ms to see the submit land
 const EFFECT_POLL_MS = 250
@@ -89,54 +126,89 @@ export const RunModeMenu: Plugin = async ({ client }) => {
   let done = false // one delivered trigger (or one drained cycle) per process
   let running = false
   let connected = false // a TUI subscribed to the event bus
-  let activity = false // ANY message/session traffic on the bus
+  let connectedAt = 0 // when server.connected first fired (the grace clock)
+  let ownRootCreated = false // a parentID-less session.created on THIS bus: this TUI's home
+  // screen turned into a conversation (own first prompt / own delivered trigger)
+  let ownActivity = false // any event naming a session this process created
+  let foreignFleet = false // parentID-bearing session.created/updated with no root of
+  // ours: a concurrent window's fleet at work
+  let graceTraffic = false // message.* naming a non-own session inside the resume grace
+  const ownSessions = new Set<string>() // sessions created on this process's bus
 
-  const noteActivity = (type: string) => {
-    switch (type) {
-      case "session.created":
-      case "session.status":
-      case "message.updated":
-      case "message.part.updated":
-        activity = true
-        break
-    }
-  }
+  // Effect-verification: a submit landed iff the bus shows own traffic. Any
+  // delivery turns into ownSessions/ownRootCreated within one poll, so this
+  // is also what makes attemptOnce honest.
+  const activity = () => ownRootCreated || ownActivity
+
+  const standDown = () => ownRootCreated || ownActivity || foreignFleet || graceTraffic
 
   const toast = (message: string, variant: "info" | "warning") =>
     client.tui.showToast({ body: { message, variant } }).catch(() => {})
 
-  // Positive confirmation that delivering the trigger is safe (fact 4): the
-  // newest session is NOT a live resume. Unsafe = newest session is populated
-  // (has messages) AND updated within RESUME_FRESH_MS. That is the whole gate:
-  // the `session.status` leg TOOL-260 added (busy suppresses, idle fires) is
-  // deliberately GONE, because `busy` cannot tell a live `-s`/`--continue`
-  // resume from a CONCURRENT session mid-work in another terminal — and the
-  // trigger is harmless to a concurrent session: submitted against a fresh
-  // home screen it makes opencode CREATE a new session, so the busy one
-  // keeps its conversation untouched. Suppressing on busy therefore only
-  // ever cost the menu on clean starts (measured 2026-08-15, fresh start
-  // during a concurrent finish) and never protected anything. A genuinely
-  // resumed session — its TUI navigated to a populated one — is still caught
-  // by the populated+fresh legs. Everything else — no sessions, an empty
-  // newest, or a newest last touched long ago — is a fresh start and the
-  // menu fires.
-  async function safeToDeliver(): Promise<boolean> {
-    try {
-      const sessions = (await client.session.list()).data ?? []
-      if (sessions.length === 0) return true // nothing exists yet: fresh start
-      const newest = sessions.reduce((a, b) => (b.time.updated > a.time.updated ? b : a))
-      const fresh = Date.now() - newest.time.updated < RESUME_FRESH_MS
-      if (!fresh) return true // newest is old: no live resume — safe
-      const messages =
-        (await client.session.messages({ path: { id: newest.id } })).data ?? []
-      // A populated, just-updated newest session is the live-resume shape —
-      // stand down. An EMPTY just-updated one is a fresh start: fire.
-      return messages.length === 0
-    } catch {
-      // Cannot prove it is safe: treat as not safe. The typed path
-      // (run-mode.md) still gives the menu when the user asks for it.
-      return false
+  type EventProps = { properties?: Record<string, unknown> }
+
+  // Read the Session object a session.created/session.updated carries and
+  // sort it by parentage: no parentID -> a root session; with parentID -> a
+  // subagent. A root created on THIS bus is this TUI's own conversation
+  // starting; a subagent on this bus with no root of ours is another
+  // window's fleet (their subagent creation is broadcast server-wide).
+  function noteSessionLifecycle(props: EventProps["properties"], created: boolean) {
+    if (!props || typeof props !== "object") return
+    const info = props.info as { id?: unknown; parentID?: unknown } | undefined
+    if (!info || typeof info.id !== "string") return
+    const isChild = typeof info.parentID === "string" && info.parentID.length > 0
+    if (isChild) {
+      if (ownSessions.has(info.parentID as string)) {
+        ownSessions.add(info.id)
+        ownActivity = true
+      } else if (!ownRootCreated) {
+        foreignFleet = true
+      }
+      return
     }
+    if (created) {
+      ownSessions.add(info.id)
+      ownRootCreated = true
+      ownActivity = true
+    } else if (ownSessions.has(info.id)) {
+      ownActivity = true
+    }
+    // a parentID-less session.UPDATED we never created is another window's
+    // root ticking by — nothing about this TUI; ignored
+  }
+
+  // Parentage alone never suppresses on UNKNOWN sessions: the event stream
+  // is not replayed for a late subscriber, so a fleet window whose children
+  // were created before this TUI attached shows up only as message traffic.
+  // Treating that as foreign would silence the menu on every late-joining
+  // start (the failure this rewrite exists to end); treating it as nothing
+  // costs an append+submit into a home-screen prompt box the fleet user is
+  // not watching — visible, never submitted into a conversation, and the
+  // next attempt's standDown check re-reads the flags anyway.
+  function noteForeignMessage(type: string, sessionID: string) {
+    if (
+      (type === "message.updated" || type === "message.part.updated") &&
+      Date.now() - connectedAt < RESUME_GRACE_MS
+    ) {
+      void log("info", `grace-period traffic naming unknown session ${sessionID}; treating as a live resume`)
+      graceTraffic = true
+    }
+  }
+
+  // Any event that names a session this process created proves the own
+  // pipeline is alive (message.updated / message.part.updated / session.status
+  // / session.idle / ...). Message traffic naming a NON-own session inside
+  // the grace window is the one resume signal the bus still gives: the user
+  // typed into the resumed session before any lifecycle event could arrive.
+  function noteSessionRef(props: EventProps["properties"], type: string) {
+    if (!props || typeof props !== "object") return
+    const sessionID = props.sessionID
+    if (typeof sessionID !== "string") return
+    if (ownSessions.has(sessionID)) {
+      ownActivity = true
+      return
+    }
+    noteForeignMessage(type, sessionID)
   }
 
   // One append+submit, believed only when the bus shows a message landing.
@@ -144,7 +216,7 @@ export const RunModeMenu: Plugin = async ({ client }) => {
     await client.tui.appendPrompt({ body: { text: TRIGGER } }).catch(() => {})
     await client.tui.submitPrompt().catch(() => {})
     for (let poll = 0; poll < EFFECT_POLLS; poll++) {
-      if (activity) return true
+      if (activity()) return true
       await sleep(EFFECT_POLL_MS)
     }
     return false
@@ -157,23 +229,33 @@ export const RunModeMenu: Plugin = async ({ client }) => {
       // Phase 1: wait for the TUI — but no longer than the old fixed kick,
       // in case server.connected fired before this hook existed. A resume's
       // TUI also connects (it subscribes to the event stream), so this wait
-      // covers both; what distinguishes them is the gate below, not timing.
+      // covers both; what distinguishes them is what arrives on the bus,
+      // not timing.
       const start = Date.now()
-      while (!connected && !activity && Date.now() - start < WAIT_FOR_CONNECT_MS) {
+      while (!connected && !activity() && Date.now() - start < WAIT_FOR_CONNECT_MS) {
         await sleep(CONNECT_POLL_MS)
       }
-      if (activity) {
+      if (activity()) {
         void log("info", "conversation already active; run-mode trigger not needed")
         done = true
         return
       }
 
-      // The gate (fact 4): before any TUI write, prove no session is being
-      // resumed right now. This check runs whether or not a TUI connected —
-      // firing blind is exactly what lands a trigger in a resumed
-      // conversation.
-      if (!(await safeToDeliver())) {
-        void log("info", "a populated session is live (resumed); run-mode trigger suppressed")
+      if (connected) {
+        // The gate (facts 4-5): the resume grace. A resumed session speaks
+        // only when spoken to — the user typing into it inside this window
+        // is the one signal that says "this TUI is not a fresh home screen"
+        // before any own session exists. Wait it out; it is shorter than
+        // the old fixed kick.
+        const graceLeft = RESUME_GRACE_MS - (Date.now() - connectedAt)
+        if (graceLeft > 0) await sleep(graceLeft)
+      }
+
+      if (standDown()) {
+        void log(
+          "info",
+          `run-mode trigger suppressed (ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
+        )
         done = true
         return
       }
@@ -187,8 +269,11 @@ export const RunModeMenu: Plugin = async ({ client }) => {
 
       // Phase 2: deliver, effect-verified.
       for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-        if (activity) {
-          void log("info", "conversation already active; run-mode trigger not needed")
+        if (standDown()) {
+          void log(
+            "info",
+            `run-mode trigger suppressed (ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
+          )
           done = true
           return
         }
@@ -216,13 +301,20 @@ export const RunModeMenu: Plugin = async ({ client }) => {
     event: async ({ event }) => {
       switch (event.type) {
         case "server.connected":
+          if (!connected) connectedAt = Date.now()
           connected = true
           // Re-entry for a TUI attaching after the first cycle drained;
           // bounces off the running/done guards otherwise.
           void cycle()
           break
+        case "session.created":
+          noteSessionLifecycle((event as EventProps).properties, true)
+          break
+        case "session.updated":
+          noteSessionLifecycle((event as EventProps).properties, false)
+          break
         default:
-          noteActivity(event.type)
+          noteSessionRef((event as EventProps).properties, event.type)
           break
       }
     },
