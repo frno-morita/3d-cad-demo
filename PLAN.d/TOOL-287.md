@@ -3,20 +3,20 @@
 Filed by the 2026-08-16 Innovation evaluation pass (interop seat; precondition
 of the P4 report, filed as TOOL-286's sibling).
 
-**The evidence.** The IFC quantity arm (`crate/src/persist/export/ifc.rs:617-648`)
+**The evidence.** The IFC quantity arm (`crate/src/persist/export/ifc.rs#fn export_ifc`)
 writes `NetVolume`, `NetFootprintArea`, `GrossSideArea`, `NetSideArea` on EVERY
 armed class. Checked against buildingSMART's published IFC4x3 QTO tables:
 `Qto_DoorBaseQuantities` names only Width/Height/Perimeter/Area (NO volume);
 `Qto_SlabBaseQuantities` names `GrossArea`/`NetArea` (no footprint); Column/Beam
 have `CrossSectionArea` (no footprint); only `Qto_WallBaseQuantities` matches
-what Aurora writes today (the pinned test at `ifc.rs:2702-2707` is wall-shaped).
-The engine vocabulary (`crate/src/model/quantities.rs:83-103`: `volume`,
+what Aurora writes today (the pinned test `crate/src/persist/export/ifc.rs#fn a_cut_wall_exports_the_engines_net_and_gross_side_areas` is wall-shaped).
+The engine vocabulary (`crate/src/model/quantities.rs#struct ElementQuantities`: `volume`,
 `footprint_area`, `wall.net_area`, `wall.gross_area`) is the same wall-shaped
-dialect, and the JSON side (`objects.rs:1787` `documentQuantities`) inherits it.
+dialect, and the JSON side (`crate-wasm/src/wasm_api/objects.rs#fn document_quantities`) inherits it.
 A JSON report whose keys are a private dialect is a deliverable whose entire
 value is the vocabulary.
 
-**What done looks like.** The per-class rules table (`quantities.rs:247-252`)
+**What done looks like.** The per-class rules table (`crate/src/model/quantities.rs#fn element_quantities`)
 names its outputs per class against the QTO standard: Slab emits `NetArea`
 (aliasing today's `footprint_area` — all kernel slabs are prismatic), Column/Beam
 emit `CrossSectionArea`, Door/Window emit `Area`/`Height`/`Width`/`Perimeter`,

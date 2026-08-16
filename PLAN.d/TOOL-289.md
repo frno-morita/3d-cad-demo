@@ -4,7 +4,7 @@ Filed by the 2026-08-16 Innovation evaluation pass (kernel referee row 3;
 P2/P6 both consume it).
 
 **The evidence.** The registry is BUILT in exactly one place:
-`command_registry()` at `crate-wasm/src/wasm_api/commands.rs:672-862` — 19
+`crate-wasm/src/wasm_api/commands.rs#fn command_registry` (crate-wasm) — 19
 `runner.register::<T>` call sites (Line, Polyline, Rectangle, Circle, BoxTool,
 ExtrudeCrv, MoveTool, CopyTool, CPlaneTool, Offset, Drape, ContourLabelTool,
 WallTool, Door, Window, LevelTool, Distance, Trim/Extend). The `Registry` type
@@ -15,7 +15,7 @@ registration/alias (commands.rs:754-756, 819-821, 843, 847) — a blank renderer
 is worse than a missing command at the seat, but a headless runner must FAIL
 LOUDLY on the same programming error. Measured blast radius: ~22 edited lines
 across 3 files — cut the function to the kernel, keep the 19 lines verbatim,
-re-point `app.rs:54`'s import and `app.rs:372`'s call.
+re-point the import and the call in `crate-wasm/src/wasm_api/app.rs#fn create`.
 
 **What done looks like.** A pure constructor in `aurora-kernel` returning
 `(Registry, ToolRunner, Vec<RegistryError>)` (or the equivalent refusal list);

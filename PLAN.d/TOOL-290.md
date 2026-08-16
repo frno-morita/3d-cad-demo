@@ -13,7 +13,7 @@ mis-scale hole the kernel referee named. The driver itself needs no new design:
 `Bench` (runner.rs:568-663) already drives scripted `input("Line")`/`pick()`
 runs in tests, and the doc-test at runner.rs:125-158 compiles and runs on the
 host. `Answer::{Point(DVec3), Number(f64), Keyword(String)}` (session.rs:285-297)
-is fully resolved and source-agnostic by design (`tools/mod.rs:31-39`).
+is fully resolved and source-agnostic by design (`crate/src/command/tools/mod.rs`, the D12-seam module docs).
 
 **What done looks like.** A pure `Session::from_document` (or builder) that
 wires display unit, georef and CPlane from a decoded `Document` at construction,

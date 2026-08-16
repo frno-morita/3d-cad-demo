@@ -16,7 +16,7 @@ so an unchanged wall would report removed+added on a LINEAR lineage where
 `--any` never fires): geometry comparison keys on body PersistentName via
 TOOL-291's name-keyed canonical re-encode; property/level/placement changes
 come from the DOC-side compare in TOOL-292 (the TOPO chunk holds geometry only,
-`doc.rs:3-15`). This is the child the CAS-sync roadmap entry names as missing
+`persist/doc.rs` module header layout). This is the child the CAS-sync roadmap entry names as missing
 (PLAN.md:689-693) — a READ-ONLY diff needs no merge semantics, so it lands
 before the second-writer product decision without violating that gate. Beats:
 Speckle's object-hash diff (mesh-level, no B-rep identity), Revit's nothing;

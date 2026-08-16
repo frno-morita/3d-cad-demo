@@ -9,7 +9,7 @@ TOOL-115's lib.rs header warns against).
 change classification (added / removed / geometry-changed / property-changed /
 level-moved), tolerance use — belong beside `Document::validate` in the kernel,
 not in crate-service. The property/level/placement facts live in the DOC chunk
-(`doc.rs:3-15` layout), NOT the TOPO chunk — so the chair's original "byte-
+(`persist/doc.rs` module header layout), NOT the TOPO chunk — so the chair's original "byte-
 compare of solid chunks" mechanism covers only two of the four advertised
 categories; this row owns the DOC-side field-wise compare that covers the rest.
 Geometry comparison keys on body PersistentName via TOOL-291's name-keyed

@@ -10,10 +10,10 @@ states the obligation: a paper coordinate must never be stored as if it were a
 model metre (PLAN.md:504-508). PLAN.md:591-620 adds the sequencing rule: the
 frame type is minted in the SAME change as the first sheet feature, and the
 rule's precondition is exactly the first sheet row. The panel's interop
-findings that bound the decision: the DXF writer pins `$INSUNITS=6` (metres,
-`dxf.rs:425`) and `$ACADVER=AC1015` (R2000, `dxf.rs:421`) — R2000 viewports
+findings that bound the decision: the DXF writer pins `$INSUNITS=6` (metres)
+and `$ACADVER=AC1015` (R2000), both in `crate/src/persist/export/dxf.rs#fn header` — R2000 viewports
 cannot carry a per-viewport UCS, so section viewports must be pre-transformed
-to WCS (which `plan.rs:597-607` already does by emitting loops in the section
+to WCS (which `crate/src/persist/export/plan.rs#fn section` already does by emitting loops in the section
 frame flat at z=0 — a lucky alignment worth naming in the decision). Mixed
 paper-units (mm paper, m model) is the classic 1:1=1:1000 import bug; the
 recommendation is paper = model = metres for v1. The viewport↔model association
