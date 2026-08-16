@@ -6,7 +6,8 @@ and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
 **The evidence.** Hit by TOOL-313's `done` on 2026-08-16
-(`zodiacal.20260816-185550-64d`): `PLAN.d/TOOL-346.md:13` quotes — inside
+(`zodiacal.20260816-185550-64d`): `PLAN.d/TOOL-346.md` (the "Measured again"
+paragraph of its evidence section) quotes — inside
 backticks, as *evidence about the TOOL-346 defect class* — the basename-form
 broken anchor that TOOL-359's brief carried before TOOL-306's commit repaired
 it. The anchor leg read the backtick quote as a live citation and refused
