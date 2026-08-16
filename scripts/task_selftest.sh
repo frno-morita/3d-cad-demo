@@ -4777,11 +4777,18 @@ FILEBOX="$SANDBOX/filebox"
 mkdir -p "$FILEBOX/scripts" "$FILEBOX/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$FILEBOX/scripts/task.sh"
 chmod +x "$FILEBOX/scripts/task.sh"
+# The at-filing hook (TOOL-299) runs the REAL check_citations.sh -- a stub
+# would not assert the frozen refusal it exists to prove.
+cp "$REPO_ROOT/scripts/check_citations.sh" "$FILEBOX/scripts/check_citations.sh"
+chmod +x "$FILEBOX/scripts/check_citations.sh"
 make_box_board "$FILEBOX"
 
 write_task_rows "$FILEBOX/.aurora" \
   'X|1|-|scripts/x.sh|a seeded row the file fixtures point at'
 : > "$FILEBOX/scripts/x.sh"
+# A second real script path nothing owns, so the TOOL-299 filing below lints
+# clean (x.sh is the seeded row's file; re-using it would trip the overlap).
+: > "$FILEBOX/scripts/y.sh"
 
 # The floor scan reads PROSE too (TOOL-60: over-counting is correct for the
 # floor -- burning a number costs nothing), and this box's own brief stubs and
@@ -4840,6 +4847,36 @@ expect_no_out "idea queue:" \
   "the D18 queue block is NOT this command's to print (it belongs to finish/lint)"
 expect_eq "$(board_blob_field "$FILEBOX" ids/"$FT" by)" "tester.20260813-000000-abc" \
   "the reservation on the board names the filer"
+
+section "file task: the at-filing frozen-citation hook (TOOL-299) fires at"
+echo    "FILL time -- the stub is compliant, but a filled brief carrying a"
+echo    "line-number citation is caught in the FILING session, not the next"
+
+file_run file task tester.20260813-000000-abc --deps - --files scripts/y.sh -- hook fires at fill time
+expect_status 0 "a filing whose stub is clean still succeeds"
+FH="$(file_minted_id)"
+expect_ne "$FH" "" "minted"
+expect_out "re-run the same check BEFORE done" "and prints the fill-time re-run hint"
+# The stub itself must pass the scoped gate (a green filing stays one call).
+if "$FILEBOX/scripts/check_citations.sh" --only-frozen "$FILEBOX/PLAN.d/$FH.md" >/dev/null 2>&1; then
+  pass "the stub passes the scoped frozen gate"
+else
+  fail "the stub passes the scoped frozen gate"
+fi
+# Fill the brief with a line-number citation: the scoped gate must refuse.
+printf "\nThe evidence names \`scripts/task.sh:123\` explicitly.\n" >> "$FILEBOX/PLAN.d/$FH.md"
+if "$FILEBOX/scripts/check_citations.sh" --only-frozen "$FILEBOX/PLAN.d/$FH.md" >/dev/null 2>&1; then
+  fail "a filled line-number citation is refused by the scoped gate"
+else
+  pass "a filled line-number citation is refused by the scoped gate"
+fi
+# An ANCHOR citation must NOT trip the frozen gate (never blocks on anchors).
+printf "The anchor form \`scripts/task.sh#cmd_file\` is fine.\n" >> "$FILEBOX/PLAN.d/$FH.md"
+if "$FILEBOX/scripts/check_citations.sh" --only-frozen "$FILEBOX/PLAN.d/$FH.md" >/dev/null 2>&1; then
+  fail "an anchor citation must not trip the frozen gate (only the line number stays red)"
+else
+  pass "the scoped gate stays red on the line number, unbothered by the anchor"
+fi
 
 section "file idea: mint, the row, lint -- and NO brief (an idea has none)"
 

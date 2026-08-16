@@ -719,7 +719,25 @@ PLAN
   exit 0
 fi
 
+# --only-frozen <brief> (TOOL-299): the per-brief, fill-time form. Scans ONE
+# file for the `frozen` (line-number) class ONLY, and answers just its count
+# on stdout -- no report, no advice block, no PLAN.d glob, no source-comment
+# half, exit 2 on a hard error. This is the hook the at-filing/done/commit
+# gates in scripts/task.sh run against the brief THEY are writing, so a
+# pre-existing finding in a NEIGHBOURING brief no live claim owns can never
+# hold a new row hostage (the exact refusal confusion that made four
+# outbreaks cost a session each). The full run still scans everything.
+ONLY_FROZEN=""
+if [[ "${1:-}" == "--only-frozen" ]]; then
+  ONLY_FROZEN="${2:-}"
+  [[ -n "$ONLY_FROZEN" && -f "$ONLY_FROZEN" ]] || {
+    echo "error: --only-frozen wants a brief file that exists" >&2
+    exit 2
+  }
+fi
+
 PLAN="${1:-$ROOT/PLAN.md}"
+[[ -n "$ONLY_FROZEN" ]] && PLAN="$ONLY_FROZEN"
 
 if [[ ! -f "$PLAN" ]]; then
   echo "error: no PLAN.md at $PLAN" >&2
@@ -735,17 +753,19 @@ fi
 # findings arrive in a stable order on every platform.
 PLAN_DIR="$(cd "$(dirname "$PLAN")" && pwd)"
 SCAN_FILES=("$PLAN")
-while IFS= read -r f; do
-  [[ -n "$f" ]] || continue
-  SCAN_FILES+=("$f")
-done < <(
-  if [[ -d "$PLAN_DIR/PLAN.d" ]]; then
-    for f in "$PLAN_DIR/PLAN.d"/*.md; do
-      [[ -e "$f" ]] || continue
-      printf '%s\n' "$f"
-    done | LC_ALL=C sort
-  fi
-)
+if [[ -z "$ONLY_FROZEN" ]]; then
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    SCAN_FILES+=("$f")
+  done < <(
+    if [[ -d "$PLAN_DIR/PLAN.d" ]]; then
+      for f in "$PLAN_DIR/PLAN.d"/*.md; do
+        [[ -e "$f" ]] || continue
+        printf '%s\n' "$f"
+      done | LC_ALL=C sort
+    fi
+  )
+fi
 
 # Sections whose citations are frozen history. Matched as a PREFIX of the `## `
 # heading, so an entry names the stable head of a heading and survives one that
@@ -832,9 +852,13 @@ fi
 # at all rather than half wrongly.
 SRC_FILES=()
 SRC_SKIP=""
-for r in "${SRC_ROOTS[@]}"; do
-  [[ -d "$PLAN_DIR/$r" ]] || { SRC_SKIP="$r"; break; }
-done
+if [[ -n "$ONLY_FROZEN" ]]; then
+  SRC_SKIP="(scoped)"   # the source-comment half is the full run's, not the hook's
+else
+  for r in "${SRC_ROOTS[@]}"; do
+    [[ -d "$PLAN_DIR/$r" ]] || { SRC_SKIP="$r"; break; }
+  done
+fi
 if [[ -z "$SRC_SKIP" ]]; then
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
@@ -869,7 +893,8 @@ scan="$(
   AURORA_CITE_WAIVERS="$(printf '%s\n' "${COMMENT_WAIVERS[@]}")" \
   AURORA_CITE_GENERATED="$GENERATED_DIRS" \
   awk -v frozen="$frozen_list" -v root="$ROOT" -v plandir="$PLAN_DIR/" \
-      -v file_re="$CITE_FILE" -v lines_re="$CITE_LINES" -v marker="$SRC_MARKER" '
+      -v file_re="$CITE_FILE" -v lines_re="$CITE_LINES" -v marker="$SRC_MARKER" \
+      -v ONLYFROZEN="$([[ -n "$ONLY_FROZEN" ]] && echo 1 || echo 0)" '
     BEGIN {
       n = split(frozen, f, "|")
       for (i = 1; i <= n; i++) if (f[i] != "") frozen_pfx[++nf] = f[i]
@@ -1045,7 +1070,11 @@ scan="$(
           # paragraph is always judged by the file it was written in.
           scan_source(buf)
         } else {
-          scan_anchors(buf)
+          # ONLYFROZEN (TOOL-299): the at-filing hook wants the `frozen` class
+          # alone. The anchor check stays with the full run -- a fresh stub
+          # carries none, and a moved anchor is a semantic signal its author
+          # must resolve, never a refusal of this gate.
+          if (ONLYFROZEN == 0) scan_anchors(buf)
           # A dated entry keeps the line numbers it was written with. `live` is read
           # HERE, and a heading flushes before it reassigns it, so every line in a
           # paragraph is judged by the section it was actually written in.
@@ -1228,6 +1257,15 @@ scan="$(
 # *before* the report below was printed, so a clean run died silently. The
 # selftest caught it; nothing else would have.
 anchors="$(printf '%s\n' "$scan" | awk '$1 == "ANCHORS" { print $2 }')"
+# --only-frozen: answer the count on stdout, exit 1 on any finding. No
+# report, no advice, no stale-waiver note -- the caller (scripts/task.sh)
+# owns the prose around the refusal.
+if [[ -n "$ONLY_FROZEN" ]]; then
+  n="$(printf '%s\n' "$scan" | grep -c '^FINDING  frozen' || true)"
+  echo "$n"
+  [[ "$n" -eq 0 ]]
+  exit $?
+fi
 srccites="$(printf '%s\n' "$scan" | awk '$1 == "SRCCITES" { print $2 }')"
 srcskip="$(printf '%s\n' "$scan" | awk '$1 == "SRCSKIP" { printf "%s marked, %s waived, %s generated, %s bare extension", $2, $3, $4, $5 }')"
 stale="$(printf '%s\n' "$scan" | grep '^STALEWAIVER' || true)"

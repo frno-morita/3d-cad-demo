@@ -1,4 +1,4 @@
-### TOOL-299 -- task.sh file + the evaluation-filing path: run check_citations on a new PLAN.d brief at filing time and refuse D24-frozen line-number citations -- the class has recurred three times (TOOL-205..211: 9 forced completions; TOOL-254/256/257: 5; TOOL-286..296: 32, red now), every instance filed by a claimless pass whose briefs no gate checks until the next session's done; the gate exists but runs a session too late
+### TOOL-299 -- task.sh file + the evaluation-filing path: run check_citations on a new PLAN.d brief at filing time and refuse D24-frozen line-number citations -- the class has recurred three times (TOOL-205..211: 9 forced completions; TOOL-254/256/257: 5; TOOL-286..296: 32, red now), every instance filed by a claimless pass whose briefs no gate checks until the next session's done; the gate exists but runs a session too late ... done 2026-08-16
 
 Filed by panel on 2026-08-16 via `task.sh file` (TOOL-98).
 

@@ -4189,6 +4189,20 @@ gate that sees a rename break a PLAN.md anchor before the push. Restore
 the script rather than working around it."
     elif "$citations" >"$log" 2>&1; then
       echo "  citations  OK"
+      # The fill-time hook (TOOL-299): re-run the `frozen` leg scoped to the
+      # CLAIMED task's own brief, so a frozen citation filled in THIS session
+      # is named with its exact file -- and a pre-existing finding in a brief
+      # no live claim owns is never attributed to this done. The full-tree leg
+      # above still guards every anchor; this is the per-brief frozen net.
+      local tbrief="$PLAN_D/$id.md"
+      if [[ -n "$id" && -f "$tbrief" ]]; then
+        if brief_frozen_gate "$tbrief" "${tbrief#"$ROOT"/}"; then
+          echo "  citations (own brief, frozen)  OK"
+        else
+          V_FAILED="own-brief citations -- ${tbrief#"$ROOT"/} cites a line number in a live section (D24, TOOL-299)"
+          V_LEG=citations
+        fi
+      fi
     else
       V_FAILED="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
       V_LEG=citations
@@ -5163,6 +5177,14 @@ cmd_commit() {
       echo "  in the write-up is first seen here. Fix it NOW and re-run this" >&2
       echo "  command: left alone it refuses the NEXT agent's done, for a line" >&2
       echo "  they did not write and cannot attribute." >&2
+    fi
+    # The fill-time hook (TOOL-299): the same re-check `done` runs, scoped to
+    # the claimed task's brief, so a frozen citation in the brief being
+    # committed is named with its file rather than lost in the full-tree
+    # output above (which cannot attribute it either).
+    local tbrief="$PLAN_D/$id.md"
+    if [[ -n "$id" && -f "$tbrief" ]]; then
+      brief_frozen_gate "$tbrief" "${tbrief#"$ROOT"/}" || true
     fi
   fi
 
@@ -7544,6 +7566,28 @@ file_target_tree() { # file_target_tree <who> -> echoes $ROOT, or refuses (exit 
   return 0
 }
 
+# The at-filing citations hook (TOOL-299): run the D24 `frozen` leg against
+# ONE brief, scoped so a pre-existing finding in a neighbouring brief no live
+# claim owns can never refuse this one. Prints the findings and a header;
+# returns the checker's exit. Never blocks on `anchor` (a fresh stub has
+# none, and a moved anchor is the author's signal, not this gate's).
+brief_frozen_gate() { # brief_frozen_gate <brief-path> <where-string>
+  local brief="$1" where="$2" citations="$ROOT/scripts/check_citations.sh" out rc=0
+  [[ -f "$brief" ]] || return 0
+  if [[ ! -x "$citations" ]]; then
+    echo "citations NOT CHECKED -- scripts/check_citations.sh is missing or not executable" >&2
+    return 0
+  fi
+  out="$("$citations" --only-frozen "$brief" 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "PLAN CITATIONS (frozen, D24) are RED in $where --" >&2
+    echo "  a live section cites a line number. The findings:" >&2
+    printf '%s\n' "$out" | grep -F FINDING | sed 's/^/  /' >&2 || true
+    echo "  Cite the enclosing item (\`file.rs#fn thing\`), or the file alone." >&2
+  fi
+  return "$rc"
+}
+
 cmd_file() {
   local kind="${1:-}"
   case "$kind" in
@@ -7808,6 +7852,12 @@ EOF
   echo "  row:    ${rowpath#"$ROOT"/}"
   if [[ -n "$brief" ]]; then
     echo "  brief:  ${brief#"$ROOT"/}  (a stub: fill the four sections)"
+    # At-filing (TOOL-299): the stub's own template lines are compliant, so a
+    # green filing stays one call -- but the hook is here so the class is
+    # caught in the FILING session, not the next one.
+    brief_frozen_gate "$brief" "the brief just written" || true
+    echo "  When the brief is filled, re-run the same check BEFORE done:" >&2
+    echo "    scripts/check_citations.sh --only-frozen ${brief#"$ROOT"/} || echo FROZEN-RED" >&2
   fi
 
   # ------------------------------------------------------------------ lint
