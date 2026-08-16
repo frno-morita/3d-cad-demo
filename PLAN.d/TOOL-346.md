@@ -14,6 +14,12 @@ landed `PLAN.d/TOOL-359.md` (a bare-basename citation of draw.rs's `outline`,
 where the checker wants the path form
 `crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
 file) blocked an unrelated `done`. The anchor leg has **no** `--only-frozen`
+landed `PLAN.d/TOOL-359.md` (the broken form was a bare-basename draw.rs
+anchored at fn outline — written without backticks here because the anchor
+leg reads backticked forms in PLAN.d prose as live citations with no
+per-paragraph opt-out, which is itself evidence for this row; the checker
+wants the path form `crate/src/geometry/draw.rs#fn outline`)
+blocked an unrelated `done`. The anchor leg has **no** `--only-frozen`
 per-brief scoping (that TOOL-299 form covers the frozen leg only) and is
 deliberately tree-global — `check_citations.sh`'s own selftest pins "a broken
 anchor in the session log still FAILS" — so a fix here must either accept the
