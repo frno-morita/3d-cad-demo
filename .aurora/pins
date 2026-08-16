@@ -23,10 +23,6 @@
 # seat's order): deliverable correctness first, the drafting tier's
 # content slice, then first-hour chrome; the felt correctness rows and
 # the memory refusal behind them.
-TOOL-287
-TOOL-302
-TOOL-330
-TOOL-332
-TOOL-331
+# (2026-08-16 sweep, user-ordered: 287/302/330/331/332/333 are done --
+# their pins deleted as stale; TOOL-319 stays, still live.)
 TOOL-319
-TOOL-333
