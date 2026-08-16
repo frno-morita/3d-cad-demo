@@ -1,0 +1,1 @@
+TOOL-330	0	-	src/lib/components/Toolbar.svelte,src/lib/aurora/state.svelte.ts	Visible undo/redo buttons in the toolbar with disabled-reason readout: the single most-used safety net is keyboard-only (AppShell.svelte:70-86) with no affordance anywhere; aurora.undo()/redo() calls already exist
