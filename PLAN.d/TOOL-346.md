@@ -31,6 +31,16 @@ anchor in the session log still FAILS" — so a fix here must either accept the
 sweep half (cheap per finding: one path-form edit, done in TOOL-306's commit
 for the TOOL-359 instance) or scope the anchor leg by live-claim ownership,
 which is a new design, not TOOL-299's reused one.
+landed `PLAN.d/TOOL-359.md` (a bare-basename citation of the
+`crate/src/geometry/draw.rs#fn outline` form with the path dropped; the
+basename alone resolves no file) blocked an unrelated `done`. The anchor leg
+has **no** `--only-frozen` per-brief scoping (that TOOL-299 form covers the
+frozen leg only) and is deliberately tree-global — `check_citations.sh`'s own
+selftest pins "a broken anchor in the session log still FAILS" — so a fix
+here must either accept the sweep half (cheap per finding: one path-form
+edit, done in TOOL-306's commit for the TOOL-359 instance) or scope the
+anchor leg by live-claim ownership, which is a new design, not TOOL-299's
+reused one.
 
 **What done looks like.** The observable condition, not a vibe.
 

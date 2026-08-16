@@ -1,4 +1,4 @@
-### TOOL-305 -- Reject a face loop whose hole ring is coincident with its outer boundary (material region empty)
+### TOOL-305 -- Reject a face loop whose hole ring is coincident with its outer boundary (material region empty) -- done 2026-08-16 (`electrojet.20260816-190224-048`)
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (Topology &
@@ -36,3 +36,28 @@ EXACT-coincidence case, which is never legitimate). Must not change extrude.
 **The extension it leaves room for (D12).** Phase 6's general embedding check
 (face-face intersection); this row is the one embedding defect decidable today,
 and its `Defect` variant is the shape the general check will reuse.
+
+**Done 2026-08-16** (`electrojet.20260816-190224-048`). New
+`Defect::FaceBoundsNoMaterial { face, boundary }`, raised by the new
+`rings_coincident` helper at the head of `check_loop_containment`'s per-hole
+traversal: every hole corner within `join` of the boundary ring AND signed-area
+cancellation to `join × perimeter` tolerance (shoelace over the chord rings,
+metres against metres — no area-against-length category error). Runs before the
+corner and crossing tests, which is what closes the fail-open hole: the corner
+test refuses on the band, the crossing test refuses on `Indeterminate`, and
+only this exact coincidence is decidable there. The measured number was not the
+plausible 96 m³ the brief predicted but **-40 m³** — the coincident ring
+cancels the boundary exactly, leaving the small hole's void hanging under a cap
+that is not there; the doc, header and variant all record the real figure. One
+misfire on the way: the first implementation compared only corners and fired on
+a hole drawn flush against the boundary inside the band (a false positive on
+legitimate geometry, the exact failure this module's header warns about) — the
+signed-area arm is what keeps the band refused rather than condemned.
+`Defect`'s exhaustive-match audit found no other matcher needing the arm
+(subtract.rs maps `Defect::to_string` once; persist names the enum, never
+destructures it). `test_shapes::prism` accepted the counterexample unchanged.
+Suite: 2001 lib tests pass, 2 ignored; all four `check:core` legs green. Also
+shipped, as the `done` citations leg demanded: `PLAN.d/TOOL-346.md`'s own
+evidence paragraph quoted the broken `draw.rs#fn outline` citation verbatim and
+so failed the very anchor leg it documents — re-quoted at the resolving path
+form (stronger evidence: it shows what the checker wanted).

@@ -43,6 +43,7 @@
 //! | Euler-Poincare admits an integer genus | [`Defect::EulerInconsistent`] |
 //! | Each void lies inside the outer shell, and voids do not overlap | [`Defect::ShellNotContained`], [`Defect::ShellsOverlap`] |
 //! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
+//! | ...and is not coincident with it, which would empty the face | [`Defect::FaceBoundsNoMaterial`] |
 //! | ...and does not cross it, edge against edge | [`Defect::LoopsCross`] |
 //! | ...nor overlap another hole of the same face | [`Defect::LoopsCross`] |
 //! | No loop of a face crosses **itself** | [`Defect::LoopSelfCrosses`] |
@@ -100,6 +101,17 @@
 //! make geometry the modeller can legitimately build unrepresentable.
 //! `extrude` refuses the same profile because refusing *input* costs a redraw,
 //! where refusing *stored* geometry costs the model.
+//!
+//! The one exception is the band's **exact** limit, and it is TOOL-305's: a
+//! hole whose every corner lies *on* the boundary ring and whose signed area
+//! cancels the boundary's to tolerance is not near-boundary geometry but an
+//! exact coincidence, which is decidable today and never legitimate — the
+//! face bounds no material (measured 2026-08-16: a [0,10]² cap carrying a
+//! genuine 2 m² hole and the coincident ring reports **-40 m³**, the small
+//! hole's void hanging under a cap that is not there).
+//! [`Defect::FaceBoundsNoMaterial`] closes that case without moving the
+//! convention for everything else in the band, which stays refused rather
+//! than condemned.
 //!
 //! Manifoldness is checked exactly where it can be: **at edges**
 //! ([`Defect::NonManifoldEdge`], exactly two uses) and **at vertices**
@@ -552,6 +564,40 @@ pub enum Defect {
         /// unlike a winding, the rule does not differ between them.
         boundary: LoopId,
     },
+    /// A hole is **coincident** with its face's outer boundary, so the face
+    /// bounds no material: the hole subtracts the boundary's whole area and
+    /// leaves nothing.
+    ///
+    /// Every existing check fails open on this face, which is why it is a
+    /// variant of its own (TOOL-305, measured 2026-08-16 on the
+    /// mathematical-soundness panel's counterexample: a [0,10]² cap carrying a
+    /// genuine 2 m² hole and a second hole drawn exactly on the boundary —
+    /// `validate_solid` returned `[]` while `solid_volume` reported **-40 m³**,
+    /// the small hole's void hanging under a cap that is not there). The corner
+    /// test refuses: a corner
+    /// *on* the boundary ring is within `join` of it, so
+    /// [`polygon_contains_point`] answers `None` and a refusal is no evidence.
+    /// The crossing test refuses: coincident edges are
+    /// [`Crossing::Indeterminate`], never [`Crossing::Crosses`], and the
+    /// module-header convention reads the band as undecidable, not guilty. And
+    /// the two are right to refuse *in general* — that convention keeps
+    /// legitimately-buildable geometry representable.
+    ///
+    /// What closes the case is that exact coincidence is decidable where the
+    /// band's near-misses are not, and is never legitimate. Every corner of
+    /// the hole lies within `join` of the boundary ring **and** the two rings
+    /// span the same area to tolerance, which no hole a modeller can draw
+    /// inside a face satisfies: the exact-band reading is a defect, not a
+    /// refusal. This is the one **embedding** defect decidable with today's
+    /// chord geometry; the general face-face intersection check is Phase 6's,
+    /// and its report reuses this variant's shape (D12, recorded in
+    /// `PLAN.d/TOOL-305.md`).
+    FaceBoundsNoMaterial {
+        /// The face.
+        face: FaceId,
+        /// Its hole, coincident with the outer boundary.
+        boundary: LoopId,
+    },
 }
 
 impl fmt::Display for Defect {
@@ -736,6 +782,12 @@ impl fmt::Display for Defect {
             Self::LoopSelfCrosses { face, boundary } => write!(
                 f,
                 "loop {} of face {} crosses itself, so it bounds no region",
+                boundary.entity().index(),
+                face.entity().index()
+            ),
+            Self::FaceBoundsNoMaterial { face, boundary } => write!(
+                f,
+                "loop {} is coincident with face {}'s outer boundary, so the face bounds no material",
                 boundary.entity().index(),
                 face.entity().index()
             ),
@@ -1563,7 +1615,7 @@ fn check_loop_self_crossing(
 /// that does not lie on its surface is [`Defect::LoopOffSurface`], and measuring
 /// it twice would send the reader after the second symptom.
 ///
-/// # Corners first, then edges (`0.4k`)
+/// # Coincidence first, then corners, then edges (`0.4k`, TOOL-305)
 ///
 /// The corner test alone was blind to a hole whose every corner sits inside a
 /// **concave** boundary and whose edges leave it through the reflex notch, which
@@ -1573,12 +1625,16 @@ fn check_loop_self_crossing(
 /// profile is no backstop when producer and validator were written from the same
 /// corners — so both halves are asked here.
 ///
-/// The order is deliberate and matches `extrude`'s: the corner test is cheaper,
-/// it runs first, and where both can see one fault its diagnosis is the more
-/// specific, naming a hole that is somewhere else rather than two edges that
-/// happen to meet. Hence at most one defect per hole still. The crossing test
-/// also runs when every corner was *refused*, which is the case a hole tangent
-/// to its boundary produces.
+/// The order is deliberate. The **coincidence** test (TOOL-305) runs before
+/// either, because it answers the case both of them refuse: a hole drawn
+/// exactly on its boundary, whose corners the corner test declines to place
+/// and whose edges are `Crossing::Indeterminate` rather than `Crosses`. Then
+/// the corner test, cheaper than the crossing one and matching `extrude`'s
+/// order: where both can see one fault its diagnosis is the more specific,
+/// naming a hole that is somewhere else rather than two edges that happen to
+/// meet. Hence at most one defect per hole still. The crossing test also runs
+/// when every corner was *refused*, which is the case a hole tangent to its
+/// boundary produces.
 ///
 /// # Hole against hole (`0.4l`)
 ///
@@ -1621,7 +1677,12 @@ fn check_loop_containment(
     }
 
     for (inner, hole) in holes {
-        if any_corner(boundary, hole, false, tol) {
+        if rings_coincident(boundary, hole, tol) {
+            defects.push(Defect::FaceBoundsNoMaterial {
+                face: face_id,
+                boundary: *inner,
+            });
+        } else if any_corner(boundary, hole, false, tol) {
             defects.push(Defect::LoopNotContained {
                 face: face_id,
                 boundary: *inner,
@@ -1657,6 +1718,67 @@ fn check_loop_containment(
             }
         }
     }
+}
+
+/// Is `hole` coincident with `boundary`, ring against ring — so a face
+/// carrying it subtracts the boundary's whole area and bounds no material?
+///
+/// Both halves of the answer are decidable where the checks around them fail
+/// open, which is the whole of [`Defect::FaceBoundsNoMaterial`]'s case:
+///
+/// - **Every corner of the hole lies on the boundary ring** — within `join`
+///   of some edge of it, measured by [`segment_distance`] corner against
+///   edge. This is exactly where [`polygon_contains_point`] *refuses* (its
+///   band), so the corner and crossing tests above have nothing to say about
+///   the pair.
+/// - **The rings span the same area to tolerance**, by the shoelace sum —
+///   compared against `join × perimeter`, metres against metres rather than
+///   an area against a length (the category error this module's header and
+///   [`side_distance`](crate::kernel::geom::intersect::side_distance) both
+///   warn about). A corner-on-ring reading without the area arm would condemn
+///   a legitimate **rectangular spiral** hole, whose innermost leg hugs the
+///   boundary's corner points while spanning a fraction of its area.
+///
+/// Exact coincidence passes both arms and is never legitimate — the
+/// fail-open convention (`Crossing::Indeterminate` is no defect) exists for
+/// the *near*-boundary geometry a modeller can draw, and deliberately still
+/// covers it: a hole half a `join` off the boundary keeps its refusal, as
+/// `a_hole_crossing_its_boundary_is_reported_and_one_in_the_band_is_not`
+/// pins. Non-finite arithmetic answers `false` rather than guess, in the
+/// fail-open direction this module always picks for stored geometry.
+///
+/// Runs before the corner test in [`check_loop_containment`], so the one
+/// exact-band shape that *is* a fault is named by its own variant rather
+/// than falling through the refusal it lives behind.
+fn rings_coincident(boundary: &[DVec2], hole: &[DVec2], tol: &Tolerance) -> bool {
+    if boundary.len() < 3 || hole.len() < 3 {
+        return false;
+    }
+    let join = tol.join();
+    let every_corner_on = hole.iter().all(|&corner| {
+        (0..boundary.len()).any(|j| {
+            segment_distance(boundary[j], boundary[(j + 1) % boundary.len()], corner) <= join
+        })
+    });
+    if !every_corner_on {
+        return false;
+    }
+    let (outer_twice, hole_twice) = (twice_signed_area(boundary), twice_signed_area(hole));
+    let perimeter: f64 = (0..boundary.len())
+        .map(|j| boundary[j].distance(boundary[(j + 1) % boundary.len()]))
+        .sum();
+    let slack = join * perimeter.max(1.0);
+    let area_gap = ((outer_twice + hole_twice) / 2.0).abs();
+    area_gap.is_finite() && area_gap <= slack
+}
+
+/// Twice a closed ring's signed area, by the shoelace formula: positive for
+/// an anticlockwise ring, so a boundary and a hole over the same footprint
+/// carry opposite signs and cancel.
+fn twice_signed_area(ring: &[DVec2]) -> f64 {
+    (0..ring.len())
+        .map(|j| ring[j].perp_dot(ring[(j + 1) % ring.len()]))
+        .sum()
 }
 
 /// Does any corner of `probe` land `inside` (or, for `false`, outside)
@@ -4599,6 +4721,98 @@ mod tests {
                 "same defects, same order, across runs"
             );
         }
+    }
+
+    /// TOOL-305, and the sharpest verdict of the 2026-08-16
+    /// mathematical-soundness pass: a hole ring drawn **exactly on** its face's
+    /// outer boundary. The face's material region — boundary minus holes — is
+    /// empty, and until this row every check here failed open on it, in the
+    /// dangerous direction: the corner test refused (a corner *on* the ring is
+    /// in `polygon_contains_point`'s band), the crossing test refused
+    /// (coincident edges are `Crossing::Indeterminate`, not `Crosses`), and
+    /// `validate_solid` returned `[]` over a solid `signed_volume` still priced.
+    ///
+    /// The counterexample is the panel's own, corner for corner: a [0,10]² cap
+    /// carrying a genuine 2 m² hole **and** the coincident ring. The cap's two
+    /// hole rings cancel exactly, so the shell measures **-40 m³** — the small
+    /// hole's void with no material beneath it — where a truthfully emptied
+    /// prism would measure nothing at all. `extrude` already refuses this
+    /// profile as input — producer strict, consumer silent, the exact sibling
+    /// of the plus-sign and L-plan profiles `0.4g` measured.
+    ///
+    /// The silent cases come first and matter more, as they do everywhere in
+    /// this module: a coincidence check's likely failure is a false positive
+    /// on legitimate geometry, so a hole hugging the boundary *inside the
+    /// band* and one sharing the boundary's shape at half its scale must both
+    /// pass. The band case is the convention the header states; the scaled
+    /// case is what the shoelace arm exists for — every corner within `join`
+    /// of no boundary edge, and the areas nowhere near equal.
+    #[test]
+    fn a_hole_coincident_with_its_boundary_is_reported() {
+        // Neither legitimate near-shape is a coincidence.
+        let boundary = rectangle(DVec2::ZERO, DVec2::splat(10.0));
+        let inset = tol().join() * 0.5;
+        let flush = hole(DVec2::new(inset, 1.0), DVec2::new(1.0 + inset, 9.0));
+        assert!(
+            !rings_coincident(&boundary, &flush, &tol()),
+            "a hole half a join off the boundary is the band, not a coincidence"
+        );
+        let scaled = hole(DVec2::splat(1.0), DVec2::splat(5.0));
+        assert!(
+            !rings_coincident(&boundary, &scaled, &tol()),
+            "a hole at half the boundary's scale spans a quarter of its area"
+        );
+
+        // The panel's counterexample, asserted against its own premises first:
+        // every corner of the coincident ring is refused by the corner test,
+        // and no edge of the pair crosses — so nothing but the new check can
+        // see this face at all.
+        let small = hole(DVec2::splat(4.0), DVec2::splat(6.0));
+        let coincident = hole(DVec2::ZERO, DVec2::splat(10.0));
+        for &corner in &coincident {
+            assert_eq!(
+                polygon_contains_point(&boundary, corner, &tol()),
+                None,
+                "{corner} sits on the boundary ring: refused, not placed"
+            );
+        }
+        assert!(
+            !rings_cross(&coincident, &boundary, &tol()),
+            "coincident edges are Indeterminate, never Crosses"
+        );
+
+        let (topo, solid) = prism(&boundary, &[&small, &coincident], 10.0);
+        assert!(
+            (topo.solid_volume(solid).expect("live") + 40.0).abs() < 1e-9,
+            "the measured symptom: -40 m³, the small hole's void with no cap beneath it"
+        );
+        let defects = validate_solid(&topo, solid, &tol());
+        let named: Vec<&Defect> = defects
+            .iter()
+            .filter(|d| matches!(d, Defect::FaceBoundsNoMaterial { .. }))
+            .collect();
+        assert_eq!(
+            named.len(),
+            2,
+            "one per cap, and no other defect doubled up beside it: {}",
+            report(&defects)
+        );
+        for defect in named {
+            let Defect::FaceBoundsNoMaterial { face, boundary } = defect else {
+                unreachable!("filtered")
+            };
+            let face = topo.face(*face).expect("live face");
+            assert_eq!(
+                *boundary,
+                face.inners()[1],
+                "the loop named is the coincident hole, not the genuine one"
+            );
+        }
+        assert_eq!(
+            defects,
+            validate_solid(&topo, solid, &tol()),
+            "same defects, same order, across runs"
+        );
     }
 
     /// The symmetric bow tie: two lobes of equal and opposite signed area.
