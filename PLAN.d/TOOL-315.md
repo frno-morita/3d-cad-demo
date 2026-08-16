@@ -1,4 +1,4 @@
-### TOOL-315 -- Decide the wasm address-space contract and record it: wasm32-only; dual-build (wasm32+memory64 preferred over wasm64) gated on wgpu v31 + Safari-fallback policy; reopening trigger = streaming/tiled terrain renderer + measured workload over budget
+### TOOL-315 -- Decide the wasm address-space contract and record it: wasm32-only; dual-build (wasm32+memory64 preferred over wasm64) gated on wgpu v31 + Safari-fallback policy; reopening trigger = streaming/tiled terrain renderer + measured workload over budget ... done 2026-08-16 (recorded as D99)
 
 Filed by the 2026-08-16 Innovation evaluation panel (the user-ordered memory64
 centrepiece). This is a DECISION row, like TOOL-288: its product is one PLAN.md
