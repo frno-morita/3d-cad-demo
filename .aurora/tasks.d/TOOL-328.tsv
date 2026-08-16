@@ -1,0 +1,1 @@
+TOOL-328	0	-	scripts/task.sh	Overlap lint leg: a PLAN.md-only overlap between two decision-entry rows orders nothing (TOOL-300 blocked behind TOOL-288 on one file, two disjoint append-only sections) -- exempt D-entry appends or order by anchor, not path
