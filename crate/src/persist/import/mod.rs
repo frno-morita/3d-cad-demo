@@ -31,7 +31,7 @@ mod dxf;
 pub use dem::{
     estimate_retained_import, import_dem, import_dem_tiled, import_dem_with_prj, plan_tiles,
     retained_import_bytes, stride_under_retained_ceiling, DemEstimate, DemGrid, DemHeader,
-    DemImportError, DemQuery, NodataFill, RetainedEstimate, TilePlan,
+    DemImportError, DemQuery, NodataFill, RetainedEstimate, RetainedVerdict, TilePlan,
     RETAINED_IMPORT_CEILING_BYTES, SIZE_WARNING_THRESHOLD_BYTES,
 };
 pub use dxf::{

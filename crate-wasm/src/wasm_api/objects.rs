@@ -1095,30 +1095,54 @@ pub(super) fn import_terrain_core(
         })
     };
 
-    // TOOL-213's backstop, for the route that can never name a stride: the
-    // `importDem` export imports at full-resolution defaults, and the
-    // command-line flow's own guard only prices the whole-grid answer — a
-    // window placed by corners or `Window=` lands here unpriced. So the core
-    // refuses what no display stride can admit: past the ceiling with no
-    // decimation left to name, the import cannot succeed, it can only be
-    // killed by the tab after the bytes are gone — and it refuses BEFORE the
-    // heightfields exist, which is the guard's whole point. Under the
-    // ceiling the D88 policy below stands exactly as written: the record
-    // warns, the import succeeds.
-    {
-        let retained = aurora::persist::estimate_retained_import(kept.0, kept.1);
-        if retained.retained_bytes > aurora::persist::RETAINED_IMPORT_CEILING_BYTES
-            && aurora::persist::stride_under_retained_ceiling(kept.0, kept.1).is_none()
-        {
+    // TOOL-318's summed ceiling, enforced where the tiles are known: the
+    // retained verdict over the whole import's kept shapes, refused BEFORE
+    // the heightfields exist. Three cases. Under the ceiling the D88 policy
+    // stands exactly as written: the record warns, the import succeeds. Past
+    // it WITH a stride to name — a single-window import past the ceiling,
+    // the whole-grid `All` answer whose command-line guard the user declined
+    // or a full-file `importDem` call — the refusal is the advice seen
+    // coming: the number, the ceiling, and the `Stride=` that fits. Past it
+    // with NO stride to name the import cannot succeed at any stride, which
+    // is TOOL-213's backstop for the route that can never name one — and,
+    // since TOOL-149, the multi-tile case the per-tile guard is silent on:
+    // N sub-ceiling tiles whose sum passes the ceiling, refused whole,
+    // because a user may not re-run the import in pieces. It can only be
+    // killed by the tab after the bytes are gone, so the refusal names the
+    // sum, the ceiling, and the alternative shapes the import CAN take.
+    match aurora::persist::DemGrid::retained_verdict(&shapes) {
+        aurora::persist::RetainedVerdict::Within(_) => {}
+        aurora::persist::RetainedVerdict::ExceedsWithStride(retained, n) => {
+            let (cols, rows) = (retained.cols, retained.rows);
             return Err(format!(
-                "this terrain would retain ~{} — grid, display and pick meshes, \
-                 bounds cache and undo records — past the {} ceiling the WASM tab \
-                 holds (~4 GB; the measured 8192² tile is 5.7 GB at display \
-                 stride 8 and ~16 GB at full resolution), and no decimation \
-                 stride brings it under. Import a window of it instead, or \
-                 import it tiled (Tile=)",
+                "this terrain would retain ~{} — the grid, its display meshes \
+                 and undo records — past the {} ceiling the WASM tab holds \
+                 (~4 GB; the measured 8192² tile is 5.7 GB at display \
+                 stride 8 and ~16 GB at full resolution). `Stride={n}` keeps \
+                 the whole import at ~{}; raise the stride, or import a \
+                 window of it",
                 format_bytes(retained.retained_bytes),
                 format_bytes(aurora::persist::RETAINED_IMPORT_CEILING_BYTES),
+                format_bytes(aurora::persist::retained_import_bytes(
+                    cols.div_ceil(n),
+                    rows.div_ceil(n)
+                )),
+            ));
+        }
+        aurora::persist::RetainedVerdict::ExceedsNoFit(retained) => {
+            return Err(format!(
+                "this terrain would retain ~{} — the grid, its display meshes \
+                 and undo records — past the {} ceiling the WASM tab holds \
+                 (~4 GB; the measured 8192² tile is 5.7 GB at display \
+                 stride 8 and ~16 GB at full resolution), and no decimation \
+                 stride brings it under. Import a window of it instead{}",
+                format_bytes(retained.retained_bytes),
+                format_bytes(aurora::persist::RETAINED_IMPORT_CEILING_BYTES),
+                if tiles > 1 {
+                    ", or import fewer tiles at a stride (`Tile=` with `Stride=`)"
+                } else {
+                    ""
+                },
             ));
         }
     }

@@ -7,9 +7,10 @@ wasm32 today). Dep-free, wave 0. Waived-unorderable with TOOL-317
 
 **The evidence.** TOOL-149 (multi-tile import) landed 2026-08-15. The seam
 it anticipated exists but does not enforce: `estimate_windows_bytes`
-(`crate/src/persist/import/dem.rs:763`) sums the windows of a multi-Site
-import, and `crate-wasm/src/wasm_api/objects.rs:1086` only WARNS past the
-ceiling -- the backstop refusal at objects.rs:1108-1124 fires solely when NO
+(`crate/src/persist/import/dem.rs#fn estimate_windows_bytes`) sums the windows
+of a multi-Site import, and
+`crate-wasm/src/wasm_api/objects.rs#fn import_terrain_core` only WARNS past
+the ceiling -- the backstop refusal beside it fires solely when NO
 stride admits the import. So a post-TOOL-149 user can accumulate N sub-ceiling
 tiles whose sum is over `RETAINED_IMPORT_CEILING_BYTES` (dem.rs:239, 3 GiB)
 with no refusal anywhere -- the per-tile guard TOOL-213 built is honest per

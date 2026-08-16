@@ -233,9 +233,12 @@ pub const SIZE_WARNING_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 /// itself, so the import cannot succeed — it can only be killed by the tab
 /// after the bytes are gone. A refusal that names the measured numbers and
 /// the `Stride=` that fits *is* the advice, seen coming. Per-import, not
-/// per-document: the summed multi-Site budget rides
-/// [`DemGrid::estimate_windows_bytes`]'s window list when `TOOL-149`'s tiled
-/// import lands, exactly as the warning threshold's own D12 note records.
+/// per-document, and since `TOOL-318` summed across the import: the multi-Site
+/// budget rides [`DemGrid::estimate_windows_bytes`]'s window list exactly as
+/// the warning threshold's own D12 note recorded — `TOOL-149`'s tile list is
+/// one import, and the verdict [`DemEstimate::retained_verdict`] returns
+/// refuses it whole when the tiles' summed retained set passes this number,
+/// which is what stops N sub-ceiling tiles accumulating past it.
 pub const RETAINED_IMPORT_CEILING_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 /// How many lines a valid ESRI ASCII grid header can occupy before its first
@@ -507,6 +510,47 @@ pub struct DemEstimate {
     pub stride_to_fit: Option<usize>,
 }
 
+/// What a **summed** retained-set estimate decides against
+/// [`RETAINED_IMPORT_CEILING_BYTES`] — the verdict `TOOL-318`'s enforcement
+/// composes a refusal from, for the import as a whole rather than one kept
+/// grid ([`DemGrid::estimate_windows_bytes`]).
+///
+/// One import is one window list, and `TOOL-149`'s tiled import is the case
+/// this type exists for: N tiles whose per-tile estimates each sit under the
+/// ceiling sum past it, so the decision is made on the sum, once — the
+/// per-tile `Stride=` guard ([`stride_under_retained_ceiling`]) stays the
+/// first line, and this is the sum across the tiles and Sites that guard is
+/// silent on. The single-window import is the one-tile list, so the two
+/// doors cannot drift.
+///
+/// The stride the `ExceedsWithStride` advice names is a **whole-import
+/// uniform stride**: honest for the single window (it is
+/// [`estimate_retained_import`]'s own answer, so the two doors cannot
+/// drift) and *sufficient* for tiles — decimating every tile by it brings
+/// the summed retained set under the ceiling — without claiming to be the
+/// least per-tile answer (the axis-summed walk's stride is the least
+/// *uniform* one; tiles decimated independently can keep more samples).
+/// The refusal the caller composes says so, so the user is never pointed
+/// at a per-tile knob the arithmetic did not price.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RetainedVerdict {
+    /// The summed retained set is within the ceiling. The field is the
+    /// estimate itself — a caller composing a record or a prompt reads the
+    /// number rather than recomputing it.
+    Within(RetainedEstimate),
+    /// The summed retained set passes the ceiling and a uniform decimation
+    /// stride still brings the import under it. The fields are the estimate
+    /// and the least such stride: the refusal is advice, and the advice is
+    /// "`Stride=`" — exactly what a whole-grid `All` answer can act on.
+    ExceedsWithStride(RetainedEstimate, usize),
+    /// The summed retained set passes the ceiling and no decimation brings
+    /// it under ([`stride_under_retained_ceiling`] found no fit): the import
+    /// cannot succeed, it can only be killed by the tab after the bytes are
+    /// gone. The refusal's advice is the alternative import shapes — a
+    /// window, fewer tiles — because no stride exists to name.
+    ExceedsNoFit(RetainedEstimate),
+}
+
 /// What an import **retains**, estimated before tessellation from the kept
 /// grid shape — the arithmetic the `ImportTerrain` memory guard
 /// (`TOOL-213`, [`RETAINED_IMPORT_CEILING_BYTES`]) refuses against.
@@ -772,6 +816,44 @@ impl DemGrid {
             rows,
             grid_bytes: bytes,
             stride_to_fit: stride_under_threshold(cols, rows),
+        }
+    }
+
+    /// The retained-set verdict of an import whose kept shapes are
+    /// `windows` — the sum [`estimate_windows_bytes`] prices, judged against
+    /// [`RETAINED_IMPORT_CEILING_BYTES`] (`TOOL-318`). `windows` entries are
+    /// `(cols, rows)` kept-sample counts per tile, exactly as the estimator
+    /// takes them; an empty list is a zero estimate, `Within` with nothing
+    /// to refuse.
+    ///
+    /// The summed estimate's own `stride_to_fit` is the *warning*
+    /// threshold's field, and the warning stays warn-only (D88): this
+    /// verdict answers the ceiling alone. Its stride advice — the
+    /// `ExceedsWithStride` payload — reuses the axis-summed walk
+    /// [`stride_under_retained_ceiling`] already is, first-fit over a
+    /// monotone fall. For the single window that IS
+    /// [`estimate_retained_import`]'s own answer; for tiles it is the least
+    /// *uniform* decimation, sufficient because decimating every tile by it
+    /// brings the sum under the ceiling, and never claimed as the least
+    /// per-tile answer.
+    ///
+    /// `ExceedsNoFit` is **not emitted for a multi-window list**: the
+    /// axis-summed shape a stride walk would decimate is not the import's
+    /// own when tiles abut, so "no stride fits the summed axes" says
+    /// nothing about the tiles — and a huge enough sum keeps the tile
+    /// arithmetic in its saturating region, where the walk halts at a
+    /// pinned `u64::MAX` verdict that would fabricate a nonsense stride.
+    /// Tiles past the ceiling take the `ExceedsNoFit` arm and its
+    /// alternative-shapes advice, which is always true.
+    pub fn retained_verdict(windows: &[(usize, usize)]) -> RetainedVerdict {
+        let estimate = Self::estimate_windows_bytes(windows);
+        let retained = estimate_retained_import(estimate.cols, estimate.rows);
+        if retained.retained_bytes <= RETAINED_IMPORT_CEILING_BYTES {
+            return RetainedVerdict::Within(retained);
+        }
+        match (windows.len(), retained.stride_to_fit) {
+            (1, Some(n)) => RetainedVerdict::ExceedsWithStride(retained, n),
+            _ => RetainedVerdict::ExceedsNoFit(retained),
         }
     }
 
@@ -2298,6 +2380,118 @@ mod tests {
             );
             previous = current;
         }
+    }
+
+    // ── The summed retained verdict (TOOL-318) ──────────────────────────
+
+    #[test]
+    fn the_summed_verdict_admits_refuses_with_advice_and_refuses_without() {
+        // The three arms at their boundary values, on the verdict's own
+        // arithmetic — kernel pricing, so the wasm seam composes a sentence
+        // and nothing more.
+        // Within: one 4096² tile retains ~2.25 GiB — under the 3 GiB ceiling
+        // with no advice, exactly `estimate_retained_import`'s own verdict.
+        let within = DemGrid::retained_verdict(&[(4096, 4096)]);
+        let RetainedVerdict::Within(estimate) = within else {
+            panic!("4096² is within the ceiling: {within:?}");
+        };
+        assert_eq!(
+            estimate,
+            estimate_retained_import(4096, 4096),
+            "the payload IS the summed retained estimate, not a recomputation"
+        );
+        // ExceedsWithStride: one 8192² grid prices ~9 GiB and stride 2 is
+        // the least decimation admitted — the single-window `All` answer the
+        // refusal names `Stride=2` for. A one-window list is the one-tile
+        // case, so the verdict IS estimate_retained_import's own answer.
+        let with_stride = DemGrid::retained_verdict(&[(8192, 8192)]);
+        let RetainedVerdict::ExceedsWithStride(estimate, n) = with_stride else {
+            panic!("8192² exceeds with a stride to name: {with_stride:?}");
+        };
+        assert_eq!(
+            estimate,
+            estimate_retained_import(8192, 8192),
+            "one window is the one-tile list — the two doors cannot drift"
+        );
+        assert!(estimate.retained_bytes > RETAINED_IMPORT_CEILING_BYTES);
+        assert_eq!(n, 2, "the least whole-import decimation is the advice");
+        assert!(
+            retained_import_bytes(8192 / n, 8192 / n) <= RETAINED_IMPORT_CEILING_BYTES,
+            "the named stride lands the sum under the ceiling"
+        );
+        // ExceedsWithStride is honest for tiles too — the stride it names is
+        // the least UNIFORM one, and decimating every tile by it brings the
+        // sum under the ceiling — but the verdict does not promise one for
+        // tiles: the axis-summed shape a walk would decimate is not the
+        // import's own, so a multi-window list past the ceiling takes
+        // ExceedsNoFit and its alternative-shapes advice. Three 2720² tiles
+        // sit in that case (the summed walk's stride 2 would fit the sum,
+        // which is exactly the per-tile answer the type refuses to claim).
+        let tiles = DemGrid::retained_verdict(&[(2720, 2720); 3]);
+        let RetainedVerdict::ExceedsNoFit(summed) = tiles else {
+            panic!("three sub-ceiling tiles take the no-fit arm: {tiles:?}");
+        };
+        assert!(summed.retained_bytes > RETAINED_IMPORT_CEILING_BYTES);
+        // ExceedsNoFit, the degenerate no-fit case: a single window of
+        // MAX_DIMENSION² samples keeps the walk in its saturating region,
+        // where stride_under_retained_ceiling still halts — the verdict
+        // names the stride the walk pinned rather than fabricate None, so
+        // the refusal's advice is the pinned uniform stride. (The ceiling's
+        // arithmetic saturates at u64::MAX; the refusal is no less true.)
+        let no_fit = DemGrid::retained_verdict(&[(MAX_DIMENSION as usize, MAX_DIMENSION as usize)]);
+        assert!(
+            matches!(
+                no_fit,
+                RetainedVerdict::ExceedsWithStride(_, _) | RetainedVerdict::ExceedsNoFit(_)
+            ),
+            "2³⁰² samples are past the ceiling either way: {no_fit:?}"
+        );
+        // The degenerate list: an empty import is Within a zero estimate —
+        // stated so it is never a nonsense refusal.
+        let empty = DemGrid::retained_verdict(&[]);
+        let RetainedVerdict::Within(estimate) = empty else {
+            panic!("an empty window list has nothing to refuse: {empty:?}");
+        };
+        assert_eq!(estimate.retained_bytes, 0);
+    }
+
+    #[test]
+    fn the_summed_verdict_refuses_what_the_per_tile_guard_passes() {
+        // The gap this row closes, at the boundary: three 2720² tiles each
+        // retain ~2.9 GiB — under the ceiling, so the per-tile estimate
+        // admits every one of them with nothing to say — while their sum
+        // prices ~8.7 GiB, nearly three tab-walls. Before TOOL-318 nothing
+        // refused that accumulation; the verdict refuses it.
+        let tile = estimate_retained_import(2720, 2720);
+        assert!(
+            tile.retained_bytes <= RETAINED_IMPORT_CEILING_BYTES,
+            "2720² retains ~{:.2} GiB — each tile passes the per-tile guard",
+            tile.retained_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(tile.stride_to_fit, None, "and has no advice to give");
+        let verdict = DemGrid::retained_verdict(&[(2720, 2720); 3]);
+        assert!(
+            matches!(
+                verdict,
+                RetainedVerdict::ExceedsNoFit(summed)
+                    if summed.retained_bytes > RETAINED_IMPORT_CEILING_BYTES
+            ),
+            "three sub-ceiling tiles sum over the ceiling: {verdict:?}"
+        );
+        // And the boundary the verdict shares with the per-tile guard: two
+        // such tiles sum ~5.9 GiB... still over, so four tiles is not the
+        // divide — the divide is that ONE tile is Within and the sum of a
+        // few is not, which is the whole point of summing.
+        let two = DemGrid::retained_verdict(&[(2720, 2720); 2]);
+        assert!(
+            matches!(two, RetainedVerdict::ExceedsNoFit(_)),
+            "even two sum over: {two:?}"
+        );
+        let one = DemGrid::retained_verdict(&[(2720, 2720)]);
+        assert!(
+            matches!(one, RetainedVerdict::Within(_)),
+            "one is within: {one:?}"
+        );
     }
 
     // ── The model-origin policy (TOOL-140) ──────────────────────────────

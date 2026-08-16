@@ -1,30 +1,30 @@
-### TOOL-324 -- check_collapse doc: record that signed collapse length == Euclidean length EXACTLY for mitred output -- both endpoints of every result segment sit at signed distance d from their carrier (miter invariant, offset.rs:591-592,604-628), so the step component along the segment is d-d == 0 identically and Cauchy-Schwarz is saturated by construction, retiring the signed-vs-Euclidean narrowing TOOL-303's verdict carried
+### TOOL-324 -- check_collapse doc: record that signed collapse length == Euclidean length EXACTLY for mitred output -- both endpoints of every result segment sit at signed distance d from their carrier (miter invariant, `crate/src/kernel/ops/offset.rs#fn miter`), so the step component along the segment is d-d == 0 identically and Cauchy-Schwarz is saturated by construction, retiring the signed-vs-Euclidean narrowing TOOL-303's verdict carried
 
 Filed by evaluator on 2026-08-16 via `task.sh file` (TOOL-98) — the
 math-soundness panel (Operations & guarantees seat), chair-verified.
 
 **The evidence.** TOOL-303 (`468e97f`) aligned offset's collapse refusal
-(`crate/src/kernel/ops/offset.rs:658,662-664`: `length <= max(linear, join)`
-on the SIGNED projection `step.dot(along[segment])`, offset.rs:661) with
+(`crate/src/kernel/ops/offset.rs#fn check_collapse`: `length <= max(linear, join)`
+on the SIGNED projection `step.dot(along[segment])`, `crate/src/kernel/ops/offset.rs#fn check_collapse`) with
 extrude's Euclidean degenerate refusal. The chair's verdict carried one
 narrowing: `|signed| <= Euclidean` by Cauchy-Schwarz, so a Euclidean-short
 segment whose projection clears `join` was "unconstructible-or-unproved". The
 Operations seat CLOSED the question: every interior corner of a result
-segment comes from `miter` (offset.rs:604-628), whose doc invariant places
+segment comes from `miter` (`crate/src/kernel/ops/offset.rs#fn miter`), whose doc invariant places
 the point "at signed distance `distance` from both carriers"
-(offset.rs:591-592); the closed arm (offset.rs:618-620) and open-chain arms
-(offset.rs:530, 532) are the same carrier offset. Hence BOTH endpoints of
+(`crate/src/kernel/ops/offset.rs#fn miter`); the closed arm (`crate/src/kernel/ops/offset.rs#fn miter`) and open-chain arms
+(`crate/src/kernel/ops/offset.rs#fn offset`) are the same carrier offset. Hence BOTH endpoints of
 result segment `i` sit at height exactly `d` above carrier `i`, the step's
 component along `left[i]` is `d − d ≡ 0` for arbitrary turn angles, and the
-orthonormal `plane_frame` lift (offset.rs:543-547, 578-586) preserves the
+orthonormal `plane_frame` lift (`crate/src/kernel/ops/offset.rs#fn plane_frame`) preserves the
 identity. Numeric check across turn pairs including (−179.9°, 45°) and
 (1e-6°, 1e-6°): perpendicular residual 0.000e+00, signed == Euclidean to
-machine epsilon. So the square-collapse test family (offset.rs:1059-1108),
+machine epsilon. So the square-collapse test family (`crate/src/kernel/ops/offset.rs#fn a_result_segment_in_the_linear_join_dead_zone_is_refused_here_not_by_extrude`),
 where signed = Euclidean exactly, is the ONLY family — its coverage is
 complete, not lucky.
 
 **What done looks like.** A doc paragraph on `check_collapse` (or the module
-guarantee block beside offset.rs:393-396) recording: the signed projection
+guarantee block beside `crate/src/kernel/ops/offset.rs`) recording: the signed projection
 measured here EQUALS the Euclidean segment length for every segment this
 pipeline can emit, because both endpoints are carrier offsets at the same
 signed distance; the TOOL-303 guarantee ("no result segment extrude refuses

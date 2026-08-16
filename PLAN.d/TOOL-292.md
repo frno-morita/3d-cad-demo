@@ -39,7 +39,7 @@ SO: "both documents descend from one lineage; lineage refusal is the caller's
 — see TOOL-296." State the positive direction too: within one lineage,
 name-keying is *total* — every body carries exactly one body name, minted once,
 adopted on load, collision-reported by `NameIndex` (proved at
-`regen.rs:493-530`) — so a name missing from one side is added/removed with NO
+`crate/src/model/regen.rs#fn names_are_unambiguous_after_a_rebuild`) — so a name missing from one side is added/removed with NO
 fallback identity. The content-hash-key alternative was evaluated and refuted:
 it cannot distinguish "edited within one lineage" from "independently forked"
 (silent exactly when forked bodies diverge — the case that matters), widens the

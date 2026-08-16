@@ -205,6 +205,6 @@ pub use import::{
     plan_tiles, retained_import_bytes, stride_under_retained_ceiling, ChainVertex, DemEstimate,
     DemGrid, DemHeader, DemImportError, DemQuery, DxfDrawing, DxfEntity, DxfGeometry,
     DxfImportError, DxfUnit, Footprint, FootprintError, ImportedPolyline, NodataFill,
-    RetainedEstimate, SkippedEntities, TilePlan, RETAINED_IMPORT_CEILING_BYTES,
+    RetainedEstimate, RetainedVerdict, SkippedEntities, TilePlan, RETAINED_IMPORT_CEILING_BYTES,
     SIZE_WARNING_THRESHOLD_BYTES,
 };

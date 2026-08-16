@@ -13,8 +13,8 @@ session panel.20260816-090000-eval):
 - Aurora hits the 4 GiB wasm32 wall at terrain import only: an 8192^2 tile
   retains ~5.7 GB at stride 8 and ~16 GB at stride 1 (formula number -- the
   TOOL-176 probe machine OOM'd, exit 143, measuring it); retained whole ~9.0
-  GB, "three tab-walls over" (`crate/src/persist/import/dem.rs:2132-2146`,
-  ceiling at `dem.rs:239`).
+  GB, "three tab-walls over" (`crate/src/persist/import/dem.rs#fn the_ceiling_admits_what_the_tab_holds_and_refuses_what_it_cannot`,
+  ceiling at `crate/src/persist/import/dem.rs#const RETAINED_IMPORT_CEILING_BYTES`).
 - Toolchain, VERIFIED by the interop seat: memory64 is phase 5 -- Chrome
   133+, Firefox 134+, Node 24+, Deno 2.2+ (webassembly.org/features.json).
   Safari has NO memory64 row and WebKit bug 300538 is NEW/unassigned with no
@@ -26,16 +26,16 @@ session panel.20260816-090000-eval):
   true Rust-side gate.
 - The kernel seat's layout-growth class: under wasm64 every usize/pointer
   field doubles (Vec 24->48 B) while the three budgets' byte models price
-  32-bit layouts (`dem.rs:566-578` retained formula, `tess.rs:889-900`).
+  32-bit layouts (`crate/src/persist/import/dem.rs#fn retained_import_bytes` retained formula, `crate/src/kernel/tess.rs#fn entry_charge`).
   wasm32+memory64 (flag on the existing target) buys capacity with ZERO
   layout change, keeps panic=unwind, needs no build-std -- it strictly
   dominates wasm64-unknown-unknown (Tier 3) for this codebase.
 - The architect seat: full resolution x full extent simultaneously belongs
   to no real drawing; the guard's refusal-with-advice
-  (`crate-wasm/src/wasm_api/objects.rs:1117`) transcribes the incumbent
+  (`crate-wasm/src/wasm_api/objects.rs#fn import_terrain_core`) transcribes the incumbent
   workflow, and the binding constraint on client hardware is RAM (4-8 GB
   iPads), not address space. County-scale stride-1 also exceeds the u32
-  mesh-index format (`tess.rs:326-336`, recorded decision) before any byte
+  mesh-index format (`crate/src/kernel/tess.rs#fn vertex_headroom`, recorded decision) before any byte
   budget -- full resolution is a tiling problem (TOOL-149), not an
   address-space problem.
 

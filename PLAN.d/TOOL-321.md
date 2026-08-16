@@ -1,17 +1,17 @@
-### TOOL-321 -- Heightfield-face known-gap test: a cross-ridge shell_contains_point probe is answered against the SEEDED cell's local foot (carrier.rs:668-676 locality caveat), never refused -- pin today's behaviour in a test so a future global-nearest distance_to_point variant flips it loudly; the test mirrors TOOL-306's known-gap pattern for the case 306's sampler contract does not cover
+### TOOL-321 -- Heightfield-face known-gap test: a cross-ridge shell_contains_point probe is answered against the SEEDED cell's local foot (`crate/src/kernel/topo/carrier.rs#local to the seeded cell` locality caveat), never refused -- pin today's behaviour in a test so a future global-nearest distance_to_point variant flips it loudly; the test mirrors TOOL-306's known-gap pattern for the case 306's sampler contract does not cover
 
 Filed by evaluator on 2026-08-16 via `task.sh file` (TOOL-98) — the
 math-soundness panel (Topology & validity seat), chair-verified.
 
-**The evidence.** `refine_cell` (`crate/src/kernel/topo/carrier.rs:851-905`)
+**The evidence.** `refine_cell` (`crate/src/kernel/topo/carrier.rs#fn refine_cell(`)
 is a clamped Newton on the bilinear patch — correct (pure second partials
-vanish, mixed term `r·Suv` off-diagonal at carrier.rs:872-879, `det > 0`
-since `|Su × Sv|² >= 1`, normal z = 1 at carrier.rs:907-926) — but its result
+vanish, mixed term `r·Suv` off-diagonal at `crate/src/kernel/topo/carrier.rs#fn refine_cell(`, `det > 0`
+since `|Su × Sv|² >= 1`, normal z = 1 at `crate/src/kernel/topo/carrier.rs#fn refine_cell(`) — but its result
 is LOCAL to the seeded cell. The seed is `(point.x, point.y)` when `hint` is
-`None` (carrier.rs:961-976), and `shell_contains_point`'s refusal band
-(`crate/src/kernel/topo/validate.rs:948-950`) calls `distance_to_point` with
-no hint (validate.rs:995's `search_nearest_parameter(p, None, …)`). The
-locality caveat is documented honestly at carrier.rs:668-676: a query whose
+`None` (`crate/src/kernel/topo/carrier.rs#impl SearchNearestParameter for Surface`), and `shell_contains_point`'s refusal band
+(`crate/src/kernel/topo/validate.rs#fn shell_contains_point`) calls `distance_to_point` with
+no hint (`crate/src/kernel/topo/validate.rs#fn face_covers_point`'s `search_nearest_parameter(p, None, …)`). The
+locality caveat is documented honestly at `crate/src/kernel/topo/carrier.rs#local to the seeded cell`: a query whose
 true nearest point lies across a ridge is silently answered with the SEEDED
 cell's own foot. TOOL-306's sampler contract states the prose precondition;
 this row pins it in a test, the way 306 pins its own known gaps, for the case

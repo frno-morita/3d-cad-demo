@@ -1,15 +1,15 @@
-### TOOL-322 -- Deduplicate the 2D ring-containment predicate: four signed-angle-sum copies (topology.rs:1031, validate.rs:1800, extrude.rs:1097, subtract.rs:2099) with DIVERGENT band/refusal discipline -- validate.rs:1800 has the segment_distance band, topology.rs:1031 does not -- move one three-valued ring_contains (inside/outside/None-within-join) into kernel::geom and route all four call sites through it
+### TOOL-322 -- Deduplicate the 2D ring-containment predicate: four signed-angle-sum copies (`crate/src/kernel/topo/topology.rs#fn ring_contains`, `crate/src/kernel/topo/validate.rs#fn polygon_contains_point`, `crate/src/kernel/ops/extrude.rs#fn ring_contains_point`, `crate/src/kernel/ops/subtract.rs#fn ring_contains`) with DIVERGENT band/refusal discipline -- `crate/src/kernel/topo/validate.rs#fn polygon_contains_point` has the segment_distance band, `crate/src/kernel/topo/topology.rs#fn ring_contains` does not -- move one three-valued ring_contains (inside/outside/None-within-join) into kernel::geom and route all four call sites through it
 
 Filed by evaluator on 2026-08-16 via `task.sh file` (TOOL-98) — the
 math-soundness panel (Geometry & predicates seat), chair-verified.
 
 **The evidence.** Four private copies of the signed-angle-sum 2D
 point-in-ring predicate exist with divergent discipline:
-`crate/src/kernel/topo/topology.rs:1031-1044` (no boundary band — TOOL-319's
-subject), `crate/src/kernel/topo/validate.rs:1800-1816` (has the
+`crate/src/kernel/topo/topology.rs#fn ring_contains` (no boundary band — TOOL-319's
+subject), `crate/src/kernel/topo/validate.rs#fn polygon_contains_point` (has the
 `segment_distance <= join` band at 1807-1808),
-`crate/src/kernel/ops/extrude.rs:1097` (`ring_contains_point`), and
-`crate/src/kernel/ops/subtract.rs:2099`. The discipline divergence is not
+`crate/src/kernel/ops/extrude.rs#fn ring_contains_point` (`ring_contains_point`), and
+`crate/src/kernel/ops/subtract.rs#fn ring_contains`. The discipline divergence is not
 hypothetical: topology.rs's copy promised a refusal its body never
 implemented (TOOL-319), which is the failure mode a fourth private copy
 invites — the Geometry seat's verdict was that the per-site doc strategy
@@ -23,9 +23,9 @@ Option<bool>`-shaped predicate in `crate/src/kernel/geom` (intersect.rs or a
 new `contain.rs` — claimer's pick), carrying the TOOL-319 band and returning
 `None` within `join` of the boundary. All four call sites route through it;
 the four private copies are deleted. The volume-fan consumer
-(topology.rs:1004) keeps its `.unwrap_or(true)` bias comment verbatim.
+(`crate/src/kernel/topo/topology.rs#fn heightfield_loop_fan_volume`) keeps its `.unwrap_or(true)` bias comment verbatim.
 Call-site behaviour is otherwise unchanged — the deduplicated predicate takes
-the STRICTEST existing discipline (validate.rs:1800's band), so the
+the STRICTEST existing discipline (`crate/src/kernel/topo/validate.rs#fn polygon_contains_point`'s band), so the
 topology.rs caller's behaviour tightens under TOOL-319, which is already this
 row's dep.
 

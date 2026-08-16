@@ -13,6 +13,15 @@ the file command already lints the graph in the same call) -- it simply
 never runs on a brief at the moment the brief is written. A claimless
 filing pass is exactly the session that cannot see the red it installed.
 
+**2026-08-16 recurrence, recorded for the claimer** (raised by
+`thunder.20260816-122346-178`, doing TOOL-318): a FOURTH outbreak — 42
+`frozen` findings across 11 briefs (TOOL-292/304/315/317/318/319/320/
+321/322/323/324/325), red on the tip, blocked TOOL-318's `done`. These were
+anchored in-session to unblock. The outbreak pattern holds: briefs filed by
+claimless evaluation passes, red only at the next session's `done`. The
+at-filing hook this row builds is the fix; the recurrence count is now four,
+not three.
+
 **What done looks like.** `task.sh file task` runs the frozen-citation
 check against the brief it just wrote (the stub's own template lines are
 compliant, so a green filing stays one call), and refuses -- with the

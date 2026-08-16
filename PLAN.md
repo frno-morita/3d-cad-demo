@@ -3577,6 +3577,44 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       Suite: 1899 lib tests pass, 2 ignored; all four `check:core` legs
       green.
 
+- [x] `TOOL-318` — the summed multi-Site retained budget enforced at
+      terrain import: the warn-only seam becomes refusal-with-advice past
+      the ceiling. **Done 2026-08-16** (`thunder.20260816-122346-178`).
+      TOOL-149 (multi-tile) landed the day before with a guard that was
+      honest per tile and silent on the sum: N sub-ceiling tiles could
+      accumulate past `RETAINED_IMPORT_CEILING_BYTES` with no refusal
+      anywhere. The kernel gains `RetainedVerdict`
+      (`crate/src/persist/import/dem.rs#pub enum RetainedVerdict`) and
+      `DemGrid::retained_verdict(&shapes)`, which sums the import's kept
+      shapes through the existing `estimate_windows_bytes` and judges the
+      sum against the ceiling: `Within`, `ExceedsWithStride` (the least
+      uniform decimation, honest for the single window where it IS
+      `estimate_retained_import`'s own answer), and `ExceedsNoFit`. The
+      type deliberately emits no whole-import stride for a multi-window
+      list — the axis-summed shape a stride walk would decimate is not the
+      import's own when tiles abut — so tiles past the ceiling take the
+      no-fit arm and its alternative-shapes advice, which is always true.
+      `import_terrain_core`'s old backstop (which refused only when NO
+      stride admitted the import, and whose sentence still charged a
+      "pick meshes, bounds cache" term TOOL-226 deleted) is replaced by a
+      three-arm match on the verdict that refuses before the heightfields
+      exist: under the ceiling the D88 warn-and-proceed policy stands;
+      past it with a stride to name the refusal is the `Stride=` advice
+      seen coming; past it with none the refusal names the sum, the
+      ceiling, and the shapes the import CAN take (a window, fewer tiles).
+      The per-tile `Stride=` guard (TOOL-213) stays the first line,
+      untouched; this is the sum across tiles/Sites it is silent on. The
+      D88 distinction is preserved: the 64 MiB size-WARNING stays
+      warn-only — this row changes the ceiling path, not the warning path.
+      Tests pin the three arms at their boundary values and the
+      per-tile-guard gap (three 2720² tiles each pass per-tile, sum to
+      ~8.7 GiB, refused). Suite: 1990 lib tests pass, 2 ignored; all four
+      `check:core` legs green. `done` needed a board-wide unblock: the
+      citations leg was red on 42 pre-existing D24 frozen findings across
+      11 other tasks' `PLAN.d` briefs (TOOL-299's exact premise, then
+      available) — converted to working anchors in a separate commit under
+      this session before this row's gate could run.
+
  - [x] `TOOL-228` — the IFC consumer smoke fixture, gated: the committed
       document (two levels, a holed slab, a wall with a property set, a
       hosted opening filled by a door, two spaces, a level-less proxy, and
