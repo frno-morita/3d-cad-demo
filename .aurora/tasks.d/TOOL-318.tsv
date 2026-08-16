@@ -1,0 +1,1 @@
+TOOL-318	0	-	crate-wasm/src/wasm_api/objects.rs,crate/src/persist/import/dem.rs	Enforce the summed multi-Site retained budget at terrain import: objects.rs warn-only seam becomes refusal-with-advice past the ceiling using estimate_windows_bytes's summed estimate; the TOOL-149 tile path can now accumulate N sub-ceiling tiles over-ceiling

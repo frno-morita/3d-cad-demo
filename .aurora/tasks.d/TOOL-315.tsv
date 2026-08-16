@@ -1,0 +1,1 @@
+TOOL-315	0	TOOL-316	PLAN.md,PLAN.d	Decide the wasm address-space contract and record it: wasm32-only; dual-build (wasm32+memory64 preferred over wasm64) gated on wgpu v31 + Safari-fallback policy; reopening trigger = streaming/tiled terrain renderer + measured workload over budget

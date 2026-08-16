@@ -1,4 +1,5 @@
 # Aurora lint waivers (D69) -- read by `task.sh lint`, both sections.
+# lint-waive: overlap TOOL-317 TOOL-318  -- the 2026-08-16 panel recorded these as genuinely unorderable: 317 (PlatformBudget) makes the ceiling constant platform-derived; 318 (summed-budget enforcement) adds enforcement logic that is unchanged whether the constant is fixed or derived. Either order composes; a forced dep would serialise two agents for nothing.
 #
 # A finding that must stand is waived here, explicitly and with a reason:
 #   # lint-waive: <check> <args...>  -- reason
