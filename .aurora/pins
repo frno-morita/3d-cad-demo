@@ -18,3 +18,16 @@
 # (2026-08-16 sweep: those 8 rows plus F9d and TOOL-271 are done --
 # their pins and the TOOL-271 prose tail are deleted as stale; the
 # ordering comment stays as the record of the user's call.)
+#
+# 2026-08-16, user-ordered after the board-refinement panel (product
+# seat's order): deliverable correctness first, the drafting tier's
+# content slice, then first-hour chrome; the felt correctness rows and
+# the memory refusal behind them.
+TOOL-287
+TOOL-302
+TOOL-330
+TOOL-332
+TOOL-331
+TOOL-319
+TOOL-318
+TOOL-333
