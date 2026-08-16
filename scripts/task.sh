@@ -2304,6 +2304,25 @@ END {
       if ((a in donemap) || (b in donemap)) continue
       desc = shared_desc(files[a], files[b])
       if (desc == "") continue
+      # A pair whose ONLY shared file is PLAN.md orders nothing (TOOL-328):
+      # every edit the coordination flow makes to it is append-only by
+      # convention (a new decision-log `### D<n>` entry, a new phase row, a
+      # new `### <id>` task heading -- never a rewrite of another row's
+      # section), .gitattributes gives PLAN.md merge=union, and the land
+      # replay re-runs the done gate on the combined tree, so two appenders
+      # landing the same day merge cleanly and the residual case -- two rows
+      # rewriting ONE existing section -- is caught there, never silently.
+      # The leg cannot see sections, only paths, so the rule is: PLAN.md-only
+      # is exempt, and a row rewriting an existing section must still declare
+      # a dep on that section's other live editors -- which is what the
+      # finding asks for anyway, making the exemption self-limiting. Measured
+      # 2026-08-16: the leg minted TOOL-300->TOOL-288 over two disjoint
+      # append-only sections, idling 300 and TOOL-316 behind it -- the second
+      # measured instance of the class, and every D-entry row touches PLAN.md,
+      # so the leg kept minting phantom edges. ANY other file keeps the full
+      # rule: the path overlap is the board's one real protection against two
+      # agents in one file.
+      if (desc == "PLAN.md") continue
       if ((a, b) in reach || (b, a) in reach) continue
       add("overlap", a " " b, a " + " b " both own " desc " with no dependency path either way, so nothing orders them")
     }

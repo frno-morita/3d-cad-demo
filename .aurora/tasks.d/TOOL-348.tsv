@@ -1,0 +1,1 @@
+TOOL-348	0	TOOL-328	.opencode/skill/task-coordination/SKILL.md	task-coordination skill rule 7: name the PLAN.md-only overlap exemption (TOOL-328 shipped it) -- the rule still reads 'every pair of rows sharing a file is ordered', which is now false for exactly one file

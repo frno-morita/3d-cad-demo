@@ -3542,6 +3542,39 @@ lint_graph \
   'B|1|-|crate/src/model_test.rs|Beta owns a sibling with a shared prefix'
 expect_status 0 "a shared path PREFIX is not containment"
 
+section "lint: a PLAN.md-ONLY overlap is exempt (TOOL-328) -- every edit the"
+echo    "coordination flow makes to PLAN.md is append-only (a new D-entry, a new"
+echo    "phase row, a new task heading), .gitattributes gives it merge=union, and"
+echo    "the land replay re-gates the combined tree; without the exemption every"
+echo    "D-entry row mints a phantom dep on every other (measured: TOOL-300->288"
+echo    "idled two rows behind a decision row that was itself available)"
+
+# The TOOL-300/288 shape: two live rows, the ONLY shared file PLAN.md, no dep
+# required -- both are appending disjoint sections.
+lint_graph \
+  '# fixture' \
+  'A|0|-|PLAN.md|Alpha appends a D-entry' \
+  'B|1|-|PLAN.md|Beta appends a disjoint D-entry'
+expect_status 0 "two rows sharing ONLY PLAN.md, unordered"
+expect_out "OK:" "is not a finding"
+
+# The same shape where PLAN.md is one of several files per row: still exempt
+# iff PLAN.md is the ONLY overlap. A second shared file keeps the full rule.
+lint_graph \
+  '# fixture' \
+  'A|0|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x' \
+  'B|1|-|PLAN.md,crate/src/y.rs|Beta appends and edits y'
+expect_status 0 "PLAN.md the only shared file among several"
+expect_no_out "FINDING" "stays silent"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x' \
+  'B|1|-|PLAN.md,crate/src/x.rs|Beta appends and edits x too'
+expect_status 1 "a real second overlap is still a finding"
+expect_out "FINDING  overlap" "PLAN.md-only is the whole exemption"
+expect_out "crate/src/x.rs" "and it names the real file"
+
 section "lint: waivers are explicit, reasoned, and go stale"
 
 lint_graph \

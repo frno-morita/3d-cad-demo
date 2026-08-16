@@ -1,4 +1,4 @@
-### TOOL-328 -- Overlap lint leg: a PLAN.md-only overlap between two decision-entry rows orders nothing (TOOL-300 blocked behind TOOL-288 on one file, two disjoint append-only sections) -- exempt D-entry appends or order by anchor, not path
+### TOOL-328 -- Overlap lint leg: a PLAN.md-only overlap between two decision-entry rows orders nothing (TOOL-300 blocked behind TOOL-288 on one file, two disjoint append-only sections) -- exempt D-entry appends or order by anchor, not path ... done 2026-08-16
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the Delivery & board integrity seat of the 2026-08-16 General evaluation panel.
