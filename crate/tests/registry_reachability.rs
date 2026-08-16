@@ -95,10 +95,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use aurora::command::registry::{AliasPromise, CommandSpec, Registry, Resolution};
-use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, ExtrudeCrv,
-    LevelTool, Line, MoveTool, Offset, Polyline, Rectangle, Tool, WallTool, Window,
-};
 
 /// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
 /// share one build cache, and cargo reuses a content-identical test binary
@@ -1968,6 +1964,22 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
     );
 }
 
+/// The boundary's registration order today, as the first lines of
+/// `command_registry`'s chain — the ordering half of the vec TOOL-282
+/// retired. A *subset* assertion for `KNOWN_TOOLS`'s reason (a gate that
+/// cries wolf at the agent appending a tool is a gate that agent deletes):
+/// what it pins is that a *stolen* prefix arrives in the same resolution
+/// order on both sides of the gate, so the promise check below and the
+/// product disagree about nothing.
+const BOUNDARY_ORDER: [&str; 6] = [
+    "Line",
+    "Polyline",
+    "Rectangle",
+    "Circle",
+    "BoxTool",
+    "ExtrudeCrv",
+];
+
 // ===========================================================================
 // `TOOL-212` — the alias table is owned once, and a stolen prefix fails red
 //
@@ -1997,38 +2009,146 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
 // exactly what makes that reproduction sound rather than a second copy.
 // ===========================================================================
 
-/// Every tool's `CommandSpec`, linked from `command::tools` — the same halves
-/// `command_registry` inserts for the drawing commands. Order matches the
-/// boundary's, but only so a duplicate-report reads the same; the assertions
-/// below do not depend on it.
+/// Every tool's `CommandSpec`, **constructed from the tool sources** — the
+/// same halves `command_registry` inserts for the drawing commands.
 ///
-/// **A hand-maintained copy, and the alias gate resolves against exactly
-/// this**: a tool registered in the boundary but absent here silently shrinks
-/// the registry every alias/prefix promise is checked against (measured
-/// 2026-08-15: `WallTool`..`Distance` landed after TOOL-212 wrote this vec,
-/// and a `di` → `Distance` pin failed red on *their* absence, not on its own
-/// resolution). A new tool's row appends its `spec()` here — one line, in the
-/// boundary's order — the same edit it makes in `command_registry`.
+/// Until TOOL-282 this was a hand-maintained vec of `X::spec()` calls, and
+/// the alias gate resolves against exactly the list it returns — so a tool
+/// registered in the boundary but not appended here silently shrank the
+/// registry every alias/prefix promise is checked against. Measured
+/// 2026-08-15: `WallTool`..`Distance` landed after TOOL-212 wrote the vec,
+/// the copy sat five tools stale on a green board, and a `di` → `Distance`
+/// pin failed red on *their* absence, not on its own resolution. Deriving
+/// instead of copying is the fix: a tool's `CommandSpec::new("...")` literal
+/// is already asserted to exist (the anti-vacuity scan in
+/// [`registered_command_names`]), and the `TOOL-50` pairing already asserts
+/// every implemented tool is registered — so building the list from those two
+/// scans leaves no second copy to go stale, and a new tool's row edits
+/// nothing in this file.
+///
+/// Names are resolved from the *registered* types (`registered_tools` over
+/// the `wasm_api` text) looked up in the `implemented_tools` map — never from
+/// the implemented set alone — so a dangling registration fails in the
+/// pairing, not here. The literal itself is anchored at the tool's own
+/// `impl Tool for <X>` block: several files implement two tools
+/// (`transform.rs`, `opening.rs`), so a file-wide search would hand every
+/// tool in the file the *first* literal and fail on a self-inflicted
+/// duplicate. The block runs from the `impl` line to the first lone `}` at
+/// its indentation — `test_region_lines`'s formatter-shaped rule, sound for
+/// the same reason (`cargo fmt --check` is a `done` leg). Aliases are the
+/// `.alias("..")` chains on the literal's own lines, read with
+/// `performed_specs`' short-run rule: `.alias` is chain-only, so every
+/// `.alias("..")` in the run from the literal to the first `,`-terminated
+/// line belongs to this spec. Options are dropped, as they were by the
+/// hand-maintained vec: the alias gate resolves names and prefixes only, and
+/// options are not tokens (`CommandSpec::tokens` is name + aliases), so
+/// nothing that resolves can tell the difference.
+///
+/// **The drift is red, not silent.** A tool added to the boundary without a
+/// readable literal fails below naming the tool and its file; the reverse —
+/// a tool the scan finds and the boundary does not register — stays
+/// `TOOL-50`'s finding, so the two scans cannot quietly excuse each other.
 fn tool_specs() -> Vec<CommandSpec> {
-    vec![
-        Line::spec(),
-        Polyline::spec(),
-        Rectangle::spec(),
-        Circle::spec(),
-        BoxTool::spec(),
-        ExtrudeCrv::spec(),
-        MoveTool::spec(),
-        CopyTool::spec(),
-        CPlaneTool::spec(),
-        Offset::spec(),
-        Drape::spec(),
-        ContourLabelTool::spec(),
-        WallTool::spec(),
-        Door::spec(),
-        Window::spec(),
-        LevelTool::spec(),
-        Distance::spec(),
-    ]
+    let sources = tool_sources();
+    let implemented = implemented_tools(&borrow(&sources));
+    let registered = registered_tools(&wasm_api_source());
+
+    // The `CommandSpec::new("...")` in `<tool>`'s own `impl Tool` block, with
+    // the `.alias("..")`s chained onto it.
+    let spec_in_impl = |tool: &str, source: &str| -> Option<CommandSpec> {
+        let impl_line = format!("impl Tool for {tool}");
+        let mut lines = source.lines().peekable();
+        let mut in_block = false;
+        let mut indent = 0;
+        while let Some(line) = lines.next() {
+            if !in_block {
+                let trimmed = line.trim_start();
+                // `impl Tool for X {`, `impl Tool for X{`, or a generic
+                // `impl Tool for X<'a>` — the impl line is recognised by the
+                // `implemented_tool` scan above too, so this file never owns
+                // two different rules for what a tool declaration is.
+                if implemented_tool(trimmed) == Some(tool) || trimmed.starts_with(&impl_line) {
+                    in_block = true;
+                    indent = line.len() - trimmed.len();
+                }
+                continue;
+            }
+            // The block ends at the first lone `}` at the impl's indentation.
+            if line.trim() == "}" && line.len() - line.trim_start().len() == indent {
+                break;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let Some(at) = trimmed.find("CommandSpec::new(\"") else {
+                continue;
+            };
+            let rest = &trimmed[at + "CommandSpec::new(\"".len()..];
+            let Some(end) = rest.find('"') else { continue };
+            let mut spec = CommandSpec::new(rest[..end].to_owned());
+            let mut logical = &rest[end + 1..];
+            loop {
+                let mut scan = logical;
+                while let Some(alias_at) = scan.find(".alias(\"") {
+                    let tail = &scan[alias_at + ".alias(\"".len()..];
+                    if let Some(close) = tail.find('"') {
+                        spec = spec.alias(tail[..close].to_owned());
+                    }
+                    scan = &tail[tail.find('"').map_or(tail.len(), |e| e + 1)..];
+                }
+                if logical.trim_end().ends_with(',') {
+                    break;
+                }
+                let Some(next) = lines.next() else { break };
+                logical = next;
+            }
+            return Some(spec);
+        }
+        None
+    };
+
+    let mut specs = Vec::new();
+    for tool in &registered {
+        // A registered type that implements `Tool` nowhere under
+        // command/tools/ is the pairing's `unimplemented` finding; here it
+        // simply contributes no spec, so this gate never reports the same
+        // defect twice.
+        let Some(file) = implemented.get(tool.as_str()) else {
+            continue;
+        };
+        let Some((_, source)) = sources.iter().find(|(name, _)| name == file) else {
+            continue;
+        };
+        let Some(spec) = spec_in_impl(tool, source) else {
+            panic!(
+                "`{tool}` is registered in the boundary but has no \
+                 `CommandSpec::new(\"...\")` literal inside `impl Tool for \
+                 {tool}` in command/tools/{file}. The alias gate builds its \
+                 registry from these literals, so a spec it cannot read is a \
+                 command the promises are never checked against. Write the \
+                 spec with a string literal, or widen this scan and \
+                 `registered_command_names`'s identical one together."
+            );
+        };
+        specs.push(spec);
+    }
+
+    // Anti-vacuity, aimed at this scan rather than the tree: the pairing
+    // already proves every implemented tool is registered, so if the two
+    // scans disagree about *which* tools those are, this list is not the
+    // registry the boundary builds.
+    assert_eq!(
+        specs.len(),
+        implemented.len(),
+        "the alias gate built {} tool spec(s) but the tools directory \
+         declares {} -- a tool's `CommandSpec::new(\"...\")` literal was \
+         missed or double-counted by the scan above, and every alias/prefix \
+         promise is being checked against the wrong registry",
+        specs.len(),
+        implemented.len()
+    );
+    specs
 }
 
 /// The performed commands' `CommandSpec`s, parsed out of the boundary's
@@ -2110,7 +2230,27 @@ fn performed_specs(wasm_api: &str) -> Vec<CommandSpec> {
 
 /// The registry `command_registry` builds, reproduced on the host: every
 /// tool spec, every performed spec, then `alias_plan`'s `Exact` rows applied.
+///
+/// Registration *order* is resolution state — `Registry::resolve` breaks
+/// prefix ties by it — so the boundary's order is pinned on the way in: a
+/// `command_registry` edit that reorders which command a stolen prefix
+/// resolves to is a behaviour change this gate exists to see, not a detail
+/// `BTreeSet`'s sort may quietly absorb.
 fn built_registry(wasm_api: &str) -> Registry {
+    let registered = registered_tools(wasm_api);
+    let boundary_order: Vec<&str> = BOUNDARY_ORDER
+        .iter()
+        .filter(|tool| registered.contains(**tool))
+        .copied()
+        .collect();
+    assert_eq!(
+        boundary_order, BOUNDARY_ORDER,
+        "command_registry no longer leads with {BOUNDARY_ORDER:?} in order -- \
+         the alias gate builds its registry from a sorted scan, and prefix \
+         resolution is order-sensitive, so a reorder on the boundary must be \
+         mirrored here (update BOUNDARY_ORDER) rather than absorbed silently"
+    );
+
     let mut registry = Registry::new();
     for spec in tool_specs() {
         registry

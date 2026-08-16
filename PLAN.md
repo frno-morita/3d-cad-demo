@@ -3578,6 +3578,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the wall's entity, in `Qto_WallBaseQuantities`. Suite: 1963 lib
       tests pass, 2 ignored; all four `check:core` legs green.
 
+- [x] `TOOL-282` — the alias gate's `tool_specs()` is **derived, not
+      copied**: the hand-maintained vec of `X::spec()` calls (the one that
+      sat five tools stale behind the boundary until `di`→`Distance`
+      failed red on their absence, TOOL-281) is gone. **Done 2026-08-16**
+      (`parhelion.20260816-065152-e87`). `tool_specs()` now builds each
+      spec from the two scans the file already owns — `registered_tools`
+      over the `wasm_api` text, looked up in `implemented_tools`, with the
+      `CommandSpec::new("...")` literal read out of that tool's own
+      `impl Tool for X` block (anchored there because `transform.rs` /
+      `opening.rs` implement two tools each; a file-wide search handed
+      every tool the first literal and failed on a self-inflicted
+      duplicate). Aliases ride the literal's own `.alias("..")` run;
+      options stay dropped (they are not tokens — `CommandSpec::tokens` is
+      name + aliases — so nothing that resolves can tell the difference,
+      same as the vec). Drift fails **red and named**, never silent: a
+      boundary registration with no readable literal panics naming the
+      tool and its file, and a count cross-check against
+      `implemented_tools` catches the scans disagreeing about which tools
+      exist. Both directions proven red by mutation (a `register::<Distance>`
+      removed from the boundary; a spec literal made unreadable). A new
+      tool's row now edits **nothing** in the test file — that is the
+      point, and the extension TOOL-218's read-only query family lands
+      under. Registration *order* is resolution state (`Registry::resolve`
+      breaks prefix ties by it), so `built_registry` pins the boundary's
+      leading order via `BOUNDARY_ORDER` rather than let the sorted scan
+      absorb a reorder. Suite: 2125 tests pass, 2 ignored; all four
+      `check:core` legs green.
+
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
