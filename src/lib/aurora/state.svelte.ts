@@ -689,6 +689,19 @@ function pickWithInput(accept: string): Promise<File | null> {
 const FIRST_RUN_HINT_KEY = "aurora.firstRunHintDismissed";
 
 /**
+ * The localStorage key the surface-snap note's dismissal lives under
+ * (`TOOL-333`).
+ *
+ * Separate from {@link FIRST_RUN_HINT_KEY} on purpose: the two notes are
+ * dismissed on different acts — the orientation hint on the first command,
+ * this one on arming the mode it names — and one shared key would make the
+ * first Line a user draws retire a note they may never have been shown. The
+ * seam `FIRST_RUN_HINT_KEY`'s own comment leaves room for is exactly this: a
+ * second surface, its own constant, the same two helpers generalised.
+ */
+const SURFACE_SNAP_HINT_KEY = "aurora.surfaceSnapHintDismissed";
+
+/**
  * Read the dismissal, `false` when none was recorded — including where
  * localStorage itself is unavailable (private mode, a denied permission): an
  * unreadable store shows the hint, which is the state a first launch is in.
@@ -707,6 +720,30 @@ function writeFirstRunHintDismissed(): void {
     globalThis.localStorage?.setItem(FIRST_RUN_HINT_KEY, "1");
   } catch {
     // Nothing to do: the hint shows once more next launch.
+  }
+}
+
+/**
+ * The two dismissal helpers above, generalised over the key (`TOOL-333`):
+ * `SURFACE_SNAP_HINT_KEY` is the second surface the seam was left for, and a
+ * third copy of the try/catch is where a helper stops paying for itself. The
+ * first-run helpers stay named call sites over it — their failure comments
+ * are their own.
+ */
+function readHintDismissed(key: string): boolean {
+  try {
+    return globalThis.localStorage?.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** The write half of {@link readHintDismissed}; best-effort for its reason. */
+function writeHintDismissed(key: string): void {
+  try {
+    globalThis.localStorage?.setItem(key, "1");
+  } catch {
+    // Nothing to do: the note shows once more next launch.
   }
 }
 
@@ -1043,6 +1080,17 @@ export class AuroraState {
    */
   wireframe = $state(false);
   objects = $state<ObjectEntry[]>([]);
+  /**
+   * Whether the document holds a `Site` element — terrain exists to place
+   * points on (`TOOL-333`).
+   *
+   * Derived in {@link refreshObjects} from the same pull that rebuilds
+   * `objects` (a summary whose label is `IfcSite`), not a separate boundary
+   * read: the label is already "what the model calls this thing", and the
+   * starter scene holds no Site, so this is `false` on a fresh boot and the
+   * surface-snap note stays shut until terrain is actually imported.
+   */
+  hasSite = $state(false);
   /**
    * The Schedule panel's rows: every element's measured quantities, grouped by
    * class and level (TOOL-156).
@@ -1448,6 +1496,39 @@ export class AuroraState {
     if (!this.firstRunHint) return;
     this.firstRunHint = false;
     writeFirstRunHintDismissed();
+  }
+
+  /**
+   * Whether the SnapBar's surface-snap note is on screen (`TOOL-333`).
+   *
+   * The one discoverability surface for `SnapKind.Surface` beyond the toggle's
+   * own label: the mode is default-off by design (armed, it captures every
+   * free click over terrain — `snap.rs`'s `DEFAULT`), so a user who wants to
+   * drape onto a Site may never learn it exists. `true` while all three hold —
+   * no dismissal is recorded in localStorage (the same follow-the-user store
+   * {@link firstRunHint} keeps, for its reason), the document lists a `Site`
+   * element (terrain exists to place on; the starter scene holds none, so a
+   * fresh boot never shows it), and `snapKinds` reports Surface off — and
+   * lowered by arming the mode itself (the note's whole text is "arm this",
+   * so the arm retires it: nothing below calls a dismiss method), by the ✕,
+   * or by the terrain going away.
+   *
+   * Never re-armed once dismissed: a second Site in the same or a later
+   * document is not a new user, for {@link firstRunHint}'s own argument.
+   */
+  surfaceSnapHint = $state(readHintDismissed(SURFACE_SNAP_HINT_KEY) === false);
+
+  /**
+   * Dismiss the surface-snap note — the explicit ✕. Arming `Surface` needs no
+   * call here: the note's condition includes the mode being off, so the arm
+   * clears it for the session, and `setSnapKind` persists it on the same act
+   * — a user who found the toggle through the note must not meet the note
+   * again next launch.
+   */
+  dismissSurfaceSnapHint(): void {
+    if (!this.surfaceSnapHint) return;
+    this.surfaceSnapHint = false;
+    writeHintDismissed(SURFACE_SNAP_HINT_KEY);
   }
 
   // -------------------------------------------------------------------------
@@ -2167,6 +2248,11 @@ export class AuroraState {
   setSnapKind(kind: SnapKind, on: boolean): void {
     this.#aurora?.setSnapKind(kind, on);
     this.#readSnapKinds();
+    // Arming the mode the surface-snap note names IS its dismissal
+    // (`TOOL-333`): the arm clears the note for the session through the
+    // note's own condition, and this persists it so next launch does not
+    // re-teach a mode the user has already found.
+    if (kind === SnapKind.Surface && on) this.dismissSurfaceSnapHint();
   }
 
   /** Re-read every pointer setting the core holds. What the snap bar mounts on. */
@@ -3285,6 +3371,10 @@ export class AuroraState {
    */
   refreshObjects(): void {
     const summaries: ObjectSummary[] = this.#aurora?.listObjects() ?? [];
+    // A load or a Clear changes whether terrain exists, which is one of the
+    // surface-snap note's three conditions (`TOOL-333`) — and this re-read is
+    // the one place that change is observed.
+    this.hasSite = summaries.some((summary) => summary.label === "IfcSite");
     this.objects = summaries.map((summary) => ({
       id: summary.id,
       kind: capitalize(summary.label),
