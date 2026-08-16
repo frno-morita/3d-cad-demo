@@ -1,0 +1,1 @@
+TOOL-342	4	TOOL-340	scripts/task.sh	task.sh status/next: sort coordination-only rows (files column touching only .aurora/, PLAN.d/, PLAN.md, .opencode/, scripts/task.sh) below product rows within a wave -- the 2026-08-16 burst put 15 tooling/doc rows in the 23-row available band and the derived order cannot tell a claiming session which picks ship product

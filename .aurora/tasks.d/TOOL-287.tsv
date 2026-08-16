@@ -1,1 +1,1 @@
-TOOL-287	36	TOOL-268	crate/src/model/quantities.rs,crate/src/persist/export/ifc.rs	Per-class QTO names in the quantities rules table (Slab NetArea, Column/Beam CrossSectionArea, Door/Window Area+Height+Width)
+TOOL-287	38	TOOL-268	crate/src/model/quantities.rs,crate/src/persist/export/ifc.rs	Per-class QTO names in the quantities rules table (Slab NetArea, Column/Beam CrossSectionArea, Door/Window Area+Height+Width)

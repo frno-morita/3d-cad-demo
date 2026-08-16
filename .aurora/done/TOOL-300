@@ -1,0 +1,5 @@
+owner: saros.20260816-120114-5a1
+finished: 2026-08-16T12:06:03Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg red on 42 D24-frozen findings in PLAN.d briefs from the 2026-08-16 evaluation filings (TOOL-292/304/315-325, the IDEA-256 class TOOL-299 gates at filing); none owned or touched by this diff (mine: PLAN.d/TOOL-300.md only, zero findings; TOOL-327.md deleted); tests+clippy+fmt+wasm32 legs green (cold build ~20s paid). Precedent: evalmenu.20260816-114714-ee5, TOOL-190

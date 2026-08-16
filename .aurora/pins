@@ -1,8 +1,11 @@
 # Aurora board pins (D70) -- the USER's priority override, read by
 # `task.sh status`/`next` ahead of the derived order.
 #
-# One task id per line. Pinned not-done rows lead the board in this file's
-# order; everything else follows the derived key (transitive not-done
+# One task id per line, and NOTHING else on the line -- the parser splits
+# on whitespace and reads every token as a pin (a prose tail on an id's
+# line minted 10 garbage pins on 2026-08-14). Comments go on their own
+# `#` line. Pinned not-done rows lead the board in this file's order;
+# everything else follows the derived key (transitive not-done
 # dependents desc -> wave asc -> id natural asc; done rows sink). Agents do
 # not add or remove pins unless the user orders it. A pin naming a done or
 # unknown row is a lint finding -- delete the line once the row lands.
@@ -12,12 +15,6 @@
 # Wave-13 unlock order pinned 2026-08-14 after panel deliberation:
 # 154 first (convention fix), 126 gate integrity, 143 CRS guard, 144 measurement,
 # 145 display LOD, 141 snap-to-terrain, 142 contours.
-F9d
-TOOL-154
-TOOL-126
-TOOL-143
-TOOL-144
-TOOL-145
-TOOL-141
-TOOL-142
-TOOL-271	one-sentence message fix; wording-only, ordered by pin not deps (user-ordered follow-up)
+# (2026-08-16 sweep: those 8 rows plus F9d and TOOL-271 are done --
+# their pins and the TOOL-271 prose tail are deleted as stale; the
+# ordering comment stays as the record of the user's call.)
