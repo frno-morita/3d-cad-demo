@@ -10,8 +10,9 @@ stops the row being re-litigated as speculation later.
 
 *Measured again 2026-08-16 (`moonbow.20260816-184633-869`, TOOL-306's `done`):*
 the class recurred in its single-finding form — one **anchor** finding in
-landed `PLAN.d/TOOL-359.md` (`draw.rs#fn outline`, where the checker wants the
-path form `crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
+landed `PLAN.d/TOOL-359.md` (a bare-basename citation of draw.rs's `outline`,
+where the checker wants the path form
+`crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
 file) blocked an unrelated `done`. The anchor leg has **no** `--only-frozen`
 per-brief scoping (that TOOL-299 form covers the frozen leg only) and is
 deliberately tree-global — `check_citations.sh`'s own selftest pins "a broken

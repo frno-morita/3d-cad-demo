@@ -3607,9 +3607,9 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       TOOL-315's dual-build column lands, and when it does the diff touches
       this file's constructor set only. Suite: 2003 lib tests pass, 2
       ignored; all four `check:core` legs green. `done` needed one
-      pre-existing anchor repair: `PLAN.d/TOOL-359.md`'s bare
-      `draw.rs#fn outline` resolved nowhere (a path-form repair under
-      TOOL-306 had shortened it past the checker) — re-pointed at
+      pre-existing anchor repair: `PLAN.d/TOOL-359.md`'s bare-basename
+      citation of draw.rs's `outline` resolved nowhere (a path-form repair
+      under TOOL-306 had shortened it past the checker) — re-pointed at
       `crate/src/geometry/draw.rs#fn outline`.
 
 - [x] `TOOL-318` — the summed multi-Site retained budget enforced at
