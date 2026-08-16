@@ -20,7 +20,9 @@ use super::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::PersistentName;
 use super::store::Arena;
+use crate::kernel::geom::intersect::segment_distance;
 use crate::kernel::geotrait::ParametricCurve;
+use crate::kernel::tol::Tolerance;
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -985,6 +987,18 @@ fn heightfield_loop_fan_volume(
     // Fan every cell whose centre the ring covers. `ring_contains` is the
     // conservative predicate `tess` shares: `None` (on the boundary) is kept.
     let (cols, rows) = grid.dimensions();
+    // The default below is the convention this fan lives by, named rather than
+    // silent (TOOL-319): a `None` — a centre within `join` of the ring, the
+    // case `ring_contains` refuses to decide — is read as refusal-as-INSIDE,
+    // and the cell is kept whole. Inward is the right bias for a volume
+    // oracle: the catastrophic direction is a spurious near-zero or negative
+    // volume (the −1.1e-4 m³ false inversion `signed_volume` was measured
+    // producing, the failure `Defect::InvertedShell` exists to catch), so the
+    // sum errs toward keeping rather than gapping; and it is *earned* here,
+    // because terrain's producer already refuses chords straying more than
+    // `join` off-surface, which bounds how much ring a kept cell can wrongly
+    // claim. Do not flip this to refusal-as-outside without a recorded
+    // decision.
     let (dx, dy) = grid.spacing();
     // A cell corner is `tess::grid_point`'s point: the origin anchors `(x, y)`
     // only — the sample is its own z (the `Heightfield` type's absolute
@@ -1028,13 +1042,25 @@ fn heightfield_loop_fan_volume(
 /// predicate must not decide, which the cell test above reads as *kept*
 /// (conservative: the volume then holds the whole cell rather than gap the
 /// boundary), exactly as [`tess`](crate::kernel::tess)'s own use reads it.
+///
+/// The band is the one `validate.rs`'s `polygon_contains_point` arms, ported
+/// here bodily: measured by [`segment_distance`] against the default
+/// [`Tolerance::join`], and armed *before* the per-edge `atan2`, whose
+/// `p == vertex` singularity it keeps every remaining term away from. This
+/// private predicate has no tolerance plumbing of its own — its one caller is
+/// a volume query, not a validator — so it reads the document default rather
+/// than take a parameter nothing passes through.
 fn ring_contains(ring: &[glam::DVec2], p: glam::DVec2) -> Option<bool> {
     if ring.len() < 3 || !p.is_finite() {
         return None;
     }
+    let join = Tolerance::default().join();
     let mut turned = 0.0;
     for (index, &from) in ring.iter().enumerate() {
         let to = ring[(index + 1) % ring.len()];
+        if segment_distance(from, to, p) <= join {
+            return None;
+        }
         let (a, b) = (from - p, to - p);
         turned += a.perp_dot(b).atan2(a.dot(b));
     }
@@ -1666,6 +1692,111 @@ mod tests {
         assert!(
             (full_volume - shrunk_volume - 0.25).abs() < 1e-12,
             "the uncovered cells contribute exactly the pyramid's 0.25 m³: full {full_volume}, shrunk {shrunk_volume}"
+        );
+    }
+
+    /// **TOOL-319's done-condition, the graze.** First, `ring_contains`
+    /// itself: a point well inside a ring is `Some(true)`, well outside is
+    /// `Some(false)`, and a point *on* a segment — dead on it, the per-edge
+    /// `atan2` singularity — is `None`, the refusal the doc comment has
+    /// promised since the fan landed and the body only now arms.
+    ///
+    /// Second, the bias it feeds. Shrink the top loop eastward by half a
+    /// `join` (5e-6 m): the two east cells' centres (0.75, 0.25) and
+    /// (0.75, 0.75) now sit *inside* the join band of the moved west edge,
+    /// which crosses both cells. `ring_contains` refuses each centre, and
+    /// `unwrap_or(true)` — refusal-as-inside — keeps both cells whole. The
+    /// volume is then the flat unit square (walls and base reach the moved
+    /// loop) plus the **whole** pyramid: 1.0 + 0.25 = 1.25 m³. Under
+    /// refusal-as-OUTSIDE the two grazed cells would be gapped, carrying away
+    /// their flat 0.5 m³ and 0.125 m³ of pyramid lift for a reading of
+    /// 0.625 m³ — the sign convention is asserted against that number, not
+    /// left vague, and the pyramid sample (1,1) sitting outside the loop is
+    /// irrelevant: kept cells fan from their grid samples, not their centres.
+    /// The test flips loudly if a future strengthening of the sampler stops
+    /// keeping a grazed cell whole.
+    #[test]
+    fn a_grazing_cell_is_kept_whole_by_refusal_as_inside() {
+        let unit = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.0, 1.0),
+        ];
+        assert_eq!(ring_contains(&unit, DVec2::new(0.5, 0.5)), Some(true));
+        assert_eq!(ring_contains(&unit, DVec2::new(2.0, 0.5)), Some(false));
+        assert_eq!(
+            ring_contains(&unit, DVec2::new(0.5, 0.0)),
+            None,
+            "a point on a segment is refused, not rounded into an answer"
+        );
+
+        let (mut topo, solid) = heightfield_topped_solid();
+        let half_join = Tolerance::DEFAULT_JOIN / 2.0;
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(10), role);
+        let top_role = FaceRole::Cap(CapEnd::End);
+        let graze = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0 - half_join, 0.0, 0.0),
+            DVec3::new(1.0 - half_join, 1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        let role = NameRole::Face(top_role);
+        let vs: Vec<VertexId> = graze
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(4);
+        for j in 0..4 {
+            let k = (j + 1) % 4;
+            let curve = Curve::Line(Line3::new(graze[j], graze[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..4)
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                        graze[j].truncate(),
+                        graze[(j + 1) % 4].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let shell = topo.solid(solid).expect("live").outer();
+        let old_top = topo.shell(shell).expect("live").faces()[0];
+        let old = topo.face(old_top).expect("live");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+
+        let volume = topo.solid_volume(solid).expect("live");
+        assert!(
+            (volume - 1.25).abs() < 1e-12,
+            "the grazed east cells are kept whole: {volume} against 1.25 m³ \
+             (refusal-as-outside would gap them and read 0.625 m³)"
         );
     }
 

@@ -1,0 +1,5 @@
+owner: substorm.20260816-190202-87a
+finished: 2026-08-16T19:14:46Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: anchor finding is PLAN.d/TOOL-346.md:13 bare-basename draw.rs, inside TOOL-315's live claim (PLAN.md,PLAN.d); my tree is one file, all four legs green
