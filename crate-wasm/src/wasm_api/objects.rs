@@ -72,15 +72,16 @@
 //! [`Aurora::seed`] builds the first-load scene from
 //! [`aurora::geometry::seed`] — plain f64 data in a pure module, so the host gate
 //! reads the same constants this exports. Nothing new crosses the boundary for
-//! it: `seed()` turns each constant into a footprint ring, hands it to
-//! [`Aurora::add_solid`], and returns the ids that come back.
+//! it: `seed()` turns each constant into a footprint ring for
+//! [`Aurora::add_solid`] (the terrain, which has no footprint, mirrors the DEM
+//! import's `Site` mint), and returns the drawn objects' ids.
 //!
 //! Since `F2` it is also what a **new document** contains — see
 //! [`Aurora::new_document`], which calls it. That is what makes the scene
 //! conditional: a boot that restores a document never starts a new one, so it
 //! never seeds.
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -96,7 +97,7 @@ use aurora::kernel::tol::Tolerance;
 use aurora::kernel::topo::validate_solid;
 use aurora::kernel::topo::{Heightfield, SolidId, Topology};
 use aurora::model::{
-    CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, LevelId,
+    CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, Level, LevelId,
     MapConversion, ProjectedCrs, Recipe, VerticalDatum,
 };
 use aurora::persist::{
@@ -124,9 +125,9 @@ use super::set_value;
 //
 // The plain object wins on the call sites that exist. Every handle this file
 // produces goes straight into `state.svelte.ts`'s reactive `objects` list and
-// lives as long as the list does, and `seed()` hands over three of them before
-// the user has done anything at all — three pointer wrappers, three `free()`s
-// owed, at first load. A plain object owes nothing. It also **parses**, which a
+// lives as long as the list does, and `seed()` hands over a handful of them
+// before the user has done anything at all — that many pointer wrappers, that
+// many `free()`s owed, at first load. A plain object owes nothing. It also **parses**, which a
 // class does not: the chrome can build `{index: 3, generation: 1}` itself, so
 // the type is usable as an *argument* the moment something wants one, which is
 // the room `D12` asks to be left for `2.3`'s `Hide`/`Show` and for `Delete`.
@@ -1658,12 +1659,20 @@ fn flat_ring(points: &[f64], z: f64) -> Vec<DVec3> {
 
 #[wasm_bindgen]
 impl Aurora {
-    /// Build the starter scene, so the viewport is not empty on first load.
+    /// Build the starter scene, so the viewport is not empty on first load —
+    /// and, since `TOOL-365`, so it shows what the kernel can actually do.
     ///
-    /// The shapes are [`aurora::geometry::seed`]'s, in that module's order, each
-    /// turned into a footprint ring above and swept by [`Aurora::add_solid`] —
-    /// the same minting path a drawing tool takes. Returns the new objects'
-    /// ids, which is all that crosses.
+    /// The shapes are [`aurora::geometry::seed`]'s, in that module's order:
+    /// the three masses (unchanged since `GATE-1`), then a `Class=Wall` run
+    /// hosting a door and a window — each a `Class=Opening` void cut through
+    /// [`mint_extrusion`]'s host-find-and-subtract, then the `Door`/`Window`
+    /// filling that adopts the void's own solid — then a `Site`-class terrain
+    /// solid from the synthetic heightfield ([`Aurora::seed_site`]), with two
+    /// named levels added first so every mint resolves a storey. Everything
+    /// sweeps through [`Aurora::add_solid`] — the same minting path the
+    /// drawing tools take, `Class=`/`Name=` spelled exactly as a user could
+    /// type them — except the terrain, which mirrors the DEM import's own
+    /// `Site` mint (there is no footprint to sweep).
     ///
     /// Since `F4c` each shape lands as a typed document **element**, so the
     /// scene a new document opens with exports, saves and reloads like drawn
@@ -1677,41 +1686,121 @@ impl Aurora {
     /// direction (`D12`) — a caller that wants the shapes without minting a
     /// document identity can still ask for them.
     ///
-    /// **The returned ids are a prefix of the seed's own order**, so a caller
-    /// may name them positionally. A seed shape is fixed, validated data — the
-    /// host gate extrudes and validates all three — so a failure here is a
-    /// kernel disagreement rather than bad input, and it stops the scene at the
-    /// shape that failed instead of leaving a gap the caller cannot see. The
-    /// reason is logged by [`Aurora::add_solid`], which is what refused.
+    /// **The returned ids are the drawn objects in document-element order,
+    /// one per drawn solid** — a door or window shares its opening's solid
+    /// (that is `fill_opening`'s contract), so the pair crosses as one
+    /// handle. A seed shape is fixed, validated data — the host gate rebuilds
+    /// the masses, the cut wall and the terrain — so a refusal here is a
+    /// kernel disagreement rather than bad input, and it stops the scene at
+    /// the shape that failed (palette and all): the reason is logged by the
+    /// mint that refused, and what was built up to it still crosses.
     pub fn seed(&self) -> Vec<ObjectHandle> {
-        let mut ids = Vec::with_capacity(3);
-        // The heuristic classifies each shape, exactly as it does for a solid
-        // a tool mints: the starter scene is content, and content that arrived
-        // pre-classified by the boundary would be content only this call can
-        // make.
-        let options = ElementOptions::default();
+        self.seed_levels();
 
-        let plan = flat_ring(&seed::L_PLAN, seed::L_PLAN_BASE_Z);
-        let Some(id) = self.add_solid("extrusion", &plan, seed::L_PLAN_HEIGHT, &options) else {
-            return ids;
+        let named = |name: &str| {
+            let mut options = ElementOptions::default();
+            options.set(ElementOptions::NAME, Some(name));
+            options
         };
-        ids.push(id);
+        let classed = |class: &str, name: &str| {
+            let mut options = named(name);
+            options.set(ElementOptions::CLASS, Some(class));
+            options
+        };
+
+        // The masses keep the heuristic classification, exactly as a solid a
+        // tool mints without `Class=`: the starter scene is content, and the
+        // names are the `Name=` a user could have typed (`TOOL-227`).
+        let plan = flat_ring(&seed::L_PLAN, seed::L_PLAN_BASE_Z);
+        if self
+            .add_solid(
+                "extrusion",
+                &plan,
+                seed::L_PLAN_HEIGHT,
+                &named("L-plan mass"),
+            )
+            .is_none()
+        {
+            return self.seed_handles();
+        }
 
         let (x, y, z, width, depth, height) = seed::BOX;
         let ring = box_ring(x, y, z, width, depth);
-        let Some(id) = self.add_solid("box", &ring, height, &options) else {
-            return ids;
-        };
-        ids.push(id);
+        if self
+            .add_solid("box", &ring, height, &named("Box"))
+            .is_none()
+        {
+            return self.seed_handles();
+        }
 
         let (x, y, z, radius, sides, height) = seed::PRISM;
         let ring = prism_ring(x, y, z, radius, sides);
-        let Some(id) = self.add_solid("prism", &ring, height, &options) else {
-            return ids;
-        };
-        ids.push(id);
+        if self
+            .add_solid("prism", &ring, height, &named("Column"))
+            .is_none()
+        {
+            return self.seed_handles();
+        }
 
-        ids
+        // The wall forces its class as `WallTool` does; each opening mints
+        // the void first and its filling second, `OpeningTool`'s own order —
+        // the filling's cover-probe then finds exactly the fresh, unfilled
+        // void, and the host is cut exactly once, by the void's mint.
+        let (x, y, z, width, depth, height) = seed::WALL;
+        let ring = box_ring(x, y, z, width, depth);
+        if self
+            .add_solid("wall", &ring, height, &classed("Wall", "Wall"))
+            .is_none()
+        {
+            return self.seed_handles();
+        }
+
+        let (x, y, z, width, depth, height) = seed::DOOR;
+        let ring = box_ring(x, y, z, width, depth);
+        if self
+            .add_solid(
+                "door opening",
+                &ring,
+                height,
+                &classed("Opening", "Door opening"),
+            )
+            .is_none()
+        {
+            return self.seed_handles();
+        }
+        if self
+            .add_solid("door", &ring, height, &classed("Door", "Door"))
+            .is_none()
+        {
+            return self.seed_handles();
+        }
+
+        let (x, y, z, width, depth, height) = seed::WINDOW;
+        let ring = box_ring(x, y, z, width, depth);
+        if self
+            .add_solid(
+                "window opening",
+                &ring,
+                height,
+                &classed("Opening", "Window opening"),
+            )
+            .is_none()
+        {
+            return self.seed_handles();
+        }
+        if self
+            .add_solid("window", &ring, height, &classed("Window", "Window"))
+            .is_none()
+        {
+            return self.seed_handles();
+        }
+
+        if self.seed_site().is_none() {
+            return self.seed_handles();
+        }
+
+        self.seed_palette();
+        self.seed_handles()
     }
 
     /// Empty the scene: every drawn solid, and the model behind it.
@@ -2190,5 +2279,193 @@ impl Aurora {
         // Total since `2.1a`: every handle an arena can issue crosses, so a
         // `None` from here means the solid was not built or not meshable.
         Some(object.into())
+    }
+
+    /// The two named levels a new document opens with (`TOOL-365`):
+    /// [`aurora::geometry::seed::LEVELS`], added before any mint so every
+    /// shape resolves its storey through the ordinary `level_below` rule.
+    ///
+    /// Direct document writes with no history push of their own: in the
+    /// [`Aurora::new_document`] route the whole seed is the ring's floor, and
+    /// a bare-`seed()` caller (the perf harness) has no ring worth guarding.
+    fn seed_levels(&self) {
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+        for (name, elevation) in seed::LEVELS {
+            // `Level::new` refuses only a non-finite elevation, which a seed
+            // constant is not; skipping is still the honest degradation.
+            let Some(level) = Level::new(name, elevation) else {
+                continue;
+            };
+            app.state.document.add_level(level);
+        }
+    }
+
+    /// Mint the seed terrain: [`aurora::geometry::seed`]'s synthetic
+    /// heightfield as one `Site` element (`TOOL-365`).
+    ///
+    /// The mirror of `import_terrain_core`'s per-tile mint — grid to
+    /// [`build_terrain_solid`] over the resampled boundary ring, the
+    /// `validate_solid` gate with removal on defects, then the `Site`
+    /// element with the D49 placement — because there is no footprint to
+    /// sweep through [`mint_extrusion`]: `classify` never answers `Site`
+    /// (TOOL-135), and terrain arrives as a `Site` minted directly. The grid
+    /// origin stays `(0, 0, 0)`: a topology-resident heightfield's parameter
+    /// space is model `(x, y)` (see `geometry::seed`'s module notes — a
+    /// nonzero x/y origin fails validation, measured).
+    fn seed_site(&self) -> Option<ObjectHandle> {
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+        let tol = app.tol;
+
+        let cols = seed::TERRAIN_X_PROFILE.len();
+        let rows = seed::TERRAIN_Y_PROFILE.len();
+        let Some(grid) = Heightfield::new(
+            DVec3::ZERO,
+            seed::TERRAIN_SPACING,
+            seed::TERRAIN_SPACING,
+            cols,
+            rows,
+            seed::terrain_heights(),
+        ) else {
+            log::warn!("aurora: the seed terrain grid is not constructible; no terrain seeded");
+            return None;
+        };
+        let ring: Vec<DVec2> = seed::terrain_boundary()
+            .into_iter()
+            .map(|(x, y)| DVec2::new(x, y))
+            .collect();
+
+        let feature = app.features.issue();
+        let solid = match build_terrain_solid(
+            &mut app.state.topology,
+            &grid,
+            &ring,
+            Some(seed::TERRAIN_BASE_Z),
+            feature,
+            &tol,
+        ) {
+            Ok(solid) => solid,
+            Err(err) => {
+                log::warn!("aurora: refusing to seed the terrain: {err}");
+                return None;
+            }
+        };
+        let defects = validate_solid(&app.state.topology, solid, &tol);
+        if !defects.is_empty() {
+            app.state.topology.remove_solid(solid);
+            log::warn!(
+                "aurora: the seed terrain did not validate ({} defect(s)); no terrain seeded",
+                defects.len()
+            );
+            return None;
+        }
+
+        // The `Site` element, exactly as the DEM import mints one: levelled
+        // by its sealed base (below "Level 1", so unlevelled today), the D49
+        // placement rule applied to that answer.
+        let level = level_below(&app.state.document, seed::TERRAIN_BASE_Z);
+        let placement = placement_on(&app.state.document, level);
+        let element = app.state.document.add_element(ElementClass::Site);
+        app.state.document.assign_level(element, level);
+        let wired = app
+            .state
+            .document
+            .element_mut(element)
+            .is_some_and(|element| {
+                element.set_placement(placement);
+                element.set_name(Some("Site".to_owned()));
+                element.set_solid(Some(solid)).is_ok()
+            });
+        debug_assert!(
+            wired,
+            "add_element just issued this id and mints an Authored element"
+        );
+
+        // `add_solid`'s own tail: record after the change, draw by the same
+        // scan as every completed command, and answer with the drawn object.
+        app.history.push(&app.state);
+        app.adopt_document_solids();
+        let object = app
+            .solids
+            .iter()
+            .find(|entry| entry.solid == solid)
+            .and_then(|entry| entry.object)?;
+        Some(object.into())
+    }
+
+    /// Colour the seed's named elements (`TOOL-365`): a muted palette on
+    /// Site/Wall/Door/Window so the first-load scene reads as a site rather
+    /// than five grey prisms. The masses stay `DEFAULT_COLOR` grey.
+    ///
+    /// Keyed by the `Name=` the seed just set — element ids do not survive
+    /// the wall's re-seat under its opening cuts, names do — and batched as
+    /// one history push + one adoption scan (the per-element
+    /// [`Aurora::set_object_color`] would pay both per colour). sRGB bytes,
+    /// [`Element::set_color_override`]'s own encoding.
+    fn seed_palette(&self) {
+        const PALETTE: [(&str, [u8; 4]); 4] = [
+            ("Site", [126, 148, 108, 255]),
+            ("Wall", [226, 220, 208, 255]),
+            ("Door", [148, 106, 68, 255]),
+            ("Window", [136, 178, 212, 255]),
+        ];
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+        let targets: Vec<(ElementId, [u8; 4])> = app
+            .state
+            .document
+            .elements()
+            .filter_map(|(id, element)| {
+                let name = element.name()?;
+                let (_, color) = PALETTE.iter().find(|(key, _)| *key == name)?;
+                (element.color_override() != Some(*color)).then_some((id, *color))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (id, color) in targets {
+            if let Some(element) = app.state.document.element_mut(id) {
+                element.set_color_override(Some(color));
+            }
+        }
+        app.history.push(&app.state);
+        app.adopt_document_solids();
+    }
+
+    /// The drawn seed, as handles: every document element's solid in element
+    /// order, one handle per drawn **solid** (`TOOL-365`).
+    ///
+    /// The dedup is the door/window contract showing through: a filling
+    /// element shares its opening's solid (`fill_opening` swaps it in), so
+    /// the pair is one drawn object and crosses once. Walked from the
+    /// document rather than accumulated per mint because the wall's own
+    /// solid is re-seated by each opening cut — a handle taken at its mint
+    /// names a solid that no longer exists.
+    fn seed_handles(&self) -> Vec<ObjectHandle> {
+        let borrow = self.inner.borrow();
+        let app = &*borrow;
+        let mut seen: Vec<ObjectId> = Vec::new();
+        let mut ids = Vec::new();
+        for (_, element) in app.state.document.elements() {
+            let Some(solid) = element.solid() else {
+                continue;
+            };
+            let Some(object) = app
+                .solids
+                .iter()
+                .find(|entry| entry.solid == solid)
+                .and_then(|entry| entry.object)
+            else {
+                continue;
+            };
+            if seen.contains(&object) {
+                continue;
+            }
+            seen.push(object);
+            ids.push(object.into());
+        }
+        ids
     }
 }

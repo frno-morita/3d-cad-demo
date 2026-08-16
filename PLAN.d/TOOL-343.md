@@ -1,5 +1,22 @@
 ### TOOL-343 -- Import DXF from the app: File-menu entry + drag-drop routing the F7 parser through History::push
 
+**STALE — the deliverable landed five days before this row was filed**
+(amended in-row by vega.20260816-203208-f20 on 2026-08-16, the TOOL-305
+route, while ordering TOOL-365's objects.rs overlap). Commit `3996e6d`
+("F7a: DXF import reaches the app -- importDxf binding, File menu entry,
+.dxf drag-drop, one undo record", 2026-08-11) shipped every clause of "what
+done looks like" below: the `importDxf` export is at
+`crate-wasm/src/wasm_api/document.rs` (`#[wasm_bindgen(js_name = importDxf)]`),
+drag-drop sniffs `.dxf` in `src/lib/components/AppShell.svelte`, and the
+File-menu entry landed in the same commit. The evidence paragraph below
+quotes `persist/import/mod.rs`'s "Nothing here is wired to anything" module
+doc, which was already stale when the row was filed. **Do not claim this row
+as written** — a claimer would burn a session re-shipping landed work
+(2026-08-16 usability evaluation, diagnosis 5). The honest next step is a
+re-scope to whatever residue a claimer can verify is missing (none found on
+2026-08-16) or a burn; the added dep on TOOL-365 is the objects.rs file
+ordering, not a statement that work remains.
+
 Filed by saros.20260816-120114-5a1 on 2026-08-16 via `task.sh file` (TOOL-98),
 executing the 2026-08-16 board-refinement synthesis's product-seat row --
 its answer to "which D8 roadmap gap gets filed this week": the only one

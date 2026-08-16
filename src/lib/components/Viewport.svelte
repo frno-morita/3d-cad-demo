@@ -540,19 +540,22 @@
   {/if}
 
   <!--
-    First-run orientation hint (`TOOL-224`). One line naming the three starter
-    shapes and pointing at the command line, shown exactly once: the first
-    command submitted or the ✕ dismisses it, and the dismissal is persisted so
-    a restored boot never re-shows it. Deliberately NOT pointer-events-none —
-    the ✕ has to be clickable, which the gesture legend below never needed.
+    First-run orientation hint (`TOOL-224`; scene wording `TOOL-365`). One
+    line naming the starter site and pointing at the command line, shown
+    exactly once: the first command submitted or the ✕ dismisses it, and the
+    dismissal is persisted so a restored boot never re-shows it. Deliberately
+    NOT pointer-events-none — the ✕ has to be clickable, which the gesture
+    legend below never needed.
   -->
   {#if aurora.status === "ready" && aurora.firstRunHint}
     <div
       class="bg-background/90 text-muted-foreground absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-sm"
     >
       <span>
-        The starter scene: an L-plan mass, a box and a column — yours to edit or
-        delete. Type a command to draw — try <span class="text-foreground font-medium">Line</span>.
+        A starter site: terrain, a wall holding a door and a window, and three
+        masses — yours to edit or delete. Type a command —
+        try <span class="text-foreground font-medium">Wall</span>, or
+        <span class="text-foreground font-medium">Contour</span> on the terrain.
       </span>
       <button
         type="button"

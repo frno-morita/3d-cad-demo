@@ -49,16 +49,22 @@
 //! a **model**-space camera to them.
 
 use aurora::camera::OrbitCamera;
+use aurora::command::history::Snapshot;
+use aurora::command::tools::mint::mint_extrusion;
+use aurora::command::tools::{ElementOptions, FeatureSeq, Workspace};
 use aurora::geometry::objects::RenderPlacement;
 use aurora::geometry::seed;
 use aurora::geometry::MeshData;
 use aurora::kernel::ops::extrude::{extrude, Profile};
+use aurora::kernel::ops::subtract::subtract;
+use aurora::kernel::ops::terrain::build_terrain_solid;
 use aurora::kernel::tess::{solid_bounds, tessellate_solid, RenderOrigin};
 use aurora::kernel::tol::Tolerance;
 use aurora::kernel::topo::id::FeatureId;
-use aurora::kernel::topo::{validate_solid, Topology};
+use aurora::kernel::topo::{validate_solid, Heightfield, SolidId, Topology};
+use aurora::model::{ElementClass, Level};
 use aurora::uniforms::{Globals, ObjectData};
-use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
+use glam::{DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
 
 // The seed scene these tests measure is `aurora::geometry::seed`, imported
 // above, and this file no longer keeps a copy of it (`GATE-1`, D44). It used to:
@@ -278,6 +284,377 @@ fn the_seed_prism_matches_its_frozen_render_numbers() {
     assert!((radius - 0.4).abs() < 1.0e-12, "and this radius");
 }
 
+/// The footprint of a `(x, y, z, width, depth, height)` box constant, as
+/// `wasm_api/objects.rs#box_ring` builds it — the wall, door and window
+/// constants are all read through this shape (`TOOL-365`).
+fn seed_box_ring(x: f64, y: f64, z: f64, width: f64, depth: f64) -> [DVec3; 4] {
+    let (hx, hy) = (width * 0.5, depth * 0.5);
+    [
+        DVec3::new(x - hx, y - hy, z),
+        DVec3::new(x + hx, y - hy, z),
+        DVec3::new(x + hx, y + hy, z),
+        DVec3::new(x - hx, y + hy, z),
+    ]
+}
+
+/// The seed terrain rebuilt from its constants — `Aurora::seed_site`'s exact
+/// inputs: origin ZERO (a topology-resident heightfield's parameter space is
+/// model `(x, y)` — see `geometry/seed.rs`), the separable sample grid, the
+/// perimeter ring resampled to every edge sample, the frozen base.
+fn seed_terrain(topo: &mut Topology) -> SolidId {
+    let grid = Heightfield::new(
+        DVec3::ZERO,
+        seed::TERRAIN_SPACING,
+        seed::TERRAIN_SPACING,
+        seed::TERRAIN_X_PROFILE.len(),
+        seed::TERRAIN_Y_PROFILE.len(),
+        seed::terrain_heights(),
+    )
+    .expect("the seed grid is at least 2x2, finite, positively spaced");
+    let ring: Vec<DVec2> = seed::terrain_boundary()
+        .into_iter()
+        .map(|(x, y)| DVec2::new(x, y))
+        .collect();
+    build_terrain_solid(
+        topo,
+        &grid,
+        &ring,
+        Some(seed::TERRAIN_BASE_Z),
+        FeatureId::new(1),
+        &Tolerance::default(),
+    )
+    .expect("the seed terrain builds: every boundary chord lies on the surface by construction")
+}
+
+#[test]
+fn the_seed_terrain_is_a_valid_solid_of_the_grids_volume() {
+    let tol = Tolerance::default();
+    let mut topo = Topology::new();
+    let solid = seed_terrain(&mut topo);
+    let defects = validate_solid(&topo, solid, &tol);
+    assert!(defects.is_empty(), "seed terrain has defects: {defects:?}");
+
+    // The volume, by trapezoid sums over the separable grid (`TOOL-365`).
+    // h(i, j) = f[i] + g[j], so every bilinear cell is the PLANE
+    // (1−u)·f_i + u·f_{i+1} + (1−v)·g_j + v·g_{j+1}: the cell's volume above
+    // z = 0 is its area times the mean of its four corners, exactly, for any
+    // triangulation. Summed over the 12 x 12 cells of area 16 m²:
+    //   Σᵢ (f[i]+f[i+1])/2 = f0/2 + (f1+…+f11) + f12/2
+    //                      = −0.025 + (4·(−0.05) + 0.15+0.55+1.15+1.55+1.75+1.55+1.15) + 0.375
+    //                      = −0.025 + 7.65 + 0.375 = 8.0
+    //   Σⱼ (g[j]+g[j+1])/2 = 0 + (0.1+0.3+0.6+0.8+0.6+0.4+0.2) + 0.05 = 3.05
+    //   above z = 0:  16 · 12 · (8.0 + 3.05) = 2121.6 m³
+    //   base slab:    48 · 48 · 1.0          = 2304.0 m³ (base at −1)
+    //   total:                                  4425.6 m³
+    let volume = topo.solid_volume(solid).expect("a live solid has a volume");
+    assert!(
+        (volume - 4425.6).abs() < 1.0e-9,
+        "seed terrain measured {volume} m3, not 4425.6"
+    );
+
+    // `solid_bounds` is **vertex** bounds by contract (tess.rs), and a
+    // heightfield face's interior samples are not vertices — so its ceiling
+    // is the BOUNDARY ring's own peak, which sits on the north edge at
+    // f[9] + g[12] = 1.75 + 0.1 = 1.85 m, NOT the surface's interior peak
+    // (f[9] + g[8] = 2.55 m — the render-numbers test pins that one through
+    // the mesh). The two numbers differing is the measured consequence of
+    // the vertex-only contract for any terrain that rises above its
+    // boundary; pinned here so the day `solid_bounds` learns about interior
+    // samples, this assertion reports the improvement.
+    let (lo, hi) = solid_bounds(&topo, solid).expect("a live solid has bounds");
+    assert!(
+        (lo - DVec3::new(0.0, 0.0, -1.0)).abs().max_element() < 1.0e-9,
+        "terrain min corner at {lo:?}"
+    );
+    assert!(
+        (hi - DVec3::new(48.0, 48.0, 1.85)).abs().max_element() < 1.0e-9,
+        "terrain vertex-bounds max corner at {hi:?}"
+    );
+}
+
+#[test]
+fn the_seed_terrain_matches_its_frozen_render_numbers() {
+    let tol = Tolerance::default();
+    let mut topo = Topology::new();
+    let solid = seed_terrain(&mut topo);
+    let mesh = tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol)
+        .expect("a heightfield solid meshes");
+
+    // The mesh corners are the same frozen extremes, through f32.
+    assert_bounds(
+        &mesh,
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(48.0, 48.0, 2.55),
+    );
+
+    // Wound outward, and the fanned mesh reproduces the bilinear volume: the
+    // zero-twist grid makes every cell planar, so the clip-and-fan pass can
+    // only re-triangulate exact geometry. The band is wider than
+    // `AGREEMENT_M3` for an honest reason: `signed_volume` sums f32 triple
+    // products of coordinates up to 48 m over ~500 triangles (~0.01 m³ of
+    // representable error each at that magnitude), where the masses' sums sit
+    // an order of magnitude lower on both counts. 2 m³ against 4425.6 m³ is
+    // 4.5e-4 relative.
+    //
+    // The triangle count is deliberately NOT pinned (unlike the masses'): the
+    // count of a trimmed heightfield face is the clip pass's fan seams, a
+    // tess implementation detail with no hand derivation — the strided
+    // vertex-is-a-sample invariant is tess's own test (`TOOL-309` extends
+    // it), and the geometry here is pinned by volume and bounds instead.
+    let volume = mesh.signed_volume();
+    assert!(volume > 0.0, "the terrain mesh is wound inward");
+    assert!(
+        (volume - 4425.6).abs() <= 2.0,
+        "the terrain mesh measures {volume} m3, {} m3 from 4425.6",
+        (volume - 4425.6).abs()
+    );
+}
+
+#[test]
+fn the_seed_wall_less_its_openings_is_the_arithmetic_volume() {
+    // The wall and its two voids, rebuilt from the constants exactly as
+    // `seed()` mints them, cut with the same subtract op `mint_extrusion`'s
+    // `Class=Opening` branch drives. The door's base lies IN the wall's base
+    // plane — the eruption family `TOOL-279` taught the op, the Door tool's
+    // own geometry — and the window is strictly interior in x and z.
+    let tol = Tolerance::default();
+    let mut topo = Topology::new();
+    let build = |topo: &mut Topology, c: (f64, f64, f64, f64, f64, f64), feature: u32| {
+        let (x, y, z, width, depth, height) = c;
+        let ring = seed_box_ring(x, y, z, width, depth);
+        extrude(
+            topo,
+            &Profile::polygon(&ring, &[]),
+            DVec3::Z * height,
+            FeatureId::new(feature),
+            &tol,
+        )
+        .expect("a seed box footprint extrudes")
+    };
+    let wall = build(&mut topo, seed::WALL, 1);
+    let door = build(&mut topo, seed::DOOR, 2);
+    let window = build(&mut topo, seed::WINDOW, 3);
+
+    let cut_once = subtract(&mut topo, wall, door, FeatureId::new(4), &tol)
+        .expect("the door void cuts the wall (the TOOL-279 eruption family)");
+    let cut = subtract(&mut topo, cut_once, window, FeatureId::new(5), &tol)
+        .expect("the window void cuts the once-cut wall");
+    let defects = validate_solid(&topo, cut, &tol);
+    assert!(defects.is_empty(), "cut wall has defects: {defects:?}");
+
+    // 8 · 0.3 · 3 = 7.2 m³ gross. Each cut removes its void's intersection
+    // with the wall's own 0.3 m thickness (the void pierces 1 mm past each
+    // face, so the overhang is outside the wall and removes nothing):
+    // door 1.0 · 0.3 · 2.1 = 0.63, window 1.5 · 0.3 · 1.2 = 0.54.
+    // 7.2 − 0.63 − 0.54 = 6.03 m³.
+    let volume = topo.solid_volume(cut).expect("a live solid has a volume");
+    assert!(
+        (volume - 6.03).abs() < 1.0e-9,
+        "cut wall measured {volume} m3, not 6.03"
+    );
+
+    // The outer faces are untouched by interior cuts: the box the constants
+    // span, from `seed_box_ring`'s centred footprint — x 2..10, y ±0.15
+    // about −5, z 0..3.
+    let (lo, hi) = solid_bounds(&topo, cut).expect("a live solid has bounds");
+    assert!(
+        (lo - DVec3::new(2.0, -5.15, 0.0)).abs().max_element() < 1.0e-9,
+        "cut wall min corner at {lo:?}"
+    );
+    assert!(
+        (hi - DVec3::new(10.0, -4.85, 3.0)).abs().max_element() < 1.0e-9,
+        "cut wall max corner at {hi:?}"
+    );
+}
+
+/// The whole composition through the one minting path, on the host —
+/// `Aurora::seed()`'s exact option spellings against `mint_extrusion`, plus
+/// the terrain and level tail it mirrors (`TOOL-365`). What the wasm-gated
+/// `seed()` cannot have as a test, this is: classes, names, levels, the
+/// hosted cuts and the filling contract, measured end to end.
+#[test]
+fn the_seed_composition_mints_end_to_end_on_the_host() {
+    let mut state = Snapshot::default();
+    let mut features = FeatureSeq::new();
+    let tol = *state.document.tolerance();
+
+    for (name, elevation) in seed::LEVELS {
+        state
+            .document
+            .add_level(Level::new(name, elevation).expect("a finite seed elevation"));
+    }
+
+    let named = |name: &str| {
+        let mut options = ElementOptions::default();
+        options.set(ElementOptions::NAME, Some(name));
+        options
+    };
+    let classed = |class: &str, name: &str| {
+        let mut options = named(name);
+        options.set(ElementOptions::CLASS, Some(class));
+        options
+    };
+    let mint = |state: &mut Snapshot,
+                features: &mut FeatureSeq,
+                ring: &[DVec3],
+                height: f64,
+                options: &ElementOptions| {
+        mint_extrusion(
+            &mut Workspace {
+                state,
+                features,
+                tol,
+            },
+            ring,
+            height,
+            options,
+        )
+        .expect("a seed shape mints")
+    };
+
+    let plan: Vec<DVec3> = seed::L_PLAN
+        .chunks_exact(2)
+        .map(|c| DVec3::new(c[0], c[1], seed::L_PLAN_BASE_Z))
+        .collect();
+    let l_plan = mint(
+        &mut state,
+        &mut features,
+        &plan,
+        seed::L_PLAN_HEIGHT,
+        &named("L-plan mass"),
+    );
+
+    let (x, y, z, width, depth, height) = seed::WALL;
+    let ring = seed_box_ring(x, y, z, width, depth);
+    let wall = mint(
+        &mut state,
+        &mut features,
+        &ring,
+        height,
+        &classed("Wall", "Wall"),
+    );
+
+    let (x, y, z, width, depth, height) = seed::DOOR;
+    let ring = seed_box_ring(x, y, z, width, depth);
+    let door_void = mint(
+        &mut state,
+        &mut features,
+        &ring,
+        height,
+        &classed("Opening", "Door opening"),
+    );
+    let door = mint(
+        &mut state,
+        &mut features,
+        &ring,
+        height,
+        &classed("Door", "Door"),
+    );
+
+    let (x, y, z, width, depth, height) = seed::WINDOW;
+    let ring = seed_box_ring(x, y, z, width, depth);
+    let window_void = mint(
+        &mut state,
+        &mut features,
+        &ring,
+        height,
+        &classed("Opening", "Window opening"),
+    );
+    let window = mint(
+        &mut state,
+        &mut features,
+        &ring,
+        height,
+        &classed("Window", "Window"),
+    );
+
+    // The classes the options forced, and the one the heuristic answered.
+    let class = |id| state.document.element(id).expect("live").class();
+    assert_eq!(
+        class(l_plan),
+        ElementClass::Generic,
+        "the mass stays unclassed"
+    );
+    assert_eq!(class(wall), ElementClass::Wall);
+    assert_eq!(class(door_void), ElementClass::Opening);
+    assert_eq!(class(door), ElementClass::Door);
+    assert_eq!(class(window_void), ElementClass::Opening);
+    assert_eq!(class(window), ElementClass::Window);
+
+    // The hosted-subtract relations `seed()` promises a fresh document:
+    // both voids cut the wall, each filling seats its void's own solid.
+    assert_eq!(
+        state.document.openings_of(wall),
+        [door_void, window_void],
+        "the wall hosts exactly its two seed openings"
+    );
+    assert_eq!(state.document.filling_of(door_void), Some(door));
+    assert_eq!(state.document.filling_of(window_void), Some(window));
+    let solid = |id| state.document.element(id).expect("live").solid();
+    assert_eq!(
+        solid(door),
+        solid(door_void),
+        "a filling adopts the void's own solid (fill_opening's contract)"
+    );
+
+    // The cut wall carries the arithmetic volume the subtract test derives.
+    let wall_solid = solid(wall).expect("the wall keeps a solid");
+    let volume = state
+        .topology
+        .solid_volume(wall_solid)
+        .expect("a live solid has a volume");
+    assert!(
+        (volume - 6.03).abs() < 1.0e-9,
+        "the minted wall measures {volume} m3, not 6.03"
+    );
+
+    // Levels: everything minted at the ground resolves to "Level 1" (the
+    // level_below rule over LEVELS), and the terrain's −1 m base sits below
+    // every level, so the Site mints unlevelled — the DEM import's own answer.
+    let level_1 = state
+        .document
+        .levels()
+        .find(|(_, level)| level.name() == "Level 1")
+        .map(|(id, _)| id)
+        .expect("the seed adds Level 1");
+    let level_of = |state: &Snapshot, id| state.document.element(id).expect("live").level();
+    for id in [l_plan, wall, door_void, door, window_void, window] {
+        assert_eq!(
+            level_of(&state, id),
+            Some(level_1),
+            "everything sits on Level 1"
+        );
+    }
+
+    let terrain = seed_terrain(&mut state.topology);
+    let site = state.document.add_element(ElementClass::Site);
+    let wired = state.document.element_mut(site).is_some_and(|element| {
+        element.set_name(Some("Site".to_owned()));
+        element.set_solid(Some(terrain)).is_ok()
+    });
+    assert!(wired, "the Site element wires its terrain solid");
+    assert_eq!(
+        level_of(&state, site),
+        None,
+        "the terrain's base is below every level"
+    );
+
+    // The names the panel shows — element facts now, not chrome labels.
+    let name = |id| {
+        state
+            .document
+            .element(id)
+            .expect("live")
+            .name()
+            .map(str::to_owned)
+    };
+    assert_eq!(name(l_plan).as_deref(), Some("L-plan mass"));
+    assert_eq!(name(wall).as_deref(), Some("Wall"));
+    assert_eq!(name(door).as_deref(), Some("Door"));
+    assert_eq!(name(window).as_deref(), Some("Window"));
+    assert_eq!(name(site).as_deref(), Some("Site"));
+}
+
 #[test]
 fn the_seed_scene_needs_no_render_offset_at_all() {
     // The strongest form of "no visible difference": the seed scene sits close
@@ -285,22 +662,13 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
     // *is* model space and every f32 value reaching the GPU is the value it was
     // before this task. If this ever fails, the first load of the app has moved
     // and the gate's claim needs re-arguing rather than re-asserting.
+    let boxed =
+        |(x, y, z, w, d, _h): (f64, f64, f64, f64, f64, f64)| seed_box_ring(x, y, z, w, d).to_vec();
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
     for (ring, height) in [
         (l_plan_ring(seed::L_PLAN_BASE_Z), seed::L_PLAN_HEIGHT),
-        (
-            {
-                let (x, y, z, w, d, _) = seed::BOX;
-                vec![
-                    DVec3::new(x - w * 0.5, y - d * 0.5, z),
-                    DVec3::new(x + w * 0.5, y - d * 0.5, z),
-                    DVec3::new(x + w * 0.5, y + d * 0.5, z),
-                    DVec3::new(x - w * 0.5, y + d * 0.5, z),
-                ]
-            },
-            seed::BOX.5,
-        ),
+        (boxed(seed::BOX), seed::BOX.5),
         (
             {
                 let (x, y, z, r, n, _) = seed::PRISM;
@@ -308,6 +676,13 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
             },
             seed::PRISM.5,
         ),
+        // The composed scene's additions (`TOOL-365`). The voids sit inside
+        // the wall in x and z but pierce it by a millimetre in y, so they
+        // are folded rather than assumed covered; the cut wall's own bounds
+        // are the uncut extrusion's (interior cuts move no outer face).
+        (boxed(seed::WALL), seed::WALL.5),
+        (boxed(seed::DOOR), seed::DOOR.5),
+        (boxed(seed::WINDOW), seed::WINDOW.5),
     ] {
         let tol = Tolerance::default();
         let mut topo = Topology::new();
@@ -319,6 +694,17 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
             &tol,
         )
         .expect("a seed footprint extrudes");
+        let (lo, hi) = solid_bounds(&topo, solid).expect("a live solid has bounds");
+        min = min.min(lo);
+        max = max.max(hi);
+    }
+
+    // And the terrain, whose 48 m quadrant is what pulls the scene's centre
+    // east — still well inside half a `RenderOrigin::GRID` cell of the model
+    // origin.
+    {
+        let mut topo = Topology::new();
+        let solid = seed_terrain(&mut topo);
         let (lo, hi) = solid_bounds(&topo, solid).expect("a live solid has bounds");
         min = min.min(lo);
         max = max.max(hi);
