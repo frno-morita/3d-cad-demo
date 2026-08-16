@@ -1,0 +1,1 @@
+TOOL-333	0	-	src/lib/components/Viewport.svelte,src/lib/components/SnapBar.svelte	Surface-snap discoverability: name the place-on-terrain mode in the first-run hint or a SnapBar empty-state note -- the Surf toggle (state.svelte.ts:199) is deliberately off by default (snap.rs:419-426), so a user who wants to drape onto terrain may never learn the mode exists
