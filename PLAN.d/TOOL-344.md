@@ -24,10 +24,10 @@ rows above).
 **What done looks like.** `scripts/check_citations.sh` exits clean (0
 `frozen` findings) on the pristine integration tip, and `task.sh done` on an
 otherwise-green claim passes its citations leg. Every converted citation
-still resolves — a line number becomes the enclosing item's anchor
-(`file.rs#fn thing`), or the bare file when the target is a module header
-with nothing to name; two locations become two anchors, never one citation
-carrying two spans.
+still resolves — a line number becomes the enclosing item's anchor in
+D24's `name#anchor` form, or the bare file when the target is a module
+header with nothing to name; two locations become two anchors, never one
+citation carrying two spans.
 
 **What it must not do.** Doc-only, confined to the 12 named `PLAN.d` files —
 no Rust source, no `scripts/check_citations.sh` (the checker is right; the
