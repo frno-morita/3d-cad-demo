@@ -1,0 +1,1 @@
+TOOL-334	0	-	crate/examples/perf/baseline.rs,crate/examples/perf/baseline.tsv	Perf probe: frame-time under stride-hysteresis orbit at 8192^2 -- walk the camera across >2 stride bands and record per-frame retessellate cost, so the TessCache orbit-churn wall is measured before a user finds it (extends TOOL-244's probe set)
