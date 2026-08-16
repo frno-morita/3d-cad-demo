@@ -282,11 +282,12 @@ impl Registry {
     /// The command's own `CommandSpec` carries the aliases its owner decided
     /// on; this exists for the aliases **owned once, centrally** — the
     /// Rhino-standard short forms [`alias_plan`] declares, which the
-    /// registration seam (`command_registry`, in the boundary crate) applies
-    /// after inserting the tool's spec. The tool's file keeps the alias it was
-    /// written with (`Circle`'s `c`); every shared short form is applied here
-    /// so the whole table is one reviewed list rather than scattered across a
-    /// dozen tool files their own rows own.
+    /// registration seam (`apply_alias_plan_and_reservations`, in
+    /// `command::tools::runner`) applies after the caller's registrations. The
+    /// tool's file keeps the alias it was written with (`Circle`'s `c`); every
+    /// shared short form is applied here so the whole table is one reviewed
+    /// list rather than scattered across a dozen tool files their own rows
+    /// own.
     ///
     /// Validation is [`Registry::insert`]'s: the alias must be typable and must
     /// not already resolve to another command (case-insensitive), so applying
@@ -327,10 +328,11 @@ impl Registry {
     /// - **An exact alias to attach** — `l` → `Line`. These are the
     ///   Rhino-standard short forms the app teaches; they are applied by
     ///   [`Registry::add_alias`] at the one registration seam
-    ///   (`command_registry`, in the boundary crate), so the whole set is
-    ///   reviewed here rather than scattered across tool files. An alias once
-    ///   accepted cannot be withdrawn (**D12**), so a token is added only when
-    ///   it names what an architect's muscle memory already expects.
+    ///   (`apply_alias_plan_and_reservations`, in `command::tools::runner` —
+    ///   pure since `TOOL-289`), so the whole set is reviewed here rather
+    ///   than scattered across tool files. An alias once accepted cannot be
+    ///   withdrawn (**D12**), so a token is added only when it names what an
+    ///   architect's muscle memory already expects.
     /// - **A relied-on unique prefix to pin** — `red` → `Redo`. No alias is
     ///   attached; the token resolves by unique prefix today, and the gate
     ///   (`crate/tests/registry_reachability.rs`) asserts it still resolves to

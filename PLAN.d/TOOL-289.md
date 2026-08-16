@@ -1,4 +1,4 @@
-### TOOL-289 -- Pure command-registry constructor with caller-owned refusal policy
+### TOOL-289 -- Pure command-registry constructor with caller-owned refusal policy ... done 2026-08-16
 
 Filed by the 2026-08-16 Innovation evaluation pass (kernel referee row 3;
 P2/P6 both consume it).

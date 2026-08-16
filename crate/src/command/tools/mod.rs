@@ -96,7 +96,9 @@ pub use offset::Offset;
 pub use opening::{Door, OpeningKind, OpeningTool, Window};
 pub use polyline::Polyline;
 pub use rectangle::Rectangle;
-pub use runner::{Outcome, ToolContext, ToolRunner};
+pub use runner::{
+    apply_alias_plan_and_reservations, BuildRefusal, Outcome, ToolContext, ToolRunner,
+};
 pub use transform::{copy_element, CopyTool, MoveTool};
 pub use trim::{Extend, Trim};
 pub use wall::WallTool;

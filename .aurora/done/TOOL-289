@@ -1,0 +1,5 @@
+owner: skylark.20260816-184804-51f
+finished: 2026-08-16T19:20:33Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: PLAN.d/TOOL-359.md cites draw.rs#fn outline, which no longer exists at base 029ed31 (outline moved to geometry/mod.rs during today's TOOL-231-area churn). The file is owned by TOOL-315's live claim (moonbeam) -- not TOOL-289's files, which are 4 .rs files whose tests/clippy/fmt/wasm32 legs are all green.

@@ -10,7 +10,7 @@ use super::mint::FeatureSeq;
 use super::{Effect, Selection, Step, Tool, ToolError, Workspace};
 use crate::command::history::History;
 use crate::command::history::Snapshot;
-use crate::command::registry::{CommandId, Registry, RegistryError};
+use crate::command::registry::{AliasPromise, CommandId, Registry, RegistryError, RESERVED_TOKENS};
 use crate::command::session::{Answer, CommandEvent, Reply, Session};
 
 /// The pieces a running command reads and writes, borrowed for one event.
@@ -453,6 +453,90 @@ impl ToolRunner {
     }
 }
 
+/// Why a registration in [`apply_alias_plan_and_reservations`] was refused.
+///
+/// Every variant is a programming error in the *table*, never in the user's
+/// input — these are the defects the boundary used to log-and-skip at
+/// startup. Distinct from [`RegistryError`] for exactly one reason: an
+/// alias-plan row can name a command nothing registered, and at that point
+/// no registry call was made, so there is no `RegistryError` to hand over —
+/// the boundary's sentence for it ("alias plan names `X`, which is not
+/// registered") predates the move and is this enum's third variant. The
+/// kernel names the error; what it *does* — log-and-skip at a seat, fail
+/// loudly in a headless runner — is the caller's policy, which is the seam
+/// `TOOL-289` exists to cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildRefusal {
+    /// A tool's spec, or a performed spec the caller supplied, refused to
+    /// insert — a duplicate token or one the parser cannot read back.
+    Registration(RegistryError),
+    /// An `Exact` alias-plan row refused to attach: the token already
+    /// resolves to another command.
+    Alias(RegistryError),
+    /// An `Exact` alias-plan row names a command the table does not hold.
+    /// Carries the plan's canonical name.
+    PlanNamesUnregistered(String),
+}
+
+impl std::fmt::Display for BuildRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Registration(error) | Self::Alias(error) => error.fmt(f),
+            Self::PlanNamesUnregistered(name) => {
+                write!(f, "alias plan names `{name}`, which is not registered")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BuildRefusal {}
+
+/// Apply the two halves of the registration table the kernel already owns,
+/// with the caller's refusal policy (`TOOL-289`).
+///
+/// [`Registry::alias_plan`]'s `Exact` rows are attached and
+/// [`RESERVED_TOKENS`] applied here, at the one registration seam, for the
+/// reason the plan gives: the reviewed short forms are owned once, centrally,
+/// rather than scattered across tool files — or re-stated at every consumer
+/// of the table. A plan row naming a command nothing registered, or whose
+/// token another command already answers to, is a programming error in the
+/// table and rides `on_refused` like any refused registration. `Prefix` rows
+/// attach nothing — the reachability gate asserts they keep resolving, which
+/// is the loud direction.
+///
+/// The *list of commands* is deliberately not in here: a tool is registered
+/// by the row that owns the caller's registration seam (the boundary's
+/// `command_registry` for the app), never by the row that built it — and the
+/// `TOOL-50` gate reads those turbofish calls out of the boundary's source,
+/// which is exactly what makes a forgotten registration red there. What this
+/// function takes over is everything *around* the list: the policy that used
+/// to be four hand-rolled error loops in the wasm-gated half, where no host
+/// test or second consumer could reach them.
+pub fn apply_alias_plan_and_reservations(
+    registry: &mut Registry,
+    on_refused: &mut dyn FnMut(BuildRefusal),
+) {
+    for (token, name, kind) in Registry::alias_plan() {
+        if *kind != AliasPromise::Exact {
+            continue;
+        }
+        let Some(id) = registry
+            .iter()
+            .find(|(_, spec)| spec.name().eq_ignore_ascii_case(name))
+            .map(|(id, _)| id)
+        else {
+            on_refused(BuildRefusal::PlanNamesUnregistered((*name).to_owned()));
+            continue;
+        };
+        if let Err(error) = registry.add_alias(id, token) {
+            on_refused(BuildRefusal::Alias(error));
+        }
+    }
+    for (token, reason) in RESERVED_TOKENS {
+        registry.reserve(token, reason);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,13 +544,20 @@ mod tests {
     use crate::command::session::{Key, Mode, Prompt};
     use crate::command::tools::boxes::BoxTool;
     use crate::command::tools::circle::Circle;
+    use crate::command::tools::contour_label::ContourLabelTool;
     use crate::command::tools::cplane::CPlaneTool;
     use crate::command::tools::distance::Distance;
+    use crate::command::tools::drape::Drape;
     use crate::command::tools::extrude_crv::ExtrudeCrv;
+    use crate::command::tools::level::LevelTool;
     use crate::command::tools::line::Line;
+    use crate::command::tools::offset::Offset;
+    use crate::command::tools::opening::{Door, Window};
     use crate::command::tools::polyline::Polyline;
     use crate::command::tools::rectangle::Rectangle;
-    use crate::command::tools::transform::MoveTool;
+    use crate::command::tools::transform::{CopyTool, MoveTool};
+    use crate::command::tools::trim::{Extend, Trim};
+    use crate::command::tools::wall::WallTool;
     use crate::cplane::CPlane;
     // The model's `Polyline` is the geometry; this module's `Polyline` is the
     // *tool*. The only two names in the crate that meet, and they meet only
@@ -694,6 +785,168 @@ mod tests {
 
         fn curve_count(&self) -> usize {
             self.state.document.curve_count()
+        }
+    }
+
+    /// `TOOL-289`'s seam: the alias plan and reserved tokens are applied by a
+    /// pure kernel function, and the ONLY thing a caller owns is what a
+    /// refusal *does*. The browser's log-and-skip and a headless runner's
+    /// collect-and-fail are the same application with two policies — the
+    /// collect half is the one TOOL-295's service takes.
+    #[test]
+    fn the_alias_plan_application_collects_what_the_boundary_would_log() {
+        // A registry deliberately missing the commands the plan attaches
+        // aliases to, plus an `Erase` whose own exact alias `e` collides with
+        // D93's `e`→Delete row. One refusal per arm the helper has.
+        let mut registry = Registry::new();
+        for spec in [
+            CommandSpec::new("Line"),
+            CommandSpec::new("Delete"),
+            CommandSpec::new("Erase").alias("e"),
+        ] {
+            registry.insert(spec).expect("fixture inserts");
+        }
+
+        let mut refusals = Vec::new();
+        apply_alias_plan_and_reservations(&mut registry, &mut |refusal| {
+            refusals.push(refusal);
+        });
+
+        let rendered: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            [
+                // In `alias_plan`'s own order: the misses name the absent
+                // command (the boundary's pre-move sentence, kept verbatim),
+                // and the duplicate names what holds the token.
+                "alias plan names `Polyline`, which is not registered",
+                "alias plan names `Rectangle`, which is not registered",
+                "alias plan names `Move`, which is not registered",
+                "alias plan names `Copy`, which is not registered",
+                "alias plan names `Offset`, which is not registered",
+                "alias plan names `SelAll`, which is not registered",
+                "alias plan names `Hide`, which is not registered",
+                "alias plan names `Copy`, which is not registered",
+                "alias plan names `CPlane`, which is not registered",
+                "`e` already resolves to `Erase`",
+            ],
+            "every refusal the boundary would have logged, in plan order"
+        );
+        // ...and the kinds discriminate, so a policy never parses sentences.
+        assert!(
+            refusals[..9]
+                .iter()
+                .all(|r| matches!(r, BuildRefusal::PlanNamesUnregistered(_)))
+                && matches!(&refusals[9], BuildRefusal::Alias(_)),
+            "{refusals:?}"
+        );
+        // What did attach, attached: `l`→Line resolves, and the reserved
+        // token resolves to nothing while blocking a claim on it.
+        assert_eq!(resolves(&registry, "l"), "Line");
+        assert_eq!(
+            registry.resolve("x"),
+            crate::command::registry::Resolution::Unknown,
+            "the D25 reservation rides the same call"
+        );
+    }
+
+    /// The boundary's own table — every command the app registers today —
+    /// applies clean: zero policy callbacks. Asserted on the host, where
+    /// `cargo test` reaches, so a *plan* regression (a new exact alias whose
+    /// target was renamed, a duplicate the plan grew) fails here rather than
+    /// as a browser console line at startup.
+    #[test]
+    fn the_alias_plan_application_is_silent_over_the_products_table() {
+        let mut registry = Registry::new();
+        let mut runner = ToolRunner::new();
+        // The performed names the plan's Exact rows attach to; the tools are
+        // registered by the boundary (the TOOL-50 seam) and reproduced here
+        // from their own specs, exactly as the reachability gate's
+        // `built_registry` does.
+        for spec in [
+            CommandSpec::new("ZoomExtents").alias("ze"),
+            CommandSpec::new("Delete"),
+            CommandSpec::new("Hide"),
+            CommandSpec::new("Show"),
+            CommandSpec::new("SelAll"),
+            CommandSpec::new("SelNone"),
+            CommandSpec::new("Undo").alias("u"),
+            CommandSpec::new("Redo"),
+            CommandSpec::new("Units"),
+            CommandSpec::new("Section"),
+            CommandSpec::new("Commands"),
+        ] {
+            registry.insert(spec).expect("performed spec");
+        }
+        runner.register::<Line>(&mut registry).expect("Line");
+        runner
+            .register::<Polyline>(&mut registry)
+            .expect("Polyline");
+        runner
+            .register::<Rectangle>(&mut registry)
+            .expect("Rectangle");
+        runner.register::<Circle>(&mut registry).expect("Circle");
+        runner.register::<BoxTool>(&mut registry).expect("BoxTool");
+        runner
+            .register::<ExtrudeCrv>(&mut registry)
+            .expect("ExtrudeCrv");
+        runner
+            .register::<MoveTool>(&mut registry)
+            .expect("MoveTool");
+        runner
+            .register::<CopyTool>(&mut registry)
+            .expect("CopyTool");
+        runner
+            .register::<CPlaneTool>(&mut registry)
+            .expect("CPlaneTool");
+        runner.register::<Offset>(&mut registry).expect("Offset");
+        runner.register::<Drape>(&mut registry).expect("Drape");
+        runner
+            .register::<ContourLabelTool>(&mut registry)
+            .expect("ContourLabelTool");
+        runner
+            .register::<WallTool>(&mut registry)
+            .expect("WallTool");
+        runner.register::<Door>(&mut registry).expect("Door");
+        runner.register::<Window>(&mut registry).expect("Window");
+        runner
+            .register::<LevelTool>(&mut registry)
+            .expect("LevelTool");
+        runner
+            .register::<Distance>(&mut registry)
+            .expect("Distance");
+        runner.register::<Trim>(&mut registry).expect("Trim");
+        runner.register::<Extend>(&mut registry).expect("Extend");
+
+        let mut refusals = Vec::new();
+        apply_alias_plan_and_reservations(&mut registry, &mut |refusal| {
+            refusals.push(refusal);
+        });
+        assert!(
+            refusals.is_empty(),
+            "the product's own table must apply clean: {refusals:?}"
+        );
+        assert_eq!(registry.len(), 30, "19 tools + 11 performed");
+        assert_eq!(
+            resolves(&registry, "ex"),
+            "Extend",
+            "TOOL-277's exact alias"
+        );
+        assert_eq!(resolves(&registry, "e"), "Delete", "D93");
+        assert_eq!(resolves(&registry, "cp"), "Copy", "D92");
+        assert_eq!(resolves(&registry, "cpl"), "CPlane", "D92");
+    }
+
+    /// What a token resolves to, as a name — the assertion form these tests
+    /// report in.
+    fn resolves(registry: &Registry, token: &str) -> String {
+        match registry.resolve(token) {
+            crate::command::registry::Resolution::Unique(id) => registry
+                .get(id)
+                .expect("id from this registry")
+                .name()
+                .to_owned(),
+            other => panic!("`{token}` should resolve uniquely, got {other:?}"),
         }
     }
 

@@ -6,8 +6,11 @@
 //! [`commandInput`](Aurora::command_input), [`commandKey`](Aurora::command_key)
 //! and [`commandState`](Aurora::command_state) are the whole of Phase 1's
 //! boundary. The [`App`] holds **one** [`Session`] over **one** [`Registry`],
-//! built by [`command_registry`] — there is no second one anywhere, and the
-//! `#[cfg(test)]` fixtures inside `command/` are not it.
+//! built by [`command_registry`] — the app's only one, with the
+//! `#[cfg(test)]` fixtures inside `command/` being nothing of the sort. Since
+//! `TOOL-289` the alias plan and reservations half of that build is the
+//! kernel's [`apply_alias_plan_and_reservations`], so a headless consumer
+//! builds the same table rather than a copy.
 //!
 //! Three properties, each of which is a decision made elsewhere and honoured
 //! here rather than re-taken:
@@ -87,9 +90,9 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Effect, Extend,
-    ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome, Polyline, Rectangle, Selection,
-    ToolContext, ToolRunner, Trim, WallTool, Window,
+    apply_alias_plan_and_reservations, BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool,
+    Distance, Door, Drape, Effect, Extend, ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome,
+    Polyline, Rectangle, Selection, ToolContext, ToolRunner, Trim, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -665,10 +668,15 @@ const COMMANDS: &str = "Commands";
 /// `TOOL-33` registered `3.6`'s three. A seventh tool arrives the same way —
 /// built there, registered here by its own row.
 ///
-/// A refused registration is logged and skipped rather than panicking: `insert`
-/// refuses a duplicate name or one the parser cannot read back as a bare word,
-/// which is a programming error in this function, and taking the whole renderer
-/// down at startup for it would trade a missing command for a blank page.
+/// **The policy is the kernel's since `TOOL-289`, and the table stays here.**
+/// The alias plan and reserved-token application around the list — and the
+/// type a refusal crosses as — is [`apply_alias_plan_and_reservations`], a
+/// pure function a host test or a headless consumer calls with its own
+/// policy; the boundary's policy stays log-and-skip, because taking the whole
+/// renderer down at startup for a programming error in the table would trade
+/// a missing command for a blank page. The *list* — the nineteen tool calls
+/// and the performed specs — stays in this function verbatim: it is the seam
+/// the `TOOL-50` gate scans, and the paragraph above is its rule.
 pub(super) fn command_registry() -> (Registry, ToolRunner) {
     let mut registry = Registry::new();
     let mut runner = ToolRunner::new();
@@ -821,42 +829,16 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         }
     }
 
-    // `TOOL-212`'s one reviewed alias table, applied at the one registration
-    // seam. The exact short forms (`l`, `pl`, `rec`, `m`, `co`, `o`, `sa`,
-    // `h`, plus D92's `cp`→Copy/`cpl`→CPlane and D93's `e`→Delete) are
-    // attached here rather than in the tool files, so the whole set is owned
-    // once instead of scattered across files their own rows own. Prefix
-    // promises are pinned by the gate in `crate/tests/registry_reachability.rs`,
-    // not attached. `ex` resolves to nothing Extrude-shaped now — `extr` is
-    // the taught form, and Extend takes `ex` when it lands. A plan row that
-    // clashes with a name already registered is a programming error in this
-    // function, logged and skipped like any refused registration.
-    for (token, name, kind) in Registry::alias_plan() {
-        if *kind != aurora::command::registry::AliasPromise::Exact {
-            continue;
-        }
-        let Some(id) = registry
-            .iter()
-            .find(|(_, spec)| spec.name().eq_ignore_ascii_case(name))
-            .map(|(id, _)| id)
-        else {
-            log::error!("aurora: alias plan names `{name}`, which is not registered");
-            continue;
-        };
-        if let Err(error) = registry.add_alias(id, token) {
-            log::error!("aurora: alias `{token}` not attached to `{name}`: {error}");
-        }
-    }
-
-    // The reserved tokens: `x` for Explode (D25). A reserved token
-    // resolves to nothing and blocks any future claim on it. `ex` is no
-    // longer here: TOOL-212 held it for Extend, TOOL-277 is Extend
-    // landing, and the token is an exact alias on Extend's own spec —
-    // a prefix read would be ambiguous with ExtrudeCrv, the exact
-    // collision the reservation was filed against.
-    for (token, reason) in aurora::command::registry::RESERVED_TOKENS {
-        registry.reserve(token, reason);
-    }
+    // `TOOL-212`'s one reviewed alias table and the reserved tokens, applied
+    // by the kernel with this seat's refusal policy (`TOOL-289`): the exact
+    // short forms (`l`, `pl`, `rec`, `m`, `co`, `o`, `sa`, `h`, plus D92's
+    // `cp`→Copy/`cpl`→CPlane and D93's `e`→Delete) are attached by
+    // `Registry::alias_plan`, and `x` stays reserved for Explode (D25). A plan
+    // row that clashes with a name already registered is a programming error
+    // in the table, logged and skipped like any refused registration.
+    apply_alias_plan_and_reservations(&mut registry, &mut |error| {
+        log::error!("aurora: {error}");
+    });
 
     (registry, runner)
 }
