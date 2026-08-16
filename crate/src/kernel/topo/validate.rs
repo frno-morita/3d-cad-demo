@@ -202,7 +202,10 @@ impl EulerCounts {
     /// beside [`Defect::NonManifoldEdge`], [`Defect::InconsistentOrientation`]
     /// and [`Defect::VertexPinchedShell`]: one consistently oriented component,
     /// 2-manifold at every edge *and* every vertex, with `chi = 2` is a sphere
-    /// by the classification theorem.
+    /// by the classification theorem. That certificate covers the **abstract
+    /// complex** — the combinatorial surface the counts describe; the
+    /// **embedding** is not checked, so a geometrically self-intersecting
+    /// realisation of a sphere complex still certifies here.
     pub const fn genus(&self) -> Option<u32> {
         let twice = 2 - self.characteristic();
         if twice < 0 || twice % 2 != 0 {

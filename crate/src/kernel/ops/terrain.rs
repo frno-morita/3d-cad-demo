@@ -502,6 +502,11 @@ fn base_tol() -> Tolerance {
 /// segments are never asked about (the caller skips them), so any endpoint
 /// coincidence reaching here is a corner coincidence, which the survey
 /// boundary contract treats as a degenerate ring rather than a crossing.
+///
+/// Two-valued and bandless: unlike the containment predicates' `join`-band
+/// refusal region, a near-touch here resolves one way or the other on float
+/// sign noise — in a *producer*, where a misread crossing becomes a silently
+/// wrong survey boundary rather than a refused command.
 fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
     let (s1, s2) = (side(a, b, c), side(a, b, d));

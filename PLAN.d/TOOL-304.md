@@ -1,4 +1,4 @@
-### TOOL-304 -- Name the chord precondition on every 2D/3D containment/crossing predicate (doc-only); qualify "certifies a sphere"
+### TOOL-304 -- Name the chord precondition on every 2D/3D containment/crossing predicate (doc-only); qualify "certifies a sphere" … done 2026-08-16
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (chair P1,
