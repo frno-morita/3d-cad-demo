@@ -581,6 +581,157 @@ files_of() { field "$1" 4; }
 title_of() { field "$1" 5; }
 wave_of()  { field "$1" 2; }
 
+# The stored wave column, recomputed as max(dep stored waves)+1 over the whole
+# graph (roots 0), for DISPLAY (TOOL-329). The column is a cache of exactly
+# this pure function of the graph, written at filing and never invalidated:
+# TOOL-287 filed at 36 while its own dep chain already derived 38, and the
+# drifted numeral later read as "blocked at wave 36" steered an evaluation
+# into proposing a user pin against a premise that was false (its true depth
+# is 33 -- five numerals of drift in one chain; the whole class dies in
+# TOOL-340, which deletes the column and derives on read).
+#
+# Recomputed on read here, never written back -- hand-editing a row's wave is
+# TOOL-300's banned class, and this function exists so no session ever has to.
+# `status` prints BOTH numerals when they differ ("36 -> 38"), so staleness is
+# visible until TOOL-340 removes the stored half; `next` prints the derived
+# numeral alone, which is the number its reader claims against.
+#
+# Done rows take part (their stored waves are history, and the drift IS done
+# rows' waves being read as premises). Cycles bottom out at depth 0: lint owns
+# reporting the cycle; display must not loop on one.
+#
+# The whole graph is derived in ONE awk pass, cached per process -- a bash
+# recursion would memoize inside $( ) subshells whose writes never reach the
+# parent, re-deriving every subtree per row (measured: cmd_status on the
+# 478-row board did not finish in 120 s). awk is the same pattern
+# ordered_rows already uses for its closure, and the derivation is a pure
+# function of the fragments, so a Kahn topological walk computes every depth
+# in O(rows + edges). Cycles are impossible to loop on: the walk emits only
+# rows whose in-degree drains, and anything left over (a dep cycle) stays
+# depth 0 -- lint owns reporting the cycle, display must not hang on it.
+DERIVED_WAVES=""
+derived_waves() {
+  if [[ -z "$DERIVED_WAVES" ]]; then
+    local -a frags=()
+    local f
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      frags+=("$f")
+    done < <(task_fragments)
+    if [[ "${#frags[@]}" -eq 0 ]]; then DERIVED_WAVES=" "; else
+    DERIVED_WAVES="$(awk -F'\t' '
+      FNR == 1 { took = 0 }
+      /^#/ { next }
+      /^[ \t]*$/ { next }
+      took == 1 { next }
+      {
+        took = 1
+        id = $1; nid++; ids[nid] = id
+        deps[id] = $3
+        nd[id] = 0
+        dw[id] = 0
+      }
+      END {
+        # In-degree over EXISTING deps only: a dep naming a missing row is a
+        # lint finding, and counting it here would wedge the walk forever.
+        for (i = 1; i <= nid; i++) {
+          id = ids[i]
+          if (deps[id] == "-" || deps[id] == "") continue
+          n = split(deps[id], d, ",")
+          for (j = 1; j <= n; j++) {
+            dep = d[j]
+            gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+            if (dep == "" || dep == "-" || !(dep in nd)) continue
+            if (dep == id) continue
+            nd[id]++
+            use[dep] = use[dep] " " id
+          }
+        }
+        # Kahn: seed the roots, drain, recording max(dep depth)+1 as each row
+        # becomes ready. A row entered by two deps keeps the LARGER depth --
+        # the same max the stored column is a stale cache of.
+        head = 1; tail = 0
+        for (i = 1; i <= nid; i++) if (nd[ids[i]] == 0) { tail++; q[tail] = ids[i] }
+        emitted = 0
+        while (head <= tail) {
+          id = q[head++]; emitted++
+          printf "%s %d\n", id, dw[id]
+          nu = split(use[id], u, /[ \t]+/)
+          for (j = 1; j <= nu; j++) {
+            v = u[j]
+            if (v == "") continue
+            if (dw[id] + 1 > dw[v]) dw[v] = dw[id] + 1
+            nd[v]--
+            if (nd[v] == 0) { tail++; q[tail] = v }
+          }
+        }
+        # Anything un-emitted sits on a dependency cycle: print it at depth 0
+        # rather than hang -- the cycle is a lint finding, not a display hang.
+        # (No apostrophes in these comments: the program is a single-quoted
+        # shell string, and one apostrophe ends it -- a BALANCED pair split it
+        # into program-plus-file-arguments once, which awk reported only as
+        # "END OF FILE" at the cut, with the board printing every wave as 0.)
+        for (i = 1; i <= nid; i++) {
+          id = ids[i]
+          if (nd[id] > 0) printf "%s 0\n", id
+        }
+      }
+    ' "${frags[@]}")"
+    fi
+  fi
+  printf '%s\n' "$DERIVED_WAVES"
+  return 0
+}
+
+# The table, loaded once into one shell variable per id, so a lookup is O(1)
+# and -- the part that matters -- the loading happens in the PARENT shell.
+# The first cut of this recursed in bash and memoized inside $( ) command
+# substitutions, whose variable writes die with the subshell: every row
+# re-derived its whole dep subtree and `status` did not finish in 120 s on
+# the 478-row board. cmd_status/cmd_next prime BEFORE their loops for the
+# same reason: a $( ) inside the loop inherits the primed table instead of
+# re-deriving it per row.
+#
+# bash 3.2 is the floor (no associative arrays), so the id is mangled into a
+# variable name. Everything outside [A-Za-z0-9_] becomes _, which also keeps
+# the eval injection-proof against a hostile fragment filename; a collision
+# ("0.1a" vs "0-1a") would merely share a display value, and no such id pair
+# exists.
+DW_PRIMED=0
+derived_waves_prime() {
+  if [[ "$DW_PRIMED" -eq 1 ]]; then return 0; fi
+  local id depth
+  # shellcheck disable=SC2034 # depth is consumed inside the eval string below
+  while read -r id depth; do
+    [[ -n "$id" ]] || continue
+    eval "DW_${id//[!A-Za-z0-9_]/_}=\$depth"
+  done <<< "$(derived_waves)"
+  DW_PRIMED=1
+  return 0
+}
+
+# The derived wave of ONE row; 0 for an id the table does not know.
+derived_wave() { # derived_wave <id>
+  derived_waves_prime
+  eval "printf '%s\n' \"\${DW_${1//[!A-Za-z0-9_]/_}:-0}\""
+  return 0
+}
+
+# What a row's wave prints as (TOOL-329): the derived numeral alone when the
+# stored column agrees, "stored -> derived" when it has drifted. The arrow
+# names the direction of the correction, so the printed line is the whole
+# story without a footnote; a non-numeric stored value prints as "?".
+wave_display() { # wave_display <id> <stored-wave>
+  local id="$1" stored="$2" der
+  der="$(derived_wave "$id")"
+  case "$stored" in
+    ''|*[!0-9]*) printf '? -> %s\n' "$der" ;;
+    *) if [[ "$stored" -eq "$der" ]]; then printf '%s\n' "$der"
+       else printf '%s -> %s\n' "$stored" "$der"; fi ;;
+  esac
+  return 0
+}
+
 # First-sentence-or-200-chars form of a title (D41, from IDEA-117). Titles are
 # BRIEFS -- folding an instruction into an unclaimed row's title is the one
 # channel that reaches its claimer (D36) -- so `status` and `next` printing them
@@ -1637,13 +1788,19 @@ cmd_status() {
   # until a sync has run -- a stale checkout would otherwise print a landed
   # task as claimable in the rows above the first claimed one.
   board_sync
+  # In the parent shell, before the loop: the $( ) around wave_display would
+  # otherwise re-derive the whole table once per row (TOOL-329).
+  derived_waves_prime
   # Ids are padded to 11, not 9: `RECUR-IDEAS` is 11 characters and used to break
   # every column to its right (IDEA-7, which was rejected as too small for a row
   # and delegated to whoever next edited this file). Widen this again, in all six
   # places at once, if a longer id ever appears.
-  printf '%-11s %-5s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
-  printf '%-11s %-5s %-10s %s\n' "-----------" "----" "----------" "------"
-  local id state detail
+  # The wave column is padded to 9 since TOOL-329: a drifted row prints as
+  # "stored -> derived" (nine characters), and truncating the correction to
+  # five would hide exactly the staleness the display now names.
+  printf '%-11s %-9s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
+  printf '%-11s %-9s %-10s %s\n' "-----------" "----" "----------" "------"
+  local id wave wave_disp state detail
   local done_total=0 done_hidden=0 forced_ids=""
   while IFS=$'\t' read -r id wave _deps _files title; do
     state="$(state_of "$id")"
@@ -1673,7 +1830,8 @@ cmd_status() {
       blocked)   detail="waiting on: $(unmet_deps "$id")" ;;
       available) detail="$(brief_of "$title")" ;;
     esac
-    printf '%-11s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
+    wave_disp="$(wave_display "$id" "$wave")"
+    printf '%-11s %-9s %-10s %s\n' "$id" "$wave_disp" "$state" "$detail"
   done < <(rows)
   # The count is the TRUE done total, not the number withheld: a reader who
   # wants "how far along is this board" must not have to add two numbers, and
@@ -1704,11 +1862,17 @@ cmd_next() {
   done
   # Same reason as cmd_status: the done union answers only after a sync.
   board_sync
+  # Parent-shell prime, cmd_status's reason (TOOL-329).
+  derived_waves_prime
   local id found=0
   while IFS=$'\t' read -r id _wave _deps files title; do
     if [[ "$(state_of "$id")" == "available" ]]; then
       found=1
-      echo "$id  --  $(brief_of "$title")"
+      # The derived wave (TOOL-329): the stored numeral is a cache that
+      # already drifted once into a false "blocked at wave 36" premise, so
+      # the pick list prints the recomputed depth, which is the number the
+      # claiming session is actually claiming against.
+      echo "$id (wave $(derived_wave "$id"))  --  $(brief_of "$title")"
       echo "        files: $files"
     fi
   done < <(rows)
@@ -6373,7 +6537,9 @@ cmd_show() {
   exists "$id" || die_unknown_task "$id"
   echo "id:    $id"
   echo "title: $(title_of "$id")"
-  echo "wave:  $(wave_of "$id")"
+  # TOOL-329: stored and derived, when they differ -- `show` is the audit view
+  # a claim opens with, so it says both rather than picking one.
+  echo "wave:  $(wave_display "$id" "$(wave_of "$id")")"
   echo "state: $(state_of "$id")"
   echo "deps:  $(deps_of "$id")"
   echo "files: $(files_of "$id")"

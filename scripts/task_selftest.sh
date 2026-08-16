@@ -1662,8 +1662,8 @@ expect_out "waiting on: A" "status names the unmet dependency"
 
 run next
 expect_status 0 "next with work available"
-expect_out "A  --  Alpha" "next lists the available task"
-expect_no_out "B  --  Beta" "next hides the blocked task"
+expect_out "A (wave 0)  --  Alpha" "next lists the available task, wave annotated (TOOL-329)"
+expect_no_out "B (wave 1)  --  Beta" "next hides the blocked task"
 expect_out "files: crate/src/lib.rs" "next prints file ownership"
 
 run show A
@@ -2036,7 +2036,7 @@ run_as - mine
 expect_out "no active claims" "a recorded session is not a claim"
 run next
 expect_status 0 "and the board still offers the work"
-expect_out "A  --  Alpha" "with the recorded stem's task still available"
+expect_out "A (wave 0)  --  Alpha" "with the recorded stem's task still available"
 
 section "a record a LIVE claim depends on is not overwritten (IDEA-151, folded"
 echo    "into TOOL-49): measured on the real board -- a second agent's 'session"
@@ -2464,19 +2464,22 @@ marker D
 
 run status
 expect_status 0 "status with done rows on the board"
-expect_out_re '^B +0 +blocked' "a not-done row still prints in full"
+# The wave column prints "stored -> derived" when the two differ (TOOL-329):
+# B was filed at 0 with a dep, so its derived depth is 1; C and D were filed
+# at 1 with no deps, so their derived depth is 0.
+expect_out_re '^B +0 -> 1 +blocked' "a not-done row still prints in full"
 expect_out "waiting on: A" "...with its detail intact -- the collapse is of DONE rows only"
-expect_no_out_re '^C +1 +done' "a done row does not print"
-expect_no_out_re '^D +1 +done' "nor a second one"
+expect_no_out_re '^C +1 -> 0 +done' "a done row does not print"
+expect_no_out_re '^D +1 -> 0 +done' "nor a second one"
 expect_out "plus 2 done rows" "the summary line carries the TRUE done count"
 expect_out "status --full" "and names the flag that lists them"
 expect_out "FORCED past a failing verify: C" "a FORCED completion is named, not swallowed by the collapse"
 
 run status --full
 expect_status 0 "status --full"
-expect_out_re '^C +1 +done' "--full restores the done rows"
-expect_out_re '^D +1 +done' "...all of them"
-expect_out_re '^B +0 +blocked' "and still prints the not-done rows"
+expect_out_re '^C +1 -> 0 +done' "--full restores the done rows"
+expect_out_re '^D +1 -> 0 +done' "...all of them"
+expect_out_re '^B +0 -> 1 +blocked' "and still prints the not-done rows"
 expect_no_out "plus 2 done rows" "no collapse line when nothing was collapsed"
 
 # Non-vacuity for the count: it is counted, not a constant. One fewer marker
@@ -2501,15 +2504,15 @@ expect_out "usage: scripts/task.sh status [--full]" "...and says what it accepts
 run next
 expect_status 3 "next still returns 3 on an idle board (the exit code is unchanged)"
 expect_out "NOTHING AVAILABLE" "the banner is unchanged"
-expect_no_out_re '^C +1 +done' "the fallback shows no done row"
-expect_no_out_re '^D +1 +done' "not one"
+expect_no_out_re '^C +1 -> 0 +done' "the fallback shows no done row"
+expect_no_out_re '^D +1 -> 0 +done' "not one"
 expect_out_re '^A +0 +claimed' "it shows the claimed frontier"
 expect_out "corona" "...with the owner, which is what a waiting agent needs"
-expect_out_re '^B +0 +blocked' "and the blocked rows, which is what unblocks next"
+expect_out_re '^B +0 -> 1 +blocked' "and the blocked rows, which is what unblocks next"
 
 run next --full
 expect_status 3 "next --full also returns 3"
-expect_out_re '^C +1 +done' "--full restores the whole table under the banner"
+expect_out_re '^C +1 -> 0 +done' "--full restores the whole table under the banner"
 
 run next --bogus
 expect_status 2 "next with an unknown flag is a usage error"
@@ -2599,7 +2602,7 @@ expect_no_out "FORCED" "a clean completion carries no FORCED flag"
 
 run next
 expect_status 0 "next after a completion"
-expect_out "B  --  Beta" "completing A unblocked B"
+expect_out "B (wave 1)  --  Beta" "completing A unblocked B"
 
 run "done" A
 expect_status 0 "done on an already-done task is a no-op"
@@ -3813,8 +3816,8 @@ expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "A B W 1.7 1.11 C" \
 
 OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
 expect_status 0 "next on the same fixture"
-expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\)  --  .*/\1/p' | tr '\n' ' ' | sed 's/ $//')" \
-  "A W 1.7 1.11" "next keeps the derived order over the available subset"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\) (wave [0-9][0-9]*)  --  .*/\1/p' | tr '\n' ' ' | sed 's/ $//')" \
+  "A W 1.7 1.11" "next keeps the derived order over the available subset (waves annotated since TOOL-329)"
 
 mkdir -p "$LINTBOX/.aurora/done"
 : > "$LINTBOX/.aurora/done/A"
@@ -3837,7 +3840,7 @@ OUT="$("$LINTBOX/scripts/task.sh" status --full 2>&1)"; STATUS=$?
 expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "1.11 W B 1.7 C A" \
   "pinned rows lead in the pins file's own order, ahead of every derived rank"
 OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
-expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\)  --  .*/\1/p' | head -1)" \
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\) (wave [0-9][0-9]*)  --  .*/\1/p' | head -1)" \
   "1.11" "next's top pick follows the pin"
 
 OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
@@ -3852,6 +3855,53 @@ expect_out "still names A, which is done" "the done row's pin is called stale"
 expect_out "names W twice" "and the duplicate is reported"
 
 rm -f "$LINTBOX/.aurora/pins" "$LINTBOX/.aurora/done/A"
+
+section "the printed wave is DERIVED, never the stored numeral alone (TOOL-329:"
+echo    "a drifted row prints the correction 'stored -> derived', so the numeral"
+echo    "that steered an evaluation against a false 'wave 36' premise (TOOL-287)"
+echo    "can never again print as a bare fact"
+
+# The derived wave is LONGEST-PATH DEPTH over the whole graph (roots 0) --
+# the definition TOOL-340 pins for the day the stored column is deleted, so
+# the number printed today survives that deletion unchanged. The stored
+# numeral is an uninvalidated cache of it: TOOL-287's 36 sat below its own
+# chain (the incident), and the early hand-batched waves sit ABOVE their true
+# depth, so the correction runs in both directions. Both shapes print.
+lint_graph \
+  'M|0|-|crate/src/m.rs|Root, whose stored wave agrees' \
+  'N|36|M|crate/src/n.rs|Filed at a hand-batched 36; true depth 1' \
+  'O|36|N|crate/src/o.rs|TOOL-287 shape: stored equal to its OWN dep -- true depth one deeper' \
+  'P|1|O|crate/src/p.rs|Filed at 1 under drifted history; true depth 3'
+
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status on the drifted-wave fixture"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="N" {print $2, $3, $4}')" "36 -> 1" \
+  "an inflated row prints 'stored -> derived', the correction made visible"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="O" {print $2, $3, $4}')" "36 -> 2" \
+  "a row at its own dep's stored wave (TOOL-287's shape) prints its true depth"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="P" {print $2, $3, $4}')" "1 -> 3" \
+  "an understated row corrects UPWARD -- the arrow runs both directions"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="M" {print $2}')" "0" \
+  "and an agreeing row prints the derived numeral alone, unadorned"
+
+OUT="$("$LINTBOX/scripts/task.sh" show O 2>&1)"; STATUS=$?
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^wave:  //p')" "36 -> 2" \
+  "show prints the same correction -- the audit view names both numerals"
+
+OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
+expect_out "M (wave 0)  --  " "next annotates the derived wave on its pick lines"
+
+# A dependency CYCLE must not hang the derivation: the Kahn walk simply never
+# emits the cycle's rows, and the leftover loop prints them at depth 0 --
+# reporting the cycle is lint's job, not display's.
+lint_graph \
+  'X|0|Y|crate/src/cx.rs|Half of a cycle' \
+  'Y|0|X|crate/src/cy.rs|Other half' \
+  'Z|0|-|crate/src/cz.rs|A root beside it'
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status survives a dependency cycle without hanging"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="X" {print $2}')" "0" \
+  "a cycle row bottoms out at depth 0 rather than recursing forever"
 
 # ------------------------------------------------------- lint: the idea queue
 #
