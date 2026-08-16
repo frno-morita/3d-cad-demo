@@ -1,7 +1,9 @@
 <script lang="ts">
   import Box from "@lucide/svelte/icons/box";
   import Maximize from "@lucide/svelte/icons/maximize";
+  import Redo2 from "@lucide/svelte/icons/redo-2";
   import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
 
   import {
     aurora,
@@ -336,6 +338,53 @@
     row that adds a dropdown-menu primitive should have one file to change.
   -->
   <FileMenu />
+
+  <!--
+    Undo and redo, beside File: the safety net is a document operation, not a
+    view one (`TOOL-330`). Until this row they were keyboard-only, and a user
+    who has not come from a CAD package has no way to discover Ctrl+Z — the
+    single most-used safety net was invisible in the first hour.
+
+    The buttons call the same `aurora.undo()`/`redo()` the chords do
+    (AppShell.svelte:83-84), so button, chord and the typed `Undo`/`Redo`
+    commands cannot come to mean different things. `historyBlock` derives the
+    disabled reason from prompt state rather than probing the core (see
+    state.svelte.ts), so when the ring empties the reason shown is the
+    sentence the click would have produced — and a button disabled because a
+    command is running names the command and the way out, which is the
+    refusal the core would have given.
+
+    The reason rides a wrapper span's `title`, not the button's own: the
+    primitive is `disabled:pointer-events-none`, so a title on the button
+    itself renders nothing while the reason exists — which is the state this
+    row was filed to explain. The span is `contents` so the header's `gap`
+    still sees one item per button, and the button's own title holds the
+    enabled-state hint (the chord, which is how the button teaches it).
+  -->
+  <span class="contents" title={aurora.historyBlock.undo ?? undefined}>
+    <Button
+      variant="ghost"
+      size="sm"
+      title="Undo the last command (Ctrl+Z)"
+      disabled={!aurora.ready || aurora.historyBlock.undo !== null}
+      onclick={() => aurora.undo()}
+    >
+      <Undo2 />
+      Undo
+    </Button>
+  </span>
+  <span class="contents" title={aurora.historyBlock.redo ?? undefined}>
+    <Button
+      variant="ghost"
+      size="sm"
+      title="Redo the last undone command (Ctrl+Shift+Z)"
+      disabled={!aurora.ready || aurora.historyBlock.redo !== null}
+      onclick={() => aurora.redo()}
+    >
+      <Redo2 />
+      Redo
+    </Button>
+  </span>
 
   <Separator orientation="vertical" class="mx-1 !h-5" />
 

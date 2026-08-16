@@ -1172,6 +1172,52 @@ export class AuroraState {
    */
   prompt = $state<Prompt>(idlePrompt());
   /**
+   * Whether an undo or a redo is on offer, and why one is not (TOOL-330).
+   *
+   * **Derived from evidence, never probed.** The boundary publishes no
+   * `canUndo` — adding one would be a kernel-boundary change this row does
+   * not own — and the toolbar's buttons are `disabled:pointer-events-none`,
+   * so a disabled button shows no tooltip: the reason has to live in the
+   * `disabled` decision itself, readable off state the chrome already
+   * holds. Three facts suffice, and all three are already here:
+   *
+   * * `status` — before the core attaches, there is nothing to undo.
+   * * `prompt.command` — mid-command the core refuses
+   *   (`refuse_while_running`): a tool has been asked questions its own
+   *   state is not in the ring for, and the refusal sentence names the way
+   *   out.
+   * * `prompt.error` — an emptied ring is knowable only after the fact.
+   *   The first click arrives at the core's refusal, which `undo()` and
+   *   `redo()` below — and the typed `Undo`/`Redo` commands beside them —
+   *   all write into this field. It is replaced by the next input's own
+   *   outcome, so it never outlives the state it describes.
+   *
+   * The price of deriving rather than probing is stated: between a model
+   * change that empties the ring (`Clear` rebases it) and the next
+   * attempt, the button is enabled and the refusal arrives on click —
+   * exactly as the keyboard chord already behaves, and one refresh of
+   * these fields later the button greys with the reason. The ring's depth
+   * is core state the boundary does not publish, and a value re-pulled on
+   * every model change would still be a copy that disagrees one click
+   * later; the refusal sentence is the one reading that cannot lie.
+   */
+  historyBlock = $derived.by((): { undo: string | null; redo: string | null } => {
+    if (this.status !== "ready") {
+      return { undo: "the core is not ready", redo: "the core is not ready" };
+    }
+    const running = this.prompt.command;
+    if (running !== undefined) {
+      const reason = `${running} is running; finish it or press Escape first`;
+      return { undo: reason, redo: reason };
+    }
+    const error = this.prompt.error;
+    if (error === "nothing to undo" || error === "the undo limit has been reached") {
+      return { undo: error, redo: null };
+    }
+    if (error === "nothing to redo") return { undo: null, redo: error };
+    return { undo: null, redo: null };
+  });
+  /**
    * Every registered command's canonical name, for the idle prompt's
    * completion dropdown (`TOOL-205`).
    *
