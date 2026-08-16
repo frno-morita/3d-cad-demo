@@ -61,16 +61,18 @@
 //!   same elements in the other. The assignment groups the **face set**, the
 //!   representation item IFC4's `AssignedItems` admits — a body-less element
 //!   is assigned to nothing, the style mint's orphan rule.
-//! - **Quantities.** One `IfcElementQuantity` per physical element, the
-//!   IFC4 quantity channel a consultant's takeoff reads (TOOL-268): the
-//!   class's `Qto_<Class>BaseQuantities` set, populated from
-//!   [`element_quantities`](crate::model::element_quantities) — the schedule
-//!   panel's own engine, measured-on-read off the live solid, never
+//! - **Quantities.** One `IfcElementQuantity` per armed element, the
+//!   IFC4 quantity channel a consultant's takeoff reads (TOOL-268, per-class
+//!   names TOOL-287): the class's `Qto_<Class>BaseQuantities` set, populated
+//!   from [`element_quantities`](crate::model::element_quantities) — the
+//!   schedule panel's own engine, measured-on-read off the live solid, never
 //!   re-derived here, so the file and the panel cannot disagree by
-//!   construction. Every armed class exports `NetVolume` and
-//!   `NetFootprintArea`; a wall adds the `GrossSideArea`/`NetSideArea` pair,
-//!   gross less its hosted openings, the engine's own halving rule. A class
-//!   the quantity standard names no base set for (`Space`, `Site`) exports
+//!   construction. The quantity NAMES are the engine's too: its per-class
+//!   arm aliases each measurement under the word buildingSMART's table calls
+//!   it (a slab's plan extent is `NetArea`, a column's `CrossSectionArea`, a
+//!   door's lining `Area`/`Height`/`Width`/`Perimeter`), so this arm writes
+//!   what it is handed and holds no mapping of its own. A class the standard
+//!   names no base set for (`Space`, `Site`) mints an empty arm and exports
 //!   none rather than a wrong one.
 //!
 //!   `IfcSurfaceStyleRendering` rather than its supertype
@@ -613,39 +615,43 @@ pub fn export_ifc(
         // its set's), so an edited pset list renumbers no quantity id.
         if let Some(solid) = element.solid() {
             if let Some(q) = element_quantities(doc, topo, id, solid) {
-                if let Some(name) = qto_set_name(q.class) {
-                    let mut quantities = vec![
-                        quantity(
-                            &mut spf,
-                            "NetVolume",
-                            "IFCQUANTITYVOLUME",
-                            "IFCVOLUMEMEASURE",
-                            Value::Real(q.volume.magnitude().unwrap_or(0.0)),
-                        ),
-                        quantity(
-                            &mut spf,
-                            "NetFootprintArea",
-                            "IFCQUANTITYAREA",
-                            "IFCAREAMEASURE",
-                            Value::Real(q.footprint_area.magnitude().unwrap_or(0.0)),
-                        ),
-                    ];
-                    if let Some(wall) = &q.wall {
-                        quantities.push(quantity(
-                            &mut spf,
-                            "GrossSideArea",
-                            "IFCQUANTITYAREA",
-                            "IFCAREAMEASURE",
-                            Value::Real(wall.gross_area.magnitude().unwrap_or(0.0)),
-                        ));
-                        quantities.push(quantity(
-                            &mut spf,
-                            "NetSideArea",
-                            "IFCQUANTITYAREA",
-                            "IFCAREAMEASURE",
-                            Value::Real(wall.net_area.magnitude().unwrap_or(0.0)),
-                        ));
-                    }
+                // The names come from the engine's own per-class arm
+                // (TOOL-287), never re-mapped here: one table names the
+                // quantities, so the file, the schedule panel and any
+                // service report cannot disagree by construction. An empty
+                // arm — a class the quantity standard names no base set for
+                // — exports no `IfcElementQuantity` at all.
+                if !q.named.is_empty() {
+                    let name = qto_set_name(q.class).unwrap_or_else(|| {
+                        unreachable!("an armed class is one the standard names a set for")
+                    });
+                    let quantities: Vec<Value> = q
+                        .named
+                        .iter()
+                        .map(|n| {
+                            let (entity, kind) = match &n.value {
+                                crate::model::PropertyValue::Volume(_) => {
+                                    ("IFCQUANTITYVOLUME", "IFCVOLUMEMEASURE")
+                                }
+                                crate::model::PropertyValue::Area(_) => {
+                                    ("IFCQUANTITYAREA", "IFCAREAMEASURE")
+                                }
+                                crate::model::PropertyValue::Length(_) => {
+                                    ("IFCQUANTITYLENGTH", "IFCLENGTHMEASURE")
+                                }
+                                other => unreachable!(
+                                    "a quantity arm holds a volume, area or length, not {other:?}"
+                                ),
+                            };
+                            quantity(
+                                &mut spf,
+                                n.name,
+                                entity,
+                                kind,
+                                Value::Real(n.value.magnitude().unwrap_or(0.0)),
+                            )
+                        })
+                        .collect();
                     let set = spf.instance(
                         "IFCELEMENTQUANTITY",
                         vec![
@@ -1110,11 +1116,12 @@ fn contained(spf: &mut Spf, guid: String, elements: Vec<SpfId>, structure: SpfId
     )
 }
 
-/// The `Qto_*` set a physical class takes (TOOL-268), or `None` for a class
-/// the quantity standard names no base set for — an `IfcSpace` is measured
-/// through its own spatial-quantity conventions, and a `Site` element
-/// (terrain) is read from drawings rather than a takeoff. A class with no
-/// arm exports no quantities rather than a wrong set.
+/// The `Qto_*` set a class's quantity arm lands under (TOOL-268), or `None`
+/// for a class the quantity standard names no base set for. Since TOOL-287
+/// the engine's own table decides WHICH classes arm (an empty `named` arm
+/// exports nothing); this mapping only names the set an already-armed
+/// element's quantities land under, so the `unreachable!` at the call site
+/// is the two tables agreeing by construction.
 fn qto_set_name(class: ElementClass) -> Option<&'static str> {
     match class {
         ElementClass::Wall => Some("Qto_WallBaseQuantities"),
@@ -1686,6 +1693,9 @@ mod tests {
             ("IFCELEMENTQUANTITY", 6),
             ("IFCQUANTITYAREA", 5),
             ("IFCQUANTITYVOLUME", 5),
+            // TOOL-287: the door/window arm's lining dimensions ride the
+            // same five-attribute shape under IFC's length entity.
+            ("IFCQUANTITYLENGTH", 5),
             ("IFCLOCALPLACEMENT", 2),
             ("IFCAXIS2PLACEMENT3D", 3),
             ("IFCCARTESIANPOINT", 1),
@@ -1800,7 +1810,7 @@ mod tests {
         let text = export(&everything_snapshot());
         let all = instances(&text);
         let count = |entity: &str| all.iter().filter(|i| i.entity == entity).count();
-        let expected: [(&str, usize); 40] = [
+        let expected: [(&str, usize); 41] = [
             // The backbone: one project, the synthesized site and building,
             // one storey per level (Ground, First), and the aggregation
             // spine project->site->building plus one per storey.
@@ -1830,13 +1840,17 @@ mod tests {
             // IfcElementQuantity per solid-backed element (slab, wall,
             // opening, door — the two spaces and the proxy are body-less,
             // and a body-less element measures nothing), each defining one
-            // more relation (TOOL-268). The wall's set holds the
-            // GrossSideArea/NetSideArea pair beside NetVolume and
-            // NetFootprintArea, so it carries three areas where the other
-            // three carry one.
+            // more relation (TOOL-268). The names inside are the engine's
+            // per-class arm (TOOL-287): the wall carries its side-area pair
+            // beside volume and footprint, and the door names its lining
+            // dimensions — Area/Height/Width/Perimeter — which is why the
+            // area count holds at six while the door drops the volume its
+            // opening-shaped solid used to write (volumes 4 -> 3) and adds
+            // the three lengths.
             ("IFCELEMENTQUANTITY", 4),
-            ("IFCQUANTITYVOLUME", 4),
+            ("IFCQUANTITYVOLUME", 3),
             ("IFCQUANTITYAREA", 6),
+            ("IFCQUANTITYLENGTH", 3),
             ("IFCRELDEFINESBYPROPERTIES", 5),
             ("IFCPROPERTYSET", 1),
             ("IFCPROPERTYSINGLEVALUE", 2),
@@ -2692,8 +2706,9 @@ mod tests {
                 let typed = qattrs[3]
                     .strip_prefix("IFCAREAMEASURE(")
                     .or_else(|| qattrs[3].strip_prefix("IFCVOLUMEMEASURE("))
+                    .or_else(|| qattrs[3].strip_prefix("IFCLENGTHMEASURE("))
                     .and_then(|v| v.strip_suffix(')'))
-                    .unwrap_or_else(|| panic!("{} is not an area or volume", qattrs[3]));
+                    .unwrap_or_else(|| panic!("{} is not an area, volume or length", qattrs[3]));
                 (name, typed.parse().expect("a real"))
             })
             .collect()
@@ -2803,11 +2818,11 @@ mod tests {
         );
     }
 
-    /// Every solid-backed physical class maps to its own
+    /// Every solid-backed armed class maps to its own
     /// `Qto_<Class>BaseQuantities` — the pinned mapping table — and the set
-    /// is defined against that class's entity. A class the engine has no arm
-    /// for still exports its volume and footprint; only the wall carries the
-    /// side-area pair.
+    /// is defined against that class's entity. The names inside each set are
+    /// the engine's own per-class arm (TOOL-287), asserted here class by
+    /// class so the file's vocabulary is pinned, not just its structure.
     #[test]
     fn each_physical_class_exports_its_own_qto_set() {
         let text = export(&everything_snapshot());
@@ -2826,8 +2841,11 @@ mod tests {
                 "{entity}'s quantity set"
             );
         }
-        // The wall alone carries the side-area pair; the slab carries the
-        // default arm's two and no more.
+        // The per-class names against the QTO standard: the wall keeps its
+        // pinned four, the slab's plan extent is NetArea (no footprint), the
+        // opening carries its void's pair, and the door — filling the
+        // opening's 1 x 1 x 1 solid — names its lining dimensions and no
+        // volume.
         let names_of = |entity: &str| {
             quantities_of(quantity_set_of(&all, &by_id, find(&all, entity)), &by_id)
                 .into_iter()
@@ -2843,7 +2861,56 @@ mod tests {
                 "NetSideArea"
             ]
         );
-        assert_eq!(names_of("IFCSLAB"), ["NetVolume", "NetFootprintArea"]);
+        assert_eq!(names_of("IFCSLAB"), ["NetVolume", "NetArea"]);
+        assert_eq!(names_of("IFCOPENINGELEMENT"), ["Volume", "Area"]);
+        assert_eq!(
+            names_of("IFCDOOR"),
+            ["Area", "Height", "Width", "Perimeter"]
+        );
+    }
+
+    /// A column's and a beam's swept profile is named `CrossSectionArea`,
+    /// not a footprint — pinned on boxes through the export, against the
+    /// engine's own footprint number, so the alias can never drift from the
+    /// measurement it names.
+    #[test]
+    fn a_column_and_a_beam_export_cross_section_area() {
+        for class in [ElementClass::Column, ElementClass::Beam] {
+            let mut snapshot = Snapshot::default();
+            let solid = test_add_box(&mut snapshot, DVec3::ZERO, 0.4, 2.5, 1);
+            let id = snapshot.document.add_element(class);
+            snapshot
+                .document
+                .element_mut(id)
+                .expect("live")
+                .set_solid(Some(solid))
+                .expect("authored");
+            let text = export(&snapshot);
+            let all = instances(&text);
+            let by_id: BTreeMap<u32, &Instance> = all.iter().map(|i| (i.id, i)).collect();
+            let entity = match class {
+                ElementClass::Column => find(&all, "IFCCOLUMN"),
+                ElementClass::Beam => find(&all, "IFCBEAM"),
+                _ => unreachable!(),
+            };
+            let set = quantity_set_of(&all, &by_id, entity);
+            let quantities = quantities_of(set, &by_id);
+            let names: Vec<_> = quantities.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["NetVolume", "CrossSectionArea"], "{class:?}");
+            let cross_section = quantities
+                .iter()
+                .find(|(n, _)| n == "CrossSectionArea")
+                .expect("named")
+                .1;
+            let engine =
+                crate::model::element_quantities(&snapshot.document, &snapshot.topology, id, solid)
+                    .expect("measured");
+            assert_eq!(
+                cross_section,
+                engine.footprint_area.magnitude().expect("an area"),
+                "{class:?}'s CrossSectionArea aliases the engine's footprint"
+            );
+        }
     }
 
     /// A class with no base set in the quantity standard exports no

@@ -73,12 +73,11 @@ use super::property::PropertyValue;
 /// Typed as [`PropertyValue`] rather than as bare `f64`s because the unit
 /// vocabulary is that type's whole job: an `Area` can never be silently
 /// reinterpreted as a `Length`, the display-unit conversion reads the value's
-/// own dimension, and the IFC exporter's quantity arm — the follow-up this row
-/// deliberately leaves — hands these same values to `IfcElementQuantity`
-/// without a second opinion about what a "NetArea" is measured in. Every
-/// value is present or the whole measurement is absent: a `None` field would
-/// be a quantity the engine half-computed, and a solid that does not resolve
-/// yields no row at all rather than a row with holes.
+/// own dimension, and the IFC exporter's quantity arm hands these same values
+/// to `IfcElementQuantity` without a second opinion about what a `NetArea` is
+/// measured in. Every value is present or the whole measurement is absent: a
+/// `None` field would be a quantity the engine half-computed, and a solid that
+/// does not resolve yields no row at all rather than a row with holes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementQuantities {
     /// The element's class, which decided which measurements exist here.
@@ -100,9 +99,37 @@ pub struct ElementQuantities {
     /// gross face area less the area its hosted openings subtract. See
     /// [`WallQuantities::net_area`] for the halving rule.
     pub wall: Option<WallQuantities>,
+    /// The standard-named view of this measurement, minted here in the rules
+    /// table (TOOL-287): each entry names one of the fields above under the
+    /// word buildingSMART's `Qto_<Class>BaseQuantities` names it, in that
+    /// table's order. A report mints its names from this arm rather than
+    /// holding a second mapping, so the schedule, the IFC export and any
+    /// service report can never disagree about what a class's footprint is
+    /// called. `Space` and `Site` — the classes the quantity standard names
+    /// no base set for — mint an empty arm, so "this class exports no
+    /// quantities" is one fact here, not a second match every consumer writes.
+    pub named: Vec<NamedQuantity>,
+}
+
+/// One quantity under its standard name: the word the class's
+/// `Qto_<Class>BaseQuantities` table calls it, and the value the engine
+/// measured, borrowed from the [`ElementQuantities`] it names so a report
+/// never copies a number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedQuantity {
+    /// The standard's name — `NetArea`, `CrossSectionArea`, `GrossSideArea`.
+    pub name: &'static str,
+    /// The measured value, under its own unit type.
+    pub value: PropertyValue,
 }
 
 /// The measurements only a wall takes (the wall arm of the rules table).
+///
+/// The pair IS `Qto_WallBaseQuantities`' side-area pair — buildingSMART names
+/// it `GrossSideArea`/`NetSideArea`, which is where those names are minted
+/// ([`element_quantities`]); an IFC2x3 consumer, whose wall set calls the same
+/// facts `GrossWallArea`/`NetWallArea`, is a rename of the reader, never of
+/// this measurement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallQuantities {
     /// Net wall area: the facade minus the wall's hosted openings.
@@ -123,7 +150,7 @@ pub struct WallQuantities {
     /// makes it.
     pub net_area: PropertyValue,
     /// The gross facade area before the openings, for the consumer that
-    /// reports both (IFC's `GrossWallArea` / `NetWallArea` pair).
+    /// reports both (IFC4's `GrossSideArea` / `NetSideArea` pair).
     pub gross_area: PropertyValue,
 }
 
@@ -250,20 +277,148 @@ pub fn element_quantities(
         // two every class takes. A class that gains one adds its arm here.
         _ => None,
     };
+    // `solid_volume` is signed: positive for an outward-normalled solid,
+    // which every builder and the validator together guarantee — so the
+    // `abs` below never fires on a shape the app produced. It is still an
+    // `abs` and not an assertion, because a hand-built or imported solid
+    // that fails the convention has a real volume and a wrong sign, and
+    // the schedule should report the shape rather than refuse it. The
+    // validator is where the convention is enforced; this is a reader.
+    let volume = PropertyValue::volume(volume.abs())?;
+    let footprint_area = PropertyValue::area(footprint_area)?;
+    let named = named_quantities(class, &volume, &footprint_area, wall.as_ref(), || {
+        bounding_box(topology, solid)
+    })
+    .unwrap_or_default();
     Some(ElementQuantities {
         class,
         level: element.level(),
-        // `solid_volume` is signed: positive for an outward-normalled solid,
-        // which every builder and the validator together guarantee — so the
-        // `abs` below never fires on a shape the app produced. It is still an
-        // `abs` and not an assertion, because a hand-built or imported solid
-        // that fails the convention has a real volume and a wrong sign, and
-        // the schedule should report the shape rather than refuse it. The
-        // validator is where the convention is enforced; this is a reader.
-        volume: PropertyValue::volume(volume.abs())?,
-        footprint_area: PropertyValue::area(footprint_area)?,
+        volume,
+        footprint_area,
         wall,
+        named,
     })
+}
+
+/// The rules table's naming arm (TOOL-287): what each class's measured
+/// quantities are CALLED, against buildingSMART's published IFC4
+/// `Qto_<Class>BaseQuantities` tables, in the standard's order.
+///
+/// Every name here is an alias of a measurement the engine already takes —
+/// this arm names, it never measures (the row's whole contract: a naming pass
+/// changes no number). A class whose base set names a quantity the engine
+/// does not measure omits it rather than guessing, and a class the standard
+/// names no base set for (`Space`, `Site`) mints an empty arm — "this class
+/// exports no quantities" is then one fact here, and a consumer holds no
+/// second copy of that match.
+///
+/// `bbox` is asked only of the arms that read it (door/window height, width
+/// and perimeter), so the walk costs nothing to a class that does not; a box
+/// that does not resolve empties that arm, the same absence the other arms'
+/// measurements take.
+fn named_quantities(
+    class: ElementClass,
+    volume: &PropertyValue,
+    footprint_area: &PropertyValue,
+    wall: Option<&WallQuantities>,
+    bbox: impl FnOnce() -> Option<(glam::DVec3, glam::DVec3)>,
+) -> Option<Vec<NamedQuantity>> {
+    let named = |name: &'static str, value: &PropertyValue| NamedQuantity {
+        name,
+        value: value.clone(),
+    };
+    let arm = match class {
+        // Qto_WallBaseQuantities: the wall arm IS the standard's pair (see
+        // `WallQuantities`), plus the wall's volume and plan shadow.
+        ElementClass::Wall => {
+            let mut arm = vec![
+                named("NetVolume", volume),
+                named("NetFootprintArea", footprint_area),
+            ];
+            if let Some(wall) = wall {
+                arm.push(named("GrossSideArea", &wall.gross_area));
+                arm.push(named("NetSideArea", &wall.net_area));
+            }
+            arm
+        }
+        // Qto_SlabBaseQuantities names the slab's plan extent NetArea; every
+        // kernel slab is swept from a plan profile, so that IS the footprint
+        // — the standard's GrossArea is the profile before its holes, which
+        // the solid no longer carries, so it is omitted rather than faked.
+        ElementClass::Slab => vec![named("NetVolume", volume), named("NetArea", footprint_area)],
+        // Qto_Column/BeamBaseQuantities name the profile the member is swept
+        // from CrossSectionArea; a vertical sweep's plan footprint is exactly
+        // that (the leaning-sweep caveat is `WallQuantities`' own).
+        ElementClass::Column | ElementClass::Beam => vec![
+            named("NetVolume", volume),
+            named("CrossSectionArea", footprint_area),
+        ],
+        // Qto_OpeningElementBaseQuantities: the void's own extent and the
+        // hole it cuts in plan.
+        ElementClass::Opening => vec![named("Volume", volume), named("Area", footprint_area)],
+        // Qto_Door/WindowBaseQuantities names the LEAF's lining dimensions
+        // (the panel's own height and width, for a schedule ordering leaves),
+        // not the opening it fills: a hosted filling element shares the
+        // opening's solid, so these read the shared box, and the opening's
+        // OverallHeight/OverallWidth stay the unset attributes TOOL-216
+        // leaves for its follow-on. Area is the facade's — the leaf's largest
+        // vertical face — read off the plan-extent pair.
+        ElementClass::Door | ElementClass::Window => {
+            let (min, max) = bbox()?;
+            let size = max - min;
+            vec![
+                named(
+                    "Area",
+                    &PropertyValue::area((size.x * size.z).max(size.y * size.z))?,
+                ),
+                NamedQuantity {
+                    name: "Height",
+                    value: PropertyValue::length(size.z)?,
+                },
+                NamedQuantity {
+                    name: "Width",
+                    value: PropertyValue::length(size.x.max(size.y))?,
+                },
+                NamedQuantity {
+                    name: "Perimeter",
+                    value: PropertyValue::length(2.0 * (size.x + size.y))?,
+                },
+            ]
+        }
+        // Qto_Roof/BuildingElementProxyBaseQuantities: the volume-and-
+        // footprint pair every physical class measures, named as the
+        // standard names them.
+        ElementClass::Roof => {
+            vec![named("NetVolume", volume), named("NetArea", footprint_area)]
+        }
+        ElementClass::Generic => vec![
+            named("NetVolume", volume),
+            named("GrossFootprintArea", footprint_area),
+        ],
+        // The standard names no base set for a space (measured through its
+        // own spatial-quantity conventions) or a site (read from drawings
+        // rather than a takeoff): no arm, so no consumer needs its own copy
+        // of this match.
+        ElementClass::Space | ElementClass::Site => return None,
+    };
+    Some(arm)
+}
+
+/// A solid's model-space bounding box: the (min, max) corner pair over every
+/// vertex of every shell. `None` when the solid does not resolve — the same
+/// absence the caller's `?` then propagates.
+fn bounding_box(topology: &Topology, solid: SolidId) -> Option<(glam::DVec3, glam::DVec3)> {
+    let solid_ref = topology.solid(solid)?;
+    let mut min = glam::DVec3::splat(f64::INFINITY);
+    let mut max = glam::DVec3::splat(f64::NEG_INFINITY);
+    for shell in solid_ref.shells() {
+        for vertex in topology.shell_vertices(shell)? {
+            let point = topology.vertex(vertex)?.point();
+            min = min.min(point);
+            max = max.max(point);
+        }
+    }
+    Some((min, max))
 }
 
 /// The wall arm: gross facade area less the hosted openings' footprints.
@@ -766,6 +921,106 @@ mod tests {
             wall_q.gross_area.magnitude(),
             "no openings: net is gross"
         );
+    }
+
+    /// The naming arm IS the rules table's per-class surface (TOOL-287):
+    /// every name is minted against buildingSMART's IFC4
+    /// `Qto_<Class>BaseQuantities` tables, in the standard's order, off the
+    /// measurements the engine already takes. This pins the names per class
+    /// so a refactor of the arm cannot silently rename a report's vocabulary.
+    #[test]
+    fn each_class_names_its_quantities_against_the_qto_standard() {
+        let names_of = |class: ElementClass| {
+            let mut document = Document::new();
+            let mut topology = Topology::new();
+            let solid = box_solid(&mut topology, 0.0, 0.0, 2.0, 0.3, 0.0, 2.5);
+            let id = mint(&mut document, class, solid);
+            element_quantities(&document, &topology, id, solid)
+                .expect("measured")
+                .named
+                .iter()
+                .map(|n| n.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_of(ElementClass::Wall),
+            [
+                "NetVolume",
+                "NetFootprintArea",
+                "GrossSideArea",
+                "NetSideArea"
+            ]
+        );
+        assert_eq!(names_of(ElementClass::Slab), ["NetVolume", "NetArea"]);
+        assert_eq!(
+            names_of(ElementClass::Column),
+            ["NetVolume", "CrossSectionArea"]
+        );
+        assert_eq!(
+            names_of(ElementClass::Beam),
+            ["NetVolume", "CrossSectionArea"]
+        );
+        assert_eq!(names_of(ElementClass::Opening), ["Volume", "Area"]);
+        assert_eq!(
+            names_of(ElementClass::Door),
+            ["Area", "Height", "Width", "Perimeter"]
+        );
+        assert_eq!(
+            names_of(ElementClass::Window),
+            ["Area", "Height", "Width", "Perimeter"]
+        );
+        assert_eq!(names_of(ElementClass::Roof), ["NetVolume", "NetArea"]);
+        assert_eq!(
+            names_of(ElementClass::Generic),
+            ["NetVolume", "GrossFootprintArea"]
+        );
+        assert_eq!(names_of(ElementClass::Space), Vec::<&'static str>::new());
+        assert_eq!(names_of(ElementClass::Site), Vec::<&'static str>::new());
+    }
+
+    /// Every named quantity aliases a measurement the engine already took:
+    /// the arm names, it never measures. Pinned head-to-head on the fixture's
+    /// own arithmetic — a 2 x 0.3 footprint, 2.5 high box: volume 1.5, plan
+    /// extent 0.6, height 2.5, width 2.0, perimeter 2*(2.0+0.3).
+    #[test]
+    fn the_named_arm_aliases_the_engines_own_measurements() {
+        for class in [ElementClass::Slab, ElementClass::Column, ElementClass::Door] {
+            let mut document = Document::new();
+            let mut topology = Topology::new();
+            let solid = box_solid(&mut topology, 0.0, 0.0, 2.0, 0.3, 0.0, 2.5);
+            let id = mint(&mut document, class, solid);
+            let q = element_quantities(&document, &topology, id, solid).expect("measured");
+            let read = |name: &str| {
+                q.named
+                    .iter()
+                    .find(|n| n.name == name)
+                    .unwrap_or_else(|| panic!("no {name} in {:?}", q.named))
+                    .value
+                    .magnitude()
+                    .expect("a magnitude")
+            };
+            match class {
+                ElementClass::Slab => {
+                    assert!((read("NetVolume") - 1.5).abs() < 1e-9);
+                    assert!((read("NetArea") - q.footprint_area.magnitude().unwrap()).abs() < 1e-9);
+                }
+                ElementClass::Column => {
+                    assert!(
+                        (read("CrossSectionArea") - q.footprint_area.magnitude().unwrap()).abs()
+                            < 1e-9
+                    );
+                }
+                ElementClass::Door => {
+                    // Area is the facade's: the largest vertical face,
+                    // 2.0 x 2.5.
+                    assert!((read("Area") - 5.0).abs() < 1e-9, "{}", read("Area"));
+                    assert!((read("Height") - 2.5).abs() < 1e-9);
+                    assert!((read("Width") - 2.0).abs() < 1e-9);
+                    assert!((read("Perimeter") - 2.0 * 2.3).abs() < 1e-9);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

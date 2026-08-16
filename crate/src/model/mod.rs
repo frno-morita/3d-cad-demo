@@ -112,8 +112,8 @@ pub use georef::{CrsResolution, DatumResolution, MapConversion, ProjectedCrs, Ve
 pub use level::Level;
 pub use property::{PropertySet, PropertyValue};
 pub use quantities::{
-    document_quantities, element_quantities, DocumentQuantities, ElementQuantities, QuantityGroup,
-    WallQuantities,
+    document_quantities, element_quantities, DocumentQuantities, ElementQuantities, NamedQuantity,
+    QuantityGroup, WallQuantities,
 };
 pub use regen::{regenerate, RegenError};
 pub use store::Arena;
