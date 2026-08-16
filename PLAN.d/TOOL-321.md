@@ -36,3 +36,27 @@ is today's, exactly.
 **The extension it leaves room for (D12).** A future global-nearest foot
 (multi-cell seeded search) is the named extension: this test is the contract
 such a variant must deliberately flip, and its comment should say so.
+
+**Amended by `halcyon.20260816-193929-c9a` (TOOL-312), which measured a
+counterexample to one sentence above.** "Not a defect today: the seeded cell
+is right for any point within `join` of the face on grids whose cells exceed
+`join` — every real grid" is false near a steep fold, and the grid that breaks
+it has 1 m cells. TOOL-312 built the ±offset sidedness probe
+(`crate/src/kernel/topo/validate.rs#fn shells_share_face`) and had to state
+what a normal offset actually buys: for a seed `s` from a fold of interior
+angle φ, the nearest point of the *neighbouring* cell is `s·sin φ + d·cos φ`
+away, not `d`. Exhibited as a test rather than derived, at
+`crate/src/kernel/topo/carrier.rs#a_normal_offset_clears_the_measured_band_and_not_always_the_surface`:
+a 10:1 cliff (φ = 84.3°) beside a flat cell, a probe stepped 8 joins along the
+flat cell's normal from a seed 1e-7 m short of the fold — the seeded cell
+answers **8 joins** and a point of the cliff cell is **0.8 joins** from the
+probe. So the point IS within `join` of the face and the band does not know
+it: the failure direction is a probe **decided** where the true surface would
+have it refused, which is strictly worse than the cross-ridge `Some` this row
+was filed to pin, and it is the same root cause. Two consequences for the
+claimer: pin BOTH shapes (the cross-ridge answer and this under-refusal), and
+do not carry the "not a defect today" sentence into the test's comment — the
+honest statement is that it is a defect nothing reaches yet, because no
+producer places a probe within a join of a cliff edge. The precondition prose
+is already on `crate/src/kernel/topo/carrier.rs#pub fn distance_to_point`;
+this row still owns the validate.rs half of the pin.

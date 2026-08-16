@@ -118,12 +118,29 @@
 //! ([`Defect::VertexPinchedShell`], the link condition — the faces meeting at a
 //! vertex must form *one* cycle through the edges incident there, so two
 //! tetrahedra welded at a vertex are caught even though every edge still has
-//! two uses). The third place a complex can be non-manifold — **at a face**,
-//! as two solids sharing one face with material on both sides — needs the
-//! inside/outside sidedness test of [`shell_contains_point`], which is
-//! vertex-sampled and refusal-limited (above), so a same-position adjacency
-//! would be reported clean in exactly the band the sampler refuses. That
-//! check is Phase 6's, when sidedness is exact.
+//! two uses). The third place a complex can be non-manifold is **at a face**,
+//! as two solids sharing one face with material on both sides, and the reason
+//! this module used to defer it to Phase 6 was wrong — worth correcting here
+//! rather than deleting, since the same mistake is available to the next
+//! reader. The deferral said the check needs the sidedness test of
+//! [`shell_contains_point`] *at* the shared face, where that sampler is
+//! vertex-sampled and refusal-limited (above), so it concluded the question
+//! was unanswerable until sidedness is exact. It is not: nothing has to be
+//! asked *at* the face. Step a probe `≫ join` off it along its normal and the
+//! point is outside the refusal band **by construction**, which turns the
+//! question into two ordinary decided containment queries — one per side.
+//! [`shells_share_face`] is that seam.
+//!
+//! What is genuinely Phase 6's is the *producer* and the *area* half. No
+//! Phase 0 op builds two material shells at all — a solid is one outer shell
+//! and its voids, and material on both sides of a face between those is not a
+//! configuration they can reach — so the seam has no caller here and no
+//! [`Defect`] variant behind it: a variant no producer can raise is a
+//! diagnostic nobody can act on. And coincidence is certified at the probe's
+//! one seed point, not over an area; two faces that overlap *partly* are a
+//! face-face intersection, which is union's own machinery. Union is what
+//! mass-produces shared-face configurations, and this seam is where its
+//! validator hook lands.
 //!
 //! A validator that is honest about its blind spots is worth more than one that
 //! implies it has none: a caller may read "no defects" as "these invariants
@@ -1093,6 +1110,197 @@ fn face_covers_point(topo: &Topology, face_id: FaceId, p: DVec3, tol: &Tolerance
         }
     }
     Some(true)
+}
+
+/// How far off a shared face each sidedness probe steps, in units of
+/// `tol.join()`.
+///
+/// The probe has one job — clear [`shell_contains_point`]'s refusal band,
+/// which is exactly `tol.join()` wide — and everything it buys past that it
+/// pays for in the depth of material it then needs to land in. Eight joins is
+/// ~80 µm at the defaults: a factor of eight no rounding can bridge (`tol.rs`
+/// bounds coordinates to ~1e4 m, where an f64 ulp is ~2e-12 m), and still
+/// under a tenth of a millimetre, which is below the thinnest slab a modeller
+/// working in metres draws.
+const PROBE_JOINS: f64 = 8.0;
+
+/// The first coincident face pair of shells `a` and `b`, in `(a, b)` face
+/// order, that the two shells lie on **opposite sides of**: the region `a`
+/// bounds on one side of the shared face, the region `b` bounds on the other.
+///
+/// For two shells that both carry material that is **face-level
+/// non-manifoldness** — two solids sharing one face, the third place a
+/// complex can be non-manifold after [`Defect::NonManifoldEdge`] (at an edge)
+/// and [`Defect::VertexPinchedShell`] (at a vertex). This predicate answers
+/// only the sidedness half, because that is all a shell can be asked: which
+/// side of the face it bounds. Which side has *material* on it depends on the
+/// shells' roles — a void bounds the empty side — so reading a `Some` as a
+/// defect is the caller's step, and today no caller in this module can take
+/// it (see the module header: Phase 0 builds no configuration that reaches
+/// here).
+///
+/// # Why it does not need exact sidedness at the face
+///
+/// [`shell_contains_point`] refuses within `tol.join()` of a trimmed face, so
+/// asking it *on* the shared face refuses by construction — which is what the
+/// old deferral here mistook for the question being unanswerable. Offsetting
+/// the probe is the answer: an interior point `q` of the shared face, stepped
+/// `PROBE_JOINS · join` along the face normal to either side, gives two points
+/// the sampler decides ordinarily. Both offsets are the same distance from the
+/// shared face, so neither side is privileged, and the verdict is
+///
+/// ```text
+/// a_plus != a_minus  &&  b_plus != b_minus  &&  a_plus != b_plus
+/// ```
+///
+/// — each shell on exactly one side, and not the same one. A void flush
+/// against the wall of its own solid, the configuration the refusal band
+/// exists to protect, fails the third clause: both shells contain the *inward*
+/// probe and neither contains the outward one.
+///
+/// # What it needs to be true, and what it does when it is not
+///
+/// `None` is both "no such pair" and "undetermined", the same fail-open
+/// contract [`probe_vertices`] has: a refusal is not evidence of anything.
+/// Three preconditions, each failing in that direction:
+///
+/// - **Coincidence is certified at one point, not over an area** — so this is
+///   sound but not complete. The seed is the centroid of `a`'s face, and the
+///   pair is only considered when that point lies on `b`'s *trimmed* face with
+///   the two surface normals parallel. A `Some` is therefore always a real
+///   two-sided adjacency *somewhere*, including when the faces overlap only
+///   partly and the seed happens to land in the overlap. What is missed is the
+///   overlap the seed misses, and finding one by area is face-face
+///   intersection, which is Phase 6's.
+/// - **Each shell must carry `PROBE_JOINS · join` of depth** normal to the
+///   shared face. A slab thinner than the probe puts the offset point out the
+///   far side, and the pair reads as one-sided: a missed report, never a
+///   false one.
+/// - **On a folded carrier the probe clears `s·sin φ + d·cos φ`, not `d`.**
+///   The band is 3D Euclidean distance to the surface (`carrier.rs`,
+///   `distance_to_point`), so on a plane a normal offset of `d` clears exactly
+///   `d`. On a heightfield seeded `s` from a grid line whose cells meet at
+///   angle φ, the neighbouring cell comes that much nearer — `d·cos φ` at the
+///   fold itself — and worse, the measurement does not see it: it is bound to
+///   the seeded cell, so it reports `d` and the probe is *decided* where the
+///   real surface would have it refused. Measured 2026-08-16 on a 10:1 cliff,
+///   a probe 8 joins clear by the band's own arithmetic had surface 0.8 joins
+///   from it. At survey slopes cos φ ≈ 1 and none of this bites; at a cliff a
+///   caller has to lengthen the probe, seed it away from the fold, or take the
+///   verdict as undecided.
+///
+/// Cost is `O(faces(a) · faces(b))` projections, with the four containment
+/// walks only on a certified pair; this is validation, not a per-frame path.
+///
+/// The extension this leaves room for (**D12**) is Phase 6's union, which
+/// produces shared-face configurations in bulk: the [`Defect`] variant and the
+/// traversal that raises it land on top of this signature rather than in place
+/// of it, and the face pair is already the diagnostic such a variant wants.
+pub fn shells_share_face(
+    topo: &Topology,
+    a: ShellId,
+    b: ShellId,
+    tol: &Tolerance,
+) -> Option<(FaceId, FaceId)> {
+    let faces_a = topo.shell(a)?.faces();
+    let faces_b = topo.shell(b)?.faces();
+    for &face_a in faces_a {
+        // An unusable seed is this face's own failure, not the pair's: carry
+        // on to the next one rather than abandoning the scan.
+        let Some((seed, normal)) = face_probe_seed(topo, face_a, tol) else {
+            continue;
+        };
+        for &face_b in faces_b {
+            if face_carries_point(topo, face_b, seed, normal, tol) != Some(true) {
+                continue;
+            }
+            if shells_on_opposite_sides(topo, a, b, seed, normal, tol) == Some(true) {
+                return Some((face_a, face_b));
+            }
+        }
+    }
+    None
+}
+
+/// An interior point of `face`'s trimmed region and the unit surface normal
+/// there, for [`shells_share_face`] to probe either side of.
+///
+/// The centroid of the outer loop's chord polygon, projected onto the surface.
+/// A centroid is not inside a non-convex ring in general, which is why the
+/// result is checked against [`face_covers_point`] rather than assumed: a face
+/// whose centroid misses it yields no seed and is skipped, one more case the
+/// area half (Phase 6) subsumes. `None` also for a dead handle, a projection
+/// that does not converge, or a normal a degenerate carrier cannot give.
+fn face_probe_seed(topo: &Topology, face: FaceId, tol: &Tolerance) -> Option<(DVec3, DVec3)> {
+    let entity = topo.face(face)?;
+    let polygon = topo.loop_polygon(entity.outer())?;
+    if polygon.is_empty() {
+        return None;
+    }
+    let centroid = polygon.iter().sum::<DVec3>() / polygon.len() as f64;
+    let surface = entity.surface();
+    // The same trial count `face_covers_point` projects with, for the same
+    // reason: one projection contract across this module's face queries.
+    let (u, v) = surface.search_nearest_parameter(centroid, None, tol, 32)?;
+    let foot = surface.subs(u, v);
+    let normal = surface.normal(u, v).normalize_or_zero();
+    if !foot.is_finite() || !normal.is_finite() || normal == DVec3::ZERO {
+        return None;
+    }
+    face_covers_point(topo, face, foot, tol)?.then_some((foot, normal))
+}
+
+/// Is `point` on `face`'s trimmed region, with `face` tangent to the plane
+/// `normal` defines there?
+///
+/// The local coincidence certificate [`shells_share_face`] probes behind: not
+/// "these two faces are the same face", which is an area question, but "this
+/// one point is on both of them, and they are not crossing there". The
+/// tangency clause is what excludes a pair that *meets* at the seed rather
+/// than coinciding — two faces at an angle share a line, and offsetting along
+/// one's normal says nothing about the other. Sign-insensitive
+/// ([`Tolerance::parallel`]): two shells sharing a face have their outward
+/// normals antiparallel there, which is the case this is for.
+fn face_carries_point(
+    topo: &Topology,
+    face: FaceId,
+    point: DVec3,
+    normal: DVec3,
+    tol: &Tolerance,
+) -> Option<bool> {
+    let surface = topo.face(face)?.surface();
+    if surface.distance_to_point(point, tol)? > tol.join() {
+        return Some(false);
+    }
+    let (u, v) = surface.search_nearest_parameter(point, None, tol, 32)?;
+    if !tol.parallel(surface.normal(u, v), normal) {
+        return Some(false);
+    }
+    face_covers_point(topo, face, point, tol)
+}
+
+/// Does each shell bound exactly one side of the face through `seed`, and not
+/// the same side?
+///
+/// The four containment queries of [`shells_share_face`], read as a truth
+/// table. `None` the moment any one of them is refused — with a probe placed
+/// `PROBE_JOINS` joins clear of the shared face that means some *other* face
+/// runs within the band of it, and a partial table decides nothing.
+fn shells_on_opposite_sides(
+    topo: &Topology,
+    a: ShellId,
+    b: ShellId,
+    seed: DVec3,
+    normal: DVec3,
+    tol: &Tolerance,
+) -> Option<bool> {
+    let step = normal * PROBE_JOINS * tol.join();
+    let (plus, minus) = (seed + step, seed - step);
+    let a_plus = shell_contains_point(topo, a, plus, tol)?;
+    let a_minus = shell_contains_point(topo, a, minus, tol)?;
+    let b_plus = shell_contains_point(topo, b, plus, tol)?;
+    let b_minus = shell_contains_point(topo, b, minus, tol)?;
+    Some(a_plus != a_minus && b_plus != b_minus && a_plus != b_plus)
 }
 
 /// Solid angle subtended at `p` by one loop's polygon, fan-triangulated from its
@@ -4389,6 +4597,151 @@ mod tests {
              strengthening is expected to flip this, loudly: {}",
             report(&defects)
         );
+    }
+
+    /// Two unit cubes stacked on the plane `z = 1`, as separate shells of one
+    /// topology: the face-level non-manifold configuration, and the one Phase
+    /// 6's union mass-produces.
+    ///
+    /// Each cube is swept on its own, so the eight vertices on the shared
+    /// plane are two coincident sets of four and nothing is welded — the two
+    /// shells are related by *geometry* alone, which is the only relation
+    /// [`shells_share_face`] reads. Returns both shells and the two faces that
+    /// coincide: the lower cube's end cap and the upper cube's start cap.
+    fn stacked_cubes() -> (Topology, ShellId, ShellId, FaceId, FaceId) {
+        let mut topo = Topology::new();
+        let square = rectangle(DVec2::ZERO, DVec2::ONE);
+        let lower = add_prism(&mut topo, &[&square], 0.0, 1.0, 1, false);
+        let upper = add_prism(&mut topo, &[&square], 1.0, 1.0, 2, false);
+        let (below, above) = (lower.end_cap, upper.start_cap);
+        let a = topo.add_shell(lower.faces).expect("live faces");
+        let b = topo.add_shell(upper.faces).expect("live faces");
+        (topo, a, b, below, above)
+    }
+
+    /// The seam's headline case: two solids sharing one face are found, and
+    /// the pair comes back in the order the shells were asked about.
+    ///
+    /// Only the caps can match. Every wall of one cube is coplanar with a wall
+    /// of the other — the footprints are identical — so a coincidence test
+    /// that stopped at the *surface* would report a wall pair; the trimmed
+    /// half is what rules them out, and asserting the exact pair is what says
+    /// so.
+    #[test]
+    fn two_solids_sharing_one_face_are_found_from_either_side() {
+        let (topo, a, b, below, above) = stacked_cubes();
+        assert_eq!(
+            shells_share_face(&topo, a, b, &tol()),
+            Some((below, above)),
+            "the lower cube's end cap against the upper cube's start cap"
+        );
+        assert_eq!(
+            shells_share_face(&topo, b, a, &tol()),
+            Some((above, below)),
+            "the same pair, named in the order the shells were given"
+        );
+    }
+
+    /// The correction this seam exists for, as an assertion: the sampler
+    /// refuses **on** the shared face and decides at both offset probes.
+    ///
+    /// The old rationale here read the first line as the end of the argument —
+    /// sidedness is refusal-limited at the face, so the check waits for Phase
+    /// 6. The remaining four lines are the whole rebuttal: `PROBE_JOINS` joins
+    /// off the face along its normal is outside the band by construction, and
+    /// what comes back is an ordinary decided answer, one per side per shell.
+    #[test]
+    fn the_offset_probe_decides_where_the_on_face_sampler_refuses() {
+        let (topo, a, b, ..) = stacked_cubes();
+        let t = tol();
+        let on_the_face = DVec3::new(0.5, 0.5, 1.0);
+        assert_eq!(shell_contains_point(&topo, a, on_the_face, &t), None);
+        assert_eq!(shell_contains_point(&topo, b, on_the_face, &t), None);
+
+        let step = DVec3::Z * PROBE_JOINS * t.join();
+        for (shell, inside, outside) in [(a, -step, step), (b, step, -step)] {
+            assert_eq!(
+                shell_contains_point(&topo, shell, on_the_face + inside, &t),
+                Some(true),
+                "the probe into the material must be decided, not refused"
+            );
+            assert_eq!(
+                shell_contains_point(&topo, shell, on_the_face + outside, &t),
+                Some(false),
+                "and so must the probe on the other shell's side"
+            );
+        }
+    }
+
+    /// A shaft void flush against the wall of its own solid: two shells with a
+    /// pair of coincident faces and material on **one** side, which must not
+    /// read as a shared face.
+    ///
+    /// This is the configuration [`shell_contains_point`]'s refusal band was
+    /// widened for in `0.4j`, and the one a sidedness test gets wrong if it
+    /// asks only "are these two faces coincident". Both shells bound the same
+    /// side of the shaft's cap plane — the block because its material is
+    /// above it, the shaft because its cavity is — so the third clause of the
+    /// verdict, `a_plus != b_plus`, is what saves it.
+    #[test]
+    fn a_void_flush_against_its_own_wall_is_not_a_shared_face() {
+        let (topo, solid) = block_with_shaft(Placement::ORIGIN, 2.0, 0.5, DVec2::new(0.0, 0.75));
+        assert_valid(&topo, solid);
+        let outer = outer_shell(&topo, solid);
+        let shaft = topo.solid(solid).expect("live").voids()[0];
+        assert_eq!(
+            shells_share_face(&topo, outer, shaft, &tol()),
+            None,
+            "a legitimate shaft touching the caps it runs between"
+        );
+    }
+
+    /// Where the seam is **sound but incomplete**, in one fixture: a partial
+    /// overlap is reported when the seed lands in it and missed when it does
+    /// not, and it is the same pair of cubes either way.
+    ///
+    /// This is the precise shape of what Phase 6 is still owed, and it is not
+    /// "partial overlaps are deferred". A quarter-metre shift leaves the lower
+    /// cap's centroid inside the upper cap, the probes fire there, and the
+    /// answer is a **true** report: at that point there really is material on
+    /// both sides of the shared plane. A half-metre shift puts the same seed
+    /// exactly on the upper cap's boundary edge, where
+    /// [`polygon_contains_point`] refuses — the seed misses, and the overlap
+    /// beside it goes unreported. So the seam never invents a shared face; it
+    /// sees one only through its own seed, and *finding* the overlap by area
+    /// is the face-face intersection Phase 6 owns.
+    #[test]
+    fn a_partial_overlap_is_found_only_where_the_seed_lands_in_it() {
+        for (shift, found) in [(0.25, true), (0.5, false)] {
+            let mut topo = Topology::new();
+            let square = rectangle(DVec2::ZERO, DVec2::ONE);
+            let over = rectangle(DVec2::new(shift, 0.0), DVec2::new(1.0 + shift, 1.0));
+            let lower = add_prism(&mut topo, &[&square], 0.0, 1.0, 1, false);
+            let upper = add_prism(&mut topo, &[&over], 1.0, 1.0, 2, false);
+            let (below, above) = (lower.end_cap, upper.start_cap);
+            let a = topo.add_shell(lower.faces).expect("live faces");
+            let b = topo.add_shell(upper.faces).expect("live faces");
+
+            let expected = found.then_some((below, above));
+            assert_eq!(
+                shells_share_face(&topo, a, b, &tol()),
+                expected,
+                "an overlap shifted by {shift} m: the seed is (0.5, 0.5) either way"
+            );
+        }
+    }
+
+    /// Shells with air between them share nothing, which is the cheap half of
+    /// the answer and the one a caller runs into most.
+    #[test]
+    fn shells_that_do_not_touch_share_no_face() {
+        let mut topo = Topology::new();
+        let square = rectangle(DVec2::ZERO, DVec2::ONE);
+        let lower = add_prism(&mut topo, &[&square], 0.0, 1.0, 1, false);
+        let clear = add_prism(&mut topo, &[&square], 1.5, 1.0, 2, false);
+        let a = topo.add_shell(lower.faces).expect("live faces");
+        let c = topo.add_shell(clear.faces).expect("live faces");
+        assert_eq!(shells_share_face(&topo, a, c, &tol()), None);
     }
 
     /// Two voids removing the same material remove it twice. Disjoint ones are

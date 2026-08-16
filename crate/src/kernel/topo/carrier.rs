@@ -674,6 +674,22 @@ impl Surface {
     /// no smooth path to follow. Callers seed the right cell (picking refines
     /// its mesh hit); a global-nearest variant, if one is ever needed, is a
     /// new method rather than a widening of this contract (**D12**).
+    ///
+    /// **A normal offset of `d` buys `d` from THIS answer, and `s·sin φ +
+    /// d·cos φ` from the surface.** This is the band a caller steps off a face
+    /// to escape (`validate.rs`'s `shell_contains_point`, and the sidedness
+    /// probe in `shells_share_face` built on it). On a plane the two numbers
+    /// are the same and the offset does what it says. On a heightfield they
+    /// part company at a fold: for a seed `s` from a grid line across which
+    /// the cells meet at angle `φ`, the nearest point of the *neighbouring*
+    /// cell is `s·sin φ + d·cos φ` away — `d·cos φ` at the fold itself — while
+    /// this method, bound to the seeded cell by the contract above, still
+    /// answers `d`. Measured 2026-08-16 on a 10:1 cliff (`φ = 84.3°`) with a
+    /// seed 1e-7 m short of the fold: a probe **8 joins** clear by this
+    /// measurement has surface **0.8 joins** away from it. At survey slopes
+    /// `cos φ ≈ 1` and the gap does not exist; at a cliff it is the binding
+    /// constraint, and a caller must lengthen the probe, seed it away from the
+    /// fold, or treat the answer as undecided.
     pub fn distance_to_point(&self, point: DVec3, tol: &Tolerance) -> Option<f64> {
         let (u, v) = self.search_nearest_parameter(point, None, tol, SEARCH_TRIALS)?;
         let d = (self.subs(u, v) - point).length();
@@ -1227,6 +1243,76 @@ mod tests {
             }
         }
         Heightfield::new(DVec3::ZERO, 1.0, 1.0, 5, 3, z).expect("a sawtooth grid")
+    }
+
+    /// A flat cell against a 10:1 cliff: `z = 0` over `x ∈ [0, 1]` and a ramp
+    /// to `z = 10` over `x ∈ [1, 2]`, on a unit grid two rows deep so the
+    /// surface is a pure function of `x`. The fold at `x = 1` is 84.3° — steep
+    /// terrain, not a pathology.
+    fn cliff() -> Heightfield {
+        Heightfield::new(
+            DVec3::ZERO,
+            1.0,
+            1.0,
+            3,
+            2,
+            vec![0.0, 0.0, 10.0, 0.0, 0.0, 10.0],
+        )
+        .expect("a flat cell and a cliff cell")
+    }
+
+    /// A probe stepped `d` along the surface normal clears the *measured* band
+    /// by `d`, and the **real** surface by `s·sin φ + d·cos φ` — which near a
+    /// fold of angle φ is a different number entirely.
+    ///
+    /// This is the precondition on every caller that escapes
+    /// `validate.rs`'s `shell_contains_point` refusal band by offsetting a
+    /// probe (`shells_share_face` is the first). On a plane the two agree
+    /// exactly and the offset does what it says. Here the seed sits 1e-7 m
+    /// from the fold, the probe is 8 joins clear by the measurement this
+    /// method returns — the seeded cell's own foot, per the contract above —
+    /// and a point of the cliff cell is **inside** `join` of it: the band that
+    /// was escaped by construction was the flat cell's, and the surface the
+    /// caller is really standing on is 0.8 joins away.
+    ///
+    /// Measured 2026-08-16, and the counterexample is exhibited rather than
+    /// derived: no closed form is trusted here beyond the cliff cell's own
+    /// bilinear interpolant, which `subs` evaluates.
+    #[test]
+    fn a_normal_offset_clears_the_measured_band_and_not_always_the_surface() {
+        let t = tol();
+        let surface = Surface::Heightfield(cliff());
+        let d = 8.0 * t.join();
+
+        // A seed on the flat cell, 1e-7 m short of the fold: the normal there
+        // is +Z exactly, so the offset is a pure vertical step.
+        let (u, v) = (1.0 - 1e-7, 0.5);
+        let foot = surface.subs(u, v);
+        assert_eq!(surface.normal(u, v), DVec3::Z, "the flat cell is flat");
+        let probe = foot + d * DVec3::Z;
+
+        let measured = surface
+            .distance_to_point(probe, &t)
+            .expect("a finite probe over a live grid");
+        assert!(
+            (measured - d).abs() < 1e-12,
+            "the seeded cell answers {measured}, its own perpendicular distance"
+        );
+        assert!(measured > 8.0 * t.join() - 1e-12, "8 joins clear, measured");
+
+        // The cliff cell, `d / 10` past the fold, has risen exactly `d`: that
+        // point of the surface is 0.8 joins from the probe.
+        let near = surface.subs(1.0 + d / 10.0, v);
+        assert!(
+            (near.z - d).abs() < 1e-15,
+            "a 10:1 ramp rises d over d/10: {}",
+            near.z
+        );
+        let real = (probe - near).length();
+        assert!(
+            real < t.join(),
+            "the real surface is {real} away — inside the band the probe left"
+        );
     }
 
     /// The constructor's refusal list is the whole "a heightfield always
