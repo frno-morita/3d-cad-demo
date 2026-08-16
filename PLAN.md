@@ -3550,6 +3550,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       not a CI gate (D22 admits no viewer dependency). Suite: 1959 lib
       tests pass, 2 ignored; all four `check:core` legs green.
 
+- [x] `TOOL-268` — the IFC `IfcElementQuantity` export arm: every
+      solid-backed physical element now exports its class's
+      `Qto_<Class>BaseQuantities` set — `NetVolume` and `NetFootprintArea`
+      for every armed class, the `GrossSideArea`/`NetSideArea` pair
+      additionally for a wall — populated from
+      `crate::model::element_quantities` (TOOL-156's engine), never
+      re-derived in `ifc.rs`, so the exported file and the schedule panel
+      read the same measured-on-read numbers by construction. **Done
+      2026-08-16** (`solstice.20260816-064049-dd5`). The mapping is a
+      `match` in `qto_set_name` next to the exporter's other small
+      writers; `Space` and `Site` have no IFC base set and export none
+      rather than a wrong one. GUID stability across pset edits is
+      deliberate: the quantity set shares the psets' ordinal counter
+      under its own derivation tags (`QUANTITY_SET`/`REL_DEFINES_QTO`),
+      so an edited pset list renumbers no quantity-set GlobalId and the
+      two families cannot collide (pinned head-to-head in
+      `a_quantity_set_globalid_cannot_collide_with_a_psets`). The
+      consumer smoke census (TOOL-228's fixture) gained the four
+      quantity sets and their ten quantities across the slab, wall,
+      opening and door; the arity table took `IFCELEMENTQUANTITY`(6),
+      `IFCQUANTITYAREA`(5), `IFCQUANTITYVOLUME`(5) from IFC4 Add2 TC1.
+      The brief's pinned case —
+      `a_cut_wall_exports_the_engines_net_and_gross_side_areas` — cuts
+      a 1×0.3×2 door void out of a 6×0.3×3 wall and asserts the
+      exported `NetSideArea` IS `element_quantities`' own 18.7 m², on
+      the wall's entity, in `Qto_WallBaseQuantities`. Suite: 1963 lib
+      tests pass, 2 ignored; all four `check:core` legs green.
+
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

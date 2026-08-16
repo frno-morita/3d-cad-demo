@@ -61,6 +61,17 @@
 //!   same elements in the other. The assignment groups the **face set**, the
 //!   representation item IFC4's `AssignedItems` admits — a body-less element
 //!   is assigned to nothing, the style mint's orphan rule.
+//! - **Quantities.** One `IfcElementQuantity` per physical element, the
+//!   IFC4 quantity channel a consultant's takeoff reads (TOOL-268): the
+//!   class's `Qto_<Class>BaseQuantities` set, populated from
+//!   [`element_quantities`](crate::model::element_quantities) — the schedule
+//!   panel's own engine, measured-on-read off the live solid, never
+//!   re-derived here, so the file and the panel cannot disagree by
+//!   construction. Every armed class exports `NetVolume` and
+//!   `NetFootprintArea`; a wall adds the `GrossSideArea`/`NetSideArea` pair,
+//!   gross less its hosted openings, the engine's own halving rule. A class
+//!   the quantity standard names no base set for (`Space`, `Site`) exports
+//!   none rather than a wrong one.
 //!
 //!   `IfcSurfaceStyleRendering` rather than its supertype
 //!   `IfcSurfaceStyleShading`, which in IFC4 carries the same two facts:
@@ -106,7 +117,7 @@ use super::ExportError;
 use crate::command::history::Snapshot;
 use crate::kernel::topo::id::EntityId;
 use crate::kernel::topo::{Curve, LoopId, SolidId, Topology, VertexId};
-use crate::model::{Document, ElementClass, ElementId, RelationKind};
+use crate::model::{element_quantities, Document, ElementClass, ElementId, RelationKind};
 
 /// GUID derivation namespaces, one per entity family, so two IFC entities keyed
 /// by the same arena id (an element and its property set, say) can never
@@ -129,6 +140,8 @@ mod tag {
     pub const REL_VOIDS: u8 = 15;
     pub const AGG_SITE_ELEMENTS: u8 = 16;
     pub const REL_FILLS: u8 = 17;
+    pub const QUANTITY_SET: u8 = 18;
+    pub const REL_DEFINES_QTO: u8 = 19;
 }
 
 /// Export the whole document as an IFC4 (Reference View) STEP Part 21 text.
@@ -528,8 +541,11 @@ pub fn export_ifc(
         let entity = spf.instance(&class.ifc_type().to_ascii_uppercase(), attributes);
 
         // Property sets, in stored order; keys inside each are BTreeMap-ordered.
-        for (ordinal, set) in element.property_sets().iter().enumerate() {
-            let ordinal = u32::try_from(ordinal).unwrap_or(u32::MAX);
+        // The ordinal continues past them into the quantity set below, so a
+        // pset's GlobalId — a diff key a consumer files against — is not
+        // renumbered when the `Qto_*` arm arrives at or leaves an element.
+        let mut ordinal = 0_u32;
+        for set in element.property_sets() {
             let mut properties = Vec::new();
             for (key, value) in set.iter() {
                 let nominal = match value {
@@ -586,6 +602,74 @@ pub fn export_ifc(
                     Value::Id(pset),
                 ],
             );
+            ordinal = ordinal.saturating_add(1);
+        }
+
+        // The quantity arm (TOOL-268): one `IfcElementQuantity` per physical
+        // class, measured-on-read off the live solid by the engine — never
+        // re-derived here, so the exporter and the schedule panel cannot
+        // disagree by construction. The GUID ordinal shares the psets'
+        // counter (the continue above keeps the relation's ordinal matching
+        // its set's), so an edited pset list renumbers no quantity id.
+        if let Some(solid) = element.solid() {
+            if let Some(q) = element_quantities(doc, topo, id, solid) {
+                if let Some(name) = qto_set_name(q.class) {
+                    let mut quantities = vec![
+                        quantity(
+                            &mut spf,
+                            "NetVolume",
+                            "IFCQUANTITYVOLUME",
+                            "IFCVOLUMEMEASURE",
+                            Value::Real(q.volume.magnitude().unwrap_or(0.0)),
+                        ),
+                        quantity(
+                            &mut spf,
+                            "NetFootprintArea",
+                            "IFCQUANTITYAREA",
+                            "IFCAREAMEASURE",
+                            Value::Real(q.footprint_area.magnitude().unwrap_or(0.0)),
+                        ),
+                    ];
+                    if let Some(wall) = &q.wall {
+                        quantities.push(quantity(
+                            &mut spf,
+                            "GrossSideArea",
+                            "IFCQUANTITYAREA",
+                            "IFCAREAMEASURE",
+                            Value::Real(wall.gross_area.magnitude().unwrap_or(0.0)),
+                        ));
+                        quantities.push(quantity(
+                            &mut spf,
+                            "NetSideArea",
+                            "IFCQUANTITYAREA",
+                            "IFCAREAMEASURE",
+                            Value::Real(wall.net_area.magnitude().unwrap_or(0.0)),
+                        ));
+                    }
+                    let set = spf.instance(
+                        "IFCELEMENTQUANTITY",
+                        vec![
+                            Value::text(guids.entity(tag::QUANTITY_SET, id.entity(), ordinal)),
+                            Value::Unset,
+                            Value::text(name),
+                            Value::Unset,
+                            Value::List(quantities),
+                            Value::Unset,
+                        ],
+                    );
+                    spf.instance(
+                        "IFCRELDEFINESBYPROPERTIES",
+                        vec![
+                            Value::text(guids.entity(tag::REL_DEFINES_QTO, id.entity(), ordinal)),
+                            Value::Unset,
+                            Value::Unset,
+                            Value::Unset,
+                            Value::List(vec![Value::Id(entity)]),
+                            Value::Id(set),
+                        ],
+                    );
+                }
+            }
         }
 
         exported.insert(id, entity);
@@ -1024,6 +1108,43 @@ fn contained(spf: &mut Spf, guid: String, elements: Vec<SpfId>, structure: SpfId
             Value::Id(structure),
         ],
     )
+}
+
+/// The `Qto_*` set a physical class takes (TOOL-268), or `None` for a class
+/// the quantity standard names no base set for — an `IfcSpace` is measured
+/// through its own spatial-quantity conventions, and a `Site` element
+/// (terrain) is read from drawings rather than a takeoff. A class with no
+/// arm exports no quantities rather than a wrong set.
+fn qto_set_name(class: ElementClass) -> Option<&'static str> {
+    match class {
+        ElementClass::Wall => Some("Qto_WallBaseQuantities"),
+        ElementClass::Slab => Some("Qto_SlabBaseQuantities"),
+        ElementClass::Column => Some("Qto_ColumnBaseQuantities"),
+        ElementClass::Beam => Some("Qto_BeamBaseQuantities"),
+        ElementClass::Roof => Some("Qto_RoofBaseQuantities"),
+        ElementClass::Opening => Some("Qto_OpeningElementBaseQuantities"),
+        ElementClass::Door => Some("Qto_DoorBaseQuantities"),
+        ElementClass::Window => Some("Qto_WindowBaseQuantities"),
+        ElementClass::Generic => Some("Qto_BuildingElementProxyBaseQuantities"),
+        ElementClass::Space | ElementClass::Site => None,
+    }
+}
+
+/// One `IfcQuantity*` inside an `IfcElementQuantity`: name, no description,
+/// the typed value under IFC's own measure type, and no unit — the project's
+/// unit assignment declares metres throughout (storage-always-metres), which
+/// is what an unset unit attribute means.
+fn quantity(spf: &mut Spf, name: &str, entity: &str, kind: &'static str, value: Value) -> Value {
+    Value::Id(spf.instance(
+        entity,
+        vec![
+            Value::text(name),
+            Value::Unset,
+            Value::Unset,
+            Value::Typed(kind, Box::new(value)),
+            Value::Unset,
+        ],
+    ))
 }
 
 /// One element's body: every shell of its solid — voids included — as a single
@@ -1561,6 +1682,10 @@ mod tests {
             ("IFCRELDEFINESBYPROPERTIES", 6),
             ("IFCPROPERTYSET", 5),
             ("IFCPROPERTYSINGLEVALUE", 4),
+            // TOOL-268: Name, Description, Quantities, MethodOfMeasurement.
+            ("IFCELEMENTQUANTITY", 6),
+            ("IFCQUANTITYAREA", 5),
+            ("IFCQUANTITYVOLUME", 5),
             ("IFCLOCALPLACEMENT", 2),
             ("IFCAXIS2PLACEMENT3D", 3),
             ("IFCCARTESIANPOINT", 1),
@@ -1675,7 +1800,7 @@ mod tests {
         let text = export(&everything_snapshot());
         let all = instances(&text);
         let count = |entity: &str| all.iter().filter(|i| i.entity == entity).count();
-        let expected: [(&str, usize); 37] = [
+        let expected: [(&str, usize); 40] = [
             // The backbone: one project, the synthesized site and building,
             // one storey per level (Ground, First), and the aggregation
             // spine project->site->building plus one per storey.
@@ -1701,8 +1826,18 @@ mod tests {
             ("IFCRELCONTAINEDINSPATIALSTRUCTURE", 3),
             ("IFCRELVOIDSELEMENT", 1),
             ("IFCRELFILLSELEMENT", 1),
-            // Properties: one pset with two values on the wall.
-            ("IFCRELDEFINESBYPROPERTIES", 1),
+            // Properties: one pset with two values on the wall, plus one
+            // IfcElementQuantity per solid-backed element (slab, wall,
+            // opening, door — the two spaces and the proxy are body-less,
+            // and a body-less element measures nothing), each defining one
+            // more relation (TOOL-268). The wall's set holds the
+            // GrossSideArea/NetSideArea pair beside NetVolume and
+            // NetFootprintArea, so it carries three areas where the other
+            // three carry one.
+            ("IFCELEMENTQUANTITY", 4),
+            ("IFCQUANTITYVOLUME", 4),
+            ("IFCQUANTITYAREA", 6),
+            ("IFCRELDEFINESBYPROPERTIES", 5),
             ("IFCPROPERTYSET", 1),
             ("IFCPROPERTYSINGLEVALUE", 2),
             // Placement: site + building + 2 storeys + one per element
@@ -2385,6 +2520,258 @@ mod tests {
         assert_eq!(attrs[5], format!("#{}", pset.id));
     }
 
+    // ---- quantities (TOOL-268) ----
+
+    /// The quantity set `element`'s entity defines: the `IfcElementQuantity`
+    /// among its defined property definitions — an element with authored
+    /// psets defines both, and only the entity type tells them apart.
+    fn quantity_set_of<'a>(
+        all: &'a [Instance],
+        by_id: &BTreeMap<u32, &'a Instance>,
+        element: &'a Instance,
+    ) -> &'a Instance {
+        all.iter()
+            .filter(|i| i.entity == "IFCRELDEFINESBYPROPERTIES")
+            .filter(|i| split_top(&i.attributes)[4] == format!("(#{})", element.id))
+            .map(|i| {
+                by_id[&split_top(&i.attributes)[5]
+                    .trim_start_matches('#')
+                    .parse()
+                    .expect("an id")]
+            })
+            .find(|i| i.entity == "IFCELEMENTQUANTITY")
+            .unwrap_or_else(|| panic!("{} defines no quantity set", element.entity))
+    }
+
+    /// A quantity set's `(name, value)` pairs, in written order.
+    fn quantities_of(set: &Instance, by_id: &BTreeMap<u32, &Instance>) -> Vec<(String, f64)> {
+        let attrs = split_top(&set.attributes);
+        split_top(strip_parens(&attrs[4]))
+            .iter()
+            .map(|reference| {
+                let q: &Instance = by_id[&reference
+                    .trim_start_matches('#')
+                    .parse()
+                    .expect("a quantity id")];
+                let qattrs = split_top(&q.attributes);
+                let name = qattrs[0]
+                    .strip_prefix('\'')
+                    .and_then(|n| n.strip_suffix('\''))
+                    .expect("a string name")
+                    .to_string();
+                let typed = qattrs[3]
+                    .strip_prefix("IFCAREAMEASURE(")
+                    .or_else(|| qattrs[3].strip_prefix("IFCVOLUMEMEASURE("))
+                    .and_then(|v| v.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("{} is not an area or volume", qattrs[3]));
+                (name, typed.parse().expect("a real"))
+            })
+            .collect()
+    }
+
+    /// A hand-cut wall exports a `NetSideArea` that IS the engine's own
+    /// number — the wall's gross less the opening's facade cut — and the
+    /// pair lands on the wall's `Qto_WallBaseQuantities`, defined against the
+    /// wall's entity. This is the brief's pinned case: the exporter is the
+    /// engine's consumer, never a second measurer.
+    #[test]
+    fn a_cut_wall_exports_the_engines_net_and_gross_side_areas() {
+        let mut snapshot = Snapshot::default();
+        // A wall-shaped box: 6 m long, 0.3 m thick, 3 m high, swept as one
+        // square-profile ring at a time — `test_add_box` sweeps a square, so
+        // the wall is the 6 x 0.3 ring risen 3 m.
+        let wall_solid = {
+            let ring = [
+                DVec3::ZERO,
+                DVec3::new(6.0, 0.0, 0.0),
+                DVec3::new(6.0, 0.3, 0.0),
+                DVec3::new(0.0, 0.3, 0.0),
+            ];
+            let tol = *snapshot.document.tolerance();
+            crate::kernel::ops::extrude::extrude(
+                &mut snapshot.topology,
+                &crate::kernel::ops::extrude::Profile::polygon(&ring, &[]),
+                DVec3::Z * 3.0,
+                FeatureId::new(1),
+                &tol,
+            )
+            .expect("a wall profile sweeps")
+        };
+        let wall = snapshot.document.add_element(ElementClass::Wall);
+        snapshot
+            .document
+            .element_mut(wall)
+            .expect("live")
+            .set_solid(Some(wall_solid))
+            .expect("authored");
+        // A 1 m wide, 0.3 m thick (the wall's own), 2 m high door void: its
+        // facade cut is 1 x 2 = 2 m² off the wall's 20.7 m² gross.
+        let door_solid = {
+            let ring = [
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(3.0, 0.0, 0.0),
+                DVec3::new(3.0, 0.3, 0.0),
+                DVec3::new(2.0, 0.3, 0.0),
+            ];
+            let tol = *snapshot.document.tolerance();
+            crate::kernel::ops::extrude::extrude(
+                &mut snapshot.topology,
+                &crate::kernel::ops::extrude::Profile::polygon(&ring, &[]),
+                DVec3::Z * 2.0,
+                FeatureId::new(2),
+                &tol,
+            )
+            .expect("a door profile sweeps")
+        };
+        let door = snapshot.document.add_element(ElementClass::Opening);
+        snapshot
+            .document
+            .element_mut(door)
+            .expect("live")
+            .set_solid(Some(door_solid))
+            .expect("authored");
+        snapshot.document.void(wall, door).expect("legal void");
+
+        let engine = crate::model::element_quantities(
+            &snapshot.document,
+            &snapshot.topology,
+            wall,
+            wall_solid,
+        )
+        .expect("the engine measures the wall");
+        let engine_wall = engine.wall.expect("the wall arm");
+        let engine_net = engine_wall.net_area.magnitude().expect("an area");
+        let engine_gross = engine_wall.gross_area.magnitude().expect("an area");
+        assert!(
+            (engine_net - 18.7).abs() < 1e-9,
+            "the fixture's own arithmetic: {engine_net}"
+        );
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let by_id: BTreeMap<u32, &Instance> = all.iter().map(|i| (i.id, i)).collect();
+        let set = quantity_set_of(&all, &by_id, find(&all, "IFCWALL"));
+        let attrs = split_top(&set.attributes);
+        assert_eq!(attrs[2], "'Qto_WallBaseQuantities'");
+        let quantities = quantities_of(set, &by_id);
+        let read = |name: &str| {
+            quantities
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("no {name} in {quantities:?}"))
+                .1
+        };
+        assert_eq!(read("NetSideArea"), engine_net);
+        assert_eq!(read("GrossSideArea"), engine_gross);
+        assert_eq!(
+            read("NetVolume"),
+            engine.volume.magnitude().expect("a volume")
+        );
+        assert_eq!(
+            read("NetFootprintArea"),
+            engine.footprint_area.magnitude().expect("an area")
+        );
+    }
+
+    /// Every solid-backed physical class maps to its own
+    /// `Qto_<Class>BaseQuantities` — the pinned mapping table — and the set
+    /// is defined against that class's entity. A class the engine has no arm
+    /// for still exports its volume and footprint; only the wall carries the
+    /// side-area pair.
+    #[test]
+    fn each_physical_class_exports_its_own_qto_set() {
+        let text = export(&everything_snapshot());
+        let all = instances(&text);
+        let by_id: BTreeMap<u32, &Instance> = all.iter().map(|i| (i.id, i)).collect();
+        for (entity, qto) in [
+            ("IFCSLAB", "Qto_SlabBaseQuantities"),
+            ("IFCWALL", "Qto_WallBaseQuantities"),
+            ("IFCOPENINGELEMENT", "Qto_OpeningElementBaseQuantities"),
+            ("IFCDOOR", "Qto_DoorBaseQuantities"),
+        ] {
+            let set = quantity_set_of(&all, &by_id, find(&all, entity));
+            assert_eq!(
+                split_top(&set.attributes)[2],
+                format!("'{qto}'"),
+                "{entity}'s quantity set"
+            );
+        }
+        // The wall alone carries the side-area pair; the slab carries the
+        // default arm's two and no more.
+        let names_of = |entity: &str| {
+            quantities_of(quantity_set_of(&all, &by_id, find(&all, entity)), &by_id)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_of("IFCWALL"),
+            [
+                "NetVolume",
+                "NetFootprintArea",
+                "GrossSideArea",
+                "NetSideArea"
+            ]
+        );
+        assert_eq!(names_of("IFCSLAB"), ["NetVolume", "NetFootprintArea"]);
+    }
+
+    /// A class with no base set in the quantity standard exports no
+    /// `IfcElementQuantity` at all — not an empty one, not a guessed one. A
+    /// body-less element measures nothing either: the export is a read of
+    /// the live solid, and there is none to read.
+    #[test]
+    fn a_class_with_no_arm_and_an_element_with_no_solid_export_no_quantities() {
+        let mut snapshot = Snapshot::default();
+        snapshot.document.add_element(ElementClass::Space);
+        let text = export(&snapshot);
+        assert!(!text.contains("IFCELEMENTQUANTITY("));
+        assert!(!text.contains("IFCQUANTITYAREA("));
+
+        // And a site element WITH a solid: measured by the engine, armed by
+        // no standard set — the honest export is still silence, not a wrong
+        // name.
+        let mut snapshot = Snapshot::default();
+        let solid = test_add_box(&mut snapshot, DVec3::ZERO, 4.0, 1.0, 1);
+        let site = snapshot.document.add_element(ElementClass::Site);
+        snapshot
+            .document
+            .element_mut(site)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        let text = export(&snapshot);
+        assert!(!text.contains("IFCELEMENTQUANTITY("), "{text}");
+    }
+
+    /// A quantity set's GlobalId shares the psets' ordinal counter under its
+    /// own derivation tag, so the two families never collide — pinned here
+    /// head-to-head on one wall, and in the uniqueness sweep's rooted table.
+    #[test]
+    fn a_quantity_set_globalid_cannot_collide_with_a_psets() {
+        let mut snapshot = box_snapshot();
+        let wall = only_element(&snapshot);
+        snapshot
+            .document
+            .element_mut(wall)
+            .expect("live")
+            .add_property_set({
+                let mut set = PropertySet::new("Pset_WallCommon");
+                set.set("IsExternal", PropertyValue::boolean(true));
+                set
+            });
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let by_id: BTreeMap<u32, &Instance> = all.iter().map(|i| (i.id, i)).collect();
+        let pset = find(&all, "IFCPROPERTYSET");
+        let qto = quantity_set_of(&all, &by_id, find(&all, "IFCWALL"));
+        assert_ne!(
+            split_top(&pset.attributes)[0],
+            split_top(&qto.attributes)[0],
+            "distinct derivation tags, one ordinal space"
+        );
+    }
+
     /// The georeference writes back exactly the stored numbers — the axis
     /// pair unnormalised, because `MapConversion` preserves what it was given
     /// precisely so an export round-trips an import.
@@ -2952,6 +3339,7 @@ mod tests {
             "IFCRELFILLSELEMENT",
             "IFCRELDEFINESBYPROPERTIES",
             "IFCPROPERTYSET",
+            "IFCELEMENTQUANTITY",
         ];
         let text = export(&everything_snapshot());
         let mut seen = BTreeSet::new();
