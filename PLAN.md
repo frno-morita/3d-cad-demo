@@ -101,6 +101,14 @@ sweep parameter and not by height, a profile hole is a **through** hole (genus 1
 one shell, no void), and arcs in a profile are *rejected* — reserved for the
 cylindrical `Surface` variant, not chorded.
 
+**`TOOL-303` aligned the producer bands on the offset → extrude seam:** extrude
+refuses a profile edge at the **`linear`** band (`Line::is_degenerate`), so
+`offset`'s collapse check now refuses any result segment at `max(join, linear)`
+— a segment in `(linear, join]` used to pass offset and bounce off extrude as
+`DegenerateProfileEdge`, a diagnostic about a segment the user never drew. A
+curve `offset` returns is now accepted by extrude as far as degenerate edges go,
+pinned by a test that walks the dead zone.
+
 Before writing tests anywhere in the kernel, read the `0.1` session-log entry on
 **power-of-two tolerances** and the `0.2` entry on **second differences**:
 exact-boundary assertions on distances test `sqrt` rounding rather than the

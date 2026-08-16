@@ -1,0 +1,1 @@
+TOOL-307	0	-	crate/src/kernel/tess.rs	Sagitta bound tested universally, not at one number: dense deviation scan asserting actual sagitta <= budget over the arc carrier AND a varying-curvature family; name the CURVATURE_PROBES=9 sampling gap as a written precondition

@@ -1,0 +1,1 @@
+TOOL-311	0	-	crate/src/kernel/ops/offset.rs	Write down the two load-bearing proofs in offset: the two-corner miter reach argument (adjacent-fold iff signed-length collapse) and that IndeterminateCrossing carries every non-crossing self-touch

@@ -1,0 +1,1 @@
+TOOL-314	2	TOOL-304,TOOL-307,TOOL-309,TOOL-310,TOOL-305	crate/src/kernel/ops/drape.rs,crate/src/kernel/tess.rs,crate/src/kernel/geom/intersect.rs	Arc-arm design note: deviation extremum candidates must carry a per-carrier proof -- drape.rs bilinear candidate set is exact for bilinear only; the arc maximum is its angular midpoint, closed form

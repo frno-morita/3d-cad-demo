@@ -390,7 +390,10 @@ impl std::error::Error for OffsetError {}
 /// them those cover the concave collapse locally and the fold-over globally, so
 /// a curve that comes back from here is one
 /// [`extrude`](super::extrude::extrude) will not reject as
-/// `SelfIntersectingRing`.
+/// `SelfIntersectingRing`. The collapse check's threshold is `max(join,
+/// linear)` precisely so the same holds for `DegenerateProfileEdge`: extrude
+/// refuses a profile edge at the `linear` band, and no segment this returns is
+/// shorter than that (see `check_collapse`, TOOL-303).
 ///
 /// # The result's plane
 ///
@@ -634,6 +637,17 @@ fn miter(
 /// the case the pairwise crossing check below cannot see — two *adjacent*
 /// offset segments share their join point by construction, so no crossing test
 /// can separate "they meet" from "they have folded through each other".
+///
+/// The refusal threshold is `max(join, linear)`, not `join` alone: a result
+/// segment is about to be handed to [`extrude`](super::extrude::extrude) as a
+/// profile edge, and extrude refuses an edge at the **`linear`** band
+/// (`Line::is_degenerate`). With `join >= linear` enforced by
+/// [`Tolerance::new`] the `max` is `join` today, but writing it as the max is
+/// what keeps this refusal at least as strict as extrude's by construction —
+/// otherwise a segment of length in `(linear, join]` would pass here and bounce
+/// off extrude as `DegenerateProfileEdge`, a diagnostic about a segment the
+/// user never drew, which is the outcome [`OffsetError::OffsetCollapsed`]
+/// exists to prevent (TOOL-303).
 fn check_collapse(
     joined: &[DVec2],
     along: &[DVec2],
@@ -641,10 +655,11 @@ fn check_collapse(
     segments: usize,
     tol: &Tolerance,
 ) -> Result<(), OffsetError> {
+    let shortest_usable = tol.linear().max(tol.join());
     for segment in 0..segments {
         let step = joined[(segment + 1) % count] - joined[segment];
         let length = step.dot(along[segment]);
-        if !length.is_finite() || length <= tol.join() {
+        if !length.is_finite() || length <= shortest_usable {
             return Err(OffsetError::OffsetCollapsed { segment, length });
         }
     }
@@ -1039,6 +1054,57 @@ mod tests {
             &ok,
             &[xy(1.4, 1.4), xy(2.6, 1.4), xy(2.6, 1.6), xy(1.4, 1.6)],
         );
+    }
+
+    /// TOOL-303: the collapse band is aligned with extrude's degenerate band.
+    /// Offsetting a `w`-wide square inward by `w/2 - d` leaves its middle
+    /// segments `2d` long; for `2d` in `(linear, join]` those segments are
+    /// longer than extrude's `linear` degenerate threshold yet shorter than
+    /// `join`, so a `join`-only check would return them — and extrude would
+    /// then refuse the ring as `DegenerateProfileEdge`, a diagnostic about a
+    /// segment the user never drew. The refusal must come from here.
+    #[test]
+    fn a_result_segment_in_the_linear_join_dead_zone_is_refused_here_not_by_extrude() {
+        let t = tol();
+        assert!(t.join() > t.linear(), "the dead zone needs join > linear");
+        let w = 1.0;
+        let square =
+            PlanarCurve::polyline(vec![xy(0.0, 0.0), xy(w, 0.0), xy(w, w), xy(0.0, w)], true);
+        // Middle-segment length 2d across the whole dead zone (linear, join],
+        // plus a clean control just above it. The band edges themselves sit a
+        // factor away: `length()` is `sqrt(dot)` and rounds at the boundary, so
+        // the EPS-absolute assertions below use the same margin convention as
+        // the rest of this module.
+        let band = t.join().max(t.linear());
+        for two_d in [
+            t.linear() * 2.0,
+            (t.linear() + t.join()) / 2.0,
+            band / 1.5,
+            band * 1.5,
+        ] {
+            let d = two_d / 2.0;
+            let result = offset(&square, w / 2.0 - d, DVec3::Z, &t);
+            if two_d <= band {
+                match result {
+                    Err(OffsetError::OffsetCollapsed { segment: _, length }) => {
+                        assert!(
+                            (length - two_d).abs() < EPS,
+                            "{length} should be the leftover {two_d}"
+                        );
+                    }
+                    other => panic!(
+                        "leftover {two_d} (linear {}, join {}) must be refused here, got {other:?}",
+                        t.linear(),
+                        t.join()
+                    ),
+                }
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "leftover {two_d} is above both bands: {result:?}"
+                );
+            }
+        }
     }
 
     /// The non-local case: a hooked chain whose far end passes close to its

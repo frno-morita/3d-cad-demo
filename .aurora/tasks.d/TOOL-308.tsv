@@ -1,0 +1,1 @@
+TOOL-308	0	-	crate/src/kernel/geom/arc.rs	similarity_scale: pin the near-unity accepted stretch band and the returned-scale convention (column-0 vs symmetric mean) -- currently unspecified by the suite

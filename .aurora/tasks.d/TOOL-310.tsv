@@ -1,0 +1,1 @@
+TOOL-310	2	TOOL-304,TOOL-305	crate/src/kernel/ops/terrain.rs,crate/src/kernel/geom/intersect.rs	Route terrain.rs survey-boundary crossing check through geom::intersect::segments_cross -- today a raw two-valued float-sign straddle resolves near-touches on noise in a producer emitting SelfIntersectingRing

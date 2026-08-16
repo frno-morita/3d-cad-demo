@@ -28,5 +28,23 @@ either Document and must not know crate-service exists (invariant 1: pure
 kernel). Lineage checking (refusing forked inputs) is the SERVICE's policy, not
 this row's.
 
+**The lineage contract (2026-08-16 soundness panel, P3 — stated so the
+signature does not implicitly promise what only the service can check).** The
+name-keying this diff stands on is sound **provided both documents descend from
+one lineage** (FeatureId unique per lineage — enforced by construction on the
+save/load path via `Head.parent: RevisionHash` and the feature-counter
+cross-check `LoadError::FeatureCounterBehind`, but unverifiable by the kernel
+from two decoded documents alone). `Document::diff`'s signature/doc must SAY
+SO: "both documents descend from one lineage; lineage refusal is the caller's
+— see TOOL-296." State the positive direction too: within one lineage,
+name-keying is *total* — every body carries exactly one body name, minted once,
+adopted on load, collision-reported by `NameIndex` (proved at
+`regen.rs:493-530`) — so a name missing from one side is added/removed with NO
+fallback identity. The content-hash-key alternative was evaluated and refuted:
+it cannot distinguish "edited within one lineage" from "independently forked"
+(silent exactly when forked bodies diverge — the case that matters), widens the
+frozen 48-byte `Copy` key by 67%, and forces the canonical-form-vs-bytes
+decision D27 deferred.
+
 **The extension it leaves room for (D12).** TOOL-296 (aurora-service diff) is
 the driver; BCF issue export later renders its classifications as issues.

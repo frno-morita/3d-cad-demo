@@ -1,0 +1,1 @@
+TOOL-305	1	TOOL-304,TOOL-306	crate/src/kernel/topo/validate.rs,crate/src/kernel/geom/intersect.rs	Reject a face loop whose hole ring is coincident with its outer boundary (material region empty): extrude already refuses it, validate fails open through Indeterminate -- producer strict, consumer silent
