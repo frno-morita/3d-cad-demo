@@ -9,7 +9,7 @@ Since TOOL-231 the display path draws the `GridMesh` plus its `boundary`
 appendix (`GridMesh::boundary`, the piece fans), so the overlay's cut-corner
 half is decoded from a mesh the object does not show. It reads correctly
 today only because `sync_objects` keeps the flat key warm for the exact
-volume (the wireframe fetch in `draw.rs#fn outline` is by the entry's
+volume (the wireframe fetch in `crate/src/geometry/draw.rs#fn outline` is by the entry's
 display key, TOOL-181). A wireframe reading the appendix's own fan would
 outline what is drawn — and would stop depending on the flat key staying
 warm, which is a sync invariant nothing else needs.

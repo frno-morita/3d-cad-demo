@@ -8,6 +8,18 @@ lints, it does not invent design notes.
 **The evidence.** What you hit, in which file, at which line. This is what
 stops the row being re-litigated as speculation later.
 
+*Measured again 2026-08-16 (`moonbow.20260816-184633-869`, TOOL-306's `done`):*
+the class recurred in its single-finding form — one **anchor** finding in
+landed `PLAN.d/TOOL-359.md` (`draw.rs#fn outline`, where the checker wants the
+path form `crate/src/geometry/draw.rs#fn outline`; a bare basename resolves no
+file) blocked an unrelated `done`. The anchor leg has **no** `--only-frozen`
+per-brief scoping (that TOOL-299 form covers the frozen leg only) and is
+deliberately tree-global — `check_citations.sh`'s own selftest pins "a broken
+anchor in the session log still FAILS" — so a fix here must either accept the
+sweep half (cheap per finding: one path-form edit, done in TOOL-306's commit
+for the TOOL-359 instance) or scope the anchor leg by live-claim ownership,
+which is a new design, not TOOL-299's reused one.
+
 **What done looks like.** The observable condition, not a vibe.
 
 **What it must not do.** Ownership boundaries, invariants in play, and any

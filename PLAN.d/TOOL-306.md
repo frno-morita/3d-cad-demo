@@ -1,4 +1,4 @@
-### TOOL-306 -- State and test the chord-hull precondition on the 3D containment sampler (thin-wall known-gap test)
+### TOOL-306 -- State and test the chord-hull precondition on the 3D containment sampler (thin-wall known-gap test) -- done 2026-08-16 (`moonbow.20260816-184633-869`)
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (Topology &
