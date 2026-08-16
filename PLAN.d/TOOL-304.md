@@ -25,19 +25,21 @@ And the guard asymmetry: `crate/src/command/tools/trim.rs#fn commit`'s irrefutab
 a COMPILE tripwire; extrude's `CurvedProfileEdge` is a runtime `Err` a future
 author lifts silently (TOOL-313 audits this).
 
-**What done looks like.** One line at each predicate's contract: "the ring/shell
-is read as its chord polygon; an arc bulging across a boundary between corners
-is invisible to this predicate — an arc-serving caller must build
-`FlatEdge::Arc` first (preconditions at `crate/src/kernel/geom/intersect.rs`, landed
-2026-08-14)". The four signed-angle-sum winding copies are named as a SET (the
-arc's sweep-plus-chord correction applies to all four). "Certifies a sphere" is
-qualified: "certifies the abstract complex; embedding is not checked". Doc-only;
-no behaviour change.
+**What done looks like.** One line at each of the TWO remaining unlanded sites:
+`crate/src/kernel/ops/terrain.rs#fn segments_cross` gains the bandless-crossing
+caveat ("no `join` band — near-touches resolve on float sign noise in a
+producer"), and `crate/src/kernel/topo/validate.rs`'s genus docs gain the
+qualification "certifies the abstract complex; embedding is not checked".
+Doc-only; no behaviour change. The SET-naming of the four signed-angle-sum
+copies is TOOL-322's, conditioned on its dedup disposition. The other seven
+sites are landed (TOOL-306 WIP `f392f90`, TOOL-201, pre-existing 0.4m header).
 
 **What it must not do.** Must not implement the arc arm — this names the
 assumption so the day `CurvedProfileEdge` is un-reserved the lie fails loudly at
 review. Must not touch the predicates' logic. Must not duplicate TOOL-310
 (terrain's routing change is a code fix; this row is terrain's doc half only).
+Must not re-scope back to nine sites: the 2026-08-16 evaluation measured seven
+of nine already landed. Must not duplicate TOOL-322's SET-naming decision.
 
 **The extension it leaves room for (D12).** The `FlatEdge::Arc` arm itself —
 the five preconditions at `crate/src/kernel/geom/intersect.rs` are the checklist this row's doc
