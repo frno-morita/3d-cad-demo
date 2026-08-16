@@ -290,6 +290,15 @@ impl App {
                     super::commands::set_contour_pick(hit.curve(), hit.point());
                 }
             }
+            // `TOOL-277`: the curve under the click and the nearest point
+            // on it — the subject for the first prompt, the boundary for
+            // the second. Same seam, same one-turn lifetime; which one the
+            // pick means is the tool's own phase, not this file's to know.
+            Some("Trim") | Some("Extend") => {
+                if let Some(hit) = self.curve_at(x_px, y_px) {
+                    super::commands::set_contour_pick(hit.curve(), hit.point());
+                }
+            }
             // `TOOL-215`: the host element under the click and the click's
             // world point — the wall a `Door`/`Window` opening is hosted in.
             // The element is resolved through the same entry walk the

@@ -87,9 +87,9 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Effect,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Effect, Extend,
     ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome, Polyline, Rectangle, Selection,
-    ToolContext, ToolRunner, WallTool, Window,
+    ToolContext, ToolRunner, Trim, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -740,6 +740,16 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // here: the table is TOOL-212's (`registry.rs`), and `di` resolves it
         // by unique prefix today (`Drape`/`Door` share only `d`).
         runner.register::<Distance>(&mut registry),
+        // `TOOL-277`'s `Trim`/`Extend`: the pair PLAN.md's Phase 6 preamble
+        // names, over `0.2b`'s crossing predicate — click a curve near the
+        // end to keep, click the boundary (or Enter for the nearest
+        // crossing). Both short forms are exact aliases on the specs: `tr`
+        // is the AutoCAD/Rhino reflex, and `ex` is Extend's — which is what
+        // the TOOL-212 reservation was holding the seat for, and *prefix*
+        // resolution would leave it ambiguous with ExtrudeCrv, the exact
+        // silent collision the reservation was filed to prevent.
+        runner.register::<Trim>(&mut registry),
+        runner.register::<Extend>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
@@ -838,9 +848,12 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         }
     }
 
-    // The reserved tokens: `ex` held for Extend (withdrawn from ExtrudeCrv,
-    // whose taught form is `extr`) and `x` for Explode. A reserved token
-    // resolves to nothing and blocks any future claim on it.
+    // The reserved tokens: `x` for Explode (D25). A reserved token
+    // resolves to nothing and blocks any future claim on it. `ex` is no
+    // longer here: TOOL-212 held it for Extend, TOOL-277 is Extend
+    // landing, and the token is an exact alias on Extend's own spec —
+    // a prefix read would be ambiguous with ExtrudeCrv, the exact
+    // collision the reservation was filed against.
     for (token, reason) in aurora::command::registry::RESERVED_TOKENS {
         registry.reserve(token, reason);
     }

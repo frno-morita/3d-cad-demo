@@ -3521,7 +3521,7 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       Suite: 1899 lib tests pass, 2 ignored; all four `check:core` legs
       green.
 
-- [x] `TOOL-228` — the IFC consumer smoke fixture, gated: the committed
+ - [x] `TOOL-228` — the IFC consumer smoke fixture, gated: the committed
       document (two levels, a holed slab, a wall with a property set, a
       hosted opening filled by a door, two spaces, a level-less proxy, and
       a georeference) exports to `.ifc` and the test pins its whole
@@ -3578,7 +3578,7 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the wall's entity, in `Qto_WallBaseQuantities`. Suite: 1963 lib
       tests pass, 2 ignored; all four `check:core` legs green.
 
-- [x] `TOOL-282` — the alias gate's `tool_specs()` is **derived, not
+ - [x] `TOOL-282` — the alias gate's `tool_specs()` is **derived, not
       copied**: the hand-maintained vec of `X::spec()` calls (the one that
       sat five tools stale behind the boundary until `di`→`Distance`
       failed red on their absence, TOOL-281) is gone. **Done 2026-08-16**
@@ -3606,6 +3606,38 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       absorb a reorder. Suite: 2125 tests pass, 2 ignored; all four
       `check:core` legs green.
 
+ - [x] `TOOL-277` — the `Trim`/`Extend` pair for drawn curves: click a
+      curve near the end to keep, click the boundary — or Enter for the
+      implied nearest-crossing one. **Done 2026-08-16**
+      (`daybreak.20260816-061020-c4c`). The pair PLAN.md's Phase 6
+      preamble deferred "until wall tooling first wants them" and
+      TOOL-214 named: a new wall's axis ending on an old one's axis is
+      the T-junction the eval panel called P1, and this is the cleaner.
+      Two thin `Tool` wrappers over one engine in
+      `command/tools/trim.rs`: the cut is measured in the session's
+      CPlane **at the curve's own level** (a wall axis at z = 3 m keeps
+      it; a ramp is `NonPlanarCurve` with the corner named), computed
+      over `0.2b`'s `segments_cross` three-valued discipline — a touch
+      or collinear overlap is `BoundaryUnclear` with the snap remedy
+      named, never a guessed cut — and written back **in place** through
+      the model's own constructors, so the subject keeps its
+      `DrawnCurveId` (4.11's rule: an edit changes where the curve is,
+      not which curve it is) and the cutter is never touched (a split
+      half would lose its Site parenthood — model work a future `Split`
+      owns). Trimming a ring opens it at the cut; extending one is
+      `RingHasNoEnd`. `tr` and `ex` are **exact aliases on the specs**:
+      TOOL-212's `ex` reservation lifted by its own plan, and a *prefix*
+      read would be ambiguous with `ExtrudeCrv` — the exact collision
+      the reservation was filed against — with the gate's arm updated to
+      pin `ex`→`Extend` and `tr`→`Trim`. Registered in
+      `command_registry`; the Toolbar gains a **Modify** group
+      (`needsSelection: false` — the subject is clicked, never gated on
+      the selection). The pointer arm that feeds the click path lives in
+      `pointer.rs`, which the row does not own: filed as **TOOL-284**,
+      without which a clicked trim reads as a typed point and refuses
+      `NoCurvePicked` (the typed path works today; the click path lands
+      with that row). Suite: 1975 lib tests pass, 2 ignored; all four
+      `check:core` legs green; `svelte-check` clean.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

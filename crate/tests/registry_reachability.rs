@@ -2087,6 +2087,15 @@ fn tool_specs() -> Vec<CommandSpec> {
             let rest = &trimmed[at + "CommandSpec::new(\"".len()..];
             let Some(end) = rest.find('"') else { continue };
             let mut spec = CommandSpec::new(rest[..end].to_owned());
+            // The builder's continuation: aliases are gathered across the
+            // short run of lines the spec spans, which ends where the NEXT
+            // line does not continue it. The check reads the line about to
+            // be consumed — never the one just scanned: a spec complete on
+            // its own line (`CommandSpec::new("Extend").alias("ex")`) reads
+            // the *next* tool's `fn advance` line as a continuation
+            // otherwise, and a `.alias` two specs down attaches a second
+            // time. Measured red on TOOL-277's pair, the first two adjacent
+            // alias-bearing tools this scan ever met.
             let mut logical = &rest[end + 1..];
             loop {
                 let mut scan = logical;
@@ -2097,10 +2106,10 @@ fn tool_specs() -> Vec<CommandSpec> {
                     }
                     scan = &tail[tail.find('"').map_or(tail.len(), |e| e + 1)..];
                 }
-                if logical.trim_end().ends_with(',') {
+                let Some(next) = lines.next() else { break };
+                if !next.trim_end().ends_with(',') {
                     break;
                 }
-                let Some(next) = lines.next() else { break };
                 logical = next;
             }
             return Some(spec);
@@ -2330,18 +2339,39 @@ fn every_planned_alias_and_pinned_prefix_resolves_to_its_promise() {
         broken.join("\n")
     );
 
-    // `ex` must resolve to NOTHING Extrude-shaped: it was withdrawn
-    // deliberately so Extend can take it when it lands, and the taught
-    // ExtrudeCrv form is `extr`. A registration that makes `ex` resolve
-    // again is the silent break this row filed to prevent.
+    // `ex` resolves `Extend` and nothing Extrude-shaped: TOOL-212 withdrew
+    // it from ExtrudeCrv so Extend could take it deliberately, and TOOL-277
+    // is Extend landing — the reservation lifted by its own plan. The taught
+    // ExtrudeCrv form stays `extr`, and a registration that makes `ex`
+    // resolve to anything else is the silent break this row filed to
+    // prevent.
     match registry.resolve("ex") {
-        Resolution::Unknown => {}
+        Resolution::Unique(id) => {
+            assert_eq!(
+                registry.get(id).map(CommandSpec::name),
+                Some("Extend"),
+                "`ex` must resolve `Extend` (TOOL-277): `extr` is the taught \
+                 ExtrudeCrv form, and anything else holding the token is the \
+                 silent steal TOOL-212 filed against."
+            );
+        }
         other => panic!(
-            "`ex` resolves to {other:?}. It was withdrawn from ExtrudeCrv so \
-             Extend can take it (TOOL-212): `extr` is the taught form. Remove \
-             the alias or prefix that makes `ex` resolve, or record the \
-             reversal and re-pin it."
+            "`ex` resolves to {other:?}. Extend landed in TOOL-277 and the \
+             token is its unique prefix — a registration that unresolves or \
+             reshares it is the silent break TOOL-212 filed to prevent."
         ),
+    }
+    // And `tr` is `Trim`'s own exact alias, declared on its spec the way
+    // `Circle` declares `c`.
+    match registry.resolve("tr") {
+        Resolution::Unique(id) => {
+            assert_eq!(
+                registry.get(id).map(CommandSpec::name),
+                Some("Trim"),
+                "`tr` must resolve `Trim` (TOOL-277)."
+            );
+        }
+        other => panic!("`tr` resolves to {other:?}, not `Trim` (TOOL-277)"),
     }
 }
 

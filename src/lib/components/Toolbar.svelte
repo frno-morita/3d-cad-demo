@@ -104,6 +104,28 @@
         { command: "Copy", title: "Copy the selection from a base point to a second point" },
       ],
     },
+    {
+      // The curve edits (`TOOL-277`): like Transform they act on what already
+      // exists, but the subject is *clicked*, not selected — a running Trim
+      // asks for its curve, so an empty selection is the ordinary state to
+      // start one in, exactly like Draw. A third group and not two more
+      // Transform buttons, because gating these on a selection would grey
+      // them out in precisely the state they run in.
+      label: "Modify",
+      needsSelection: false,
+      tools: [
+        {
+          command: "Trim",
+          title:
+            "Trim a curve to where it meets another; click it near the end to keep, then click the boundary (tr)",
+        },
+        {
+          command: "Extend",
+          title:
+            "Extend a curve to the boundary ahead of the clicked end; Enter reaches the nearest crossing (ex)",
+        },
+      ],
+    },
   ];
 
   // Whether the session is between commands.

@@ -121,15 +121,18 @@ pub enum AliasPromise {
 /// or alias reaching for it hits the registry's duplicate guard — the loud
 /// direction — and the reason rides along so a refusal can say why.
 ///
-/// The two live reservations:
+/// The one live reservation:
 ///
-/// - `ex` — withdrawn from `ExtrudeCrv` **now**, before Extend lands and
-///   takes the prefix silently. `extr` is the taught ExtrudeCrv form.
 /// - `x` — held for the future Explode (D25).
-pub const RESERVED_TOKENS: &[(&str, &str)] = &[
-    ("ex", "reserved for Extend (`extr` is ExtrudeCrv)"),
-    ("x", "reserved for Explode (D25)"),
-];
+///
+/// `ex` *was* here, withdrawn from `ExtrudeCrv` so Extend could take the
+/// token deliberately rather than silently — and `TOOL-277` is Extend
+/// landing, which is what the reservation was holding the seat for. The
+/// token is an exact alias on `Extend`'s own spec today (a *prefix* read
+/// would be ambiguous with `ExtrudeCrv`, the exact collision the
+/// reservation was filed against), and the taught `ExtrudeCrv` form
+/// stays `extr`.
+pub const RESERVED_TOKENS: &[(&str, &str)] = &[("x", "reserved for Explode (D25)")];
 
 /// Why a command could not be registered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,13 +339,16 @@ impl Registry {
     ///
     /// **Tokens deliberately absent, and why:**
     ///
-    /// - `ex` — was `ExtrudeCrv`'s prefix; withdrawn **now**, before Extend
-    ///   lands (PLAN.md's roadmap names it) and takes it silently. `ExtrudeCrv`
-    ///   gains no alias until it has a selection prompt (its last-curve
-    ///   behaviour is a foot-gun under a familiar name); the taught form is the
-    ///   unique prefix `extr`.
+    /// - `ex` — `Extend`'s own exact alias since `TOOL-277`, declared on
+    ///   the tool's spec like `Circle`'s `c`. The reservation `TOOL-212`
+    ///   held was lifted by its own plan ("withdrawn now, before Extend
+    ///   lands and takes it silently"), and a *prefix* read would be
+    ///   ambiguous with `ExtrudeCrv` — the collision the reservation was
+    ///   filed against. `ExtrudeCrv` gains no alias until it has a
+    ///   selection prompt; the taught form is the unique prefix `extr`.
     /// - `x` — reserved for the future Explode (D25).
-    /// - `tr` — reserved for Trim, beside Extend's `ex`.
+    /// - `tr` — `Trim`'s own exact alias since `TOOL-277`, declared on
+    ///   the tool's spec like `Circle`'s `c`, not a plan row.
     ///
     /// `c`, `ze` and `u` are not here: they are already exact aliases on their
     /// own specs (`Circle`, `ZoomExtents`, `Undo`), and the gate reads them out

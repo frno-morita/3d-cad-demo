@@ -79,6 +79,7 @@ pub mod polyline;
 pub mod rectangle;
 pub mod runner;
 pub mod transform;
+pub mod trim;
 pub mod wall;
 
 pub use boxes::BoxTool;
@@ -97,6 +98,7 @@ pub use polyline::Polyline;
 pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
 pub use transform::{copy_element, CopyTool, MoveTool};
+pub use trim::{Extend, Trim};
 pub use wall::WallTool;
 
 // The option name `CPlane Name=` registers, borrowed for the refusal that has to
@@ -706,6 +708,67 @@ pub enum ToolError {
     /// fine, there is simply no Site carrying a heightfield yet. The
     /// sentence says what does it: import the terrain first.
     NoTerrain,
+    /// A typed point answered a pick-driven curve command, naming no curve.
+    /// Task `TOOL-277`.
+    ///
+    /// `Trim`/`Extend` acquire their curves by *click* — the pick carries
+    /// the curve and the point on it, and a typed `5,5` carries neither —
+    /// so the refusal asks for the click rather than cutting at a guess.
+    /// Distinct from [`SelectedCurveGone`](ToolError::SelectedCurveGone):
+    /// nothing was ever picked, where that one names a pick that died.
+    NoCurvePicked,
+    /// The clicked curve meets the boundary nowhere — a `Trim` with no
+    /// crossing to cut at. Task `TOOL-277`.
+    ///
+    /// Refused rather than a silent no-op: the user clicked two curves
+    /// expecting a cut, and the sentence says why none happened.
+    NoCrossing,
+    /// The clicked end meets no boundary ahead of it — an `Extend` with
+    /// nothing to reach. Task `TOOL-277`.
+    ///
+    /// Distinct from [`NoCrossing`](ToolError::NoCrossing): the curve may
+    /// cross the boundary elsewhere, but not in the direction the clicked
+    /// end leaves — and reaching *backward* is `Trim`'s case, not this
+    /// verb's.
+    NoBoundaryAhead,
+    /// The boundary clicked is the subject itself. Task `TOOL-277`.
+    ///
+    /// A curve crosses itself nowhere the engine reads, and cutting a
+    /// curve at its own point is a guess the user did not ask for — the
+    /// sentence says what a boundary is.
+    BoundaryIsSubject,
+    /// Subject and boundary meet within `join` without crossing cleanly —
+    /// a touch, a T-ending, a collinear overlap. Task `TOOL-277`.
+    ///
+    /// `0.2b`'s three-valued discipline, read as a sentence: the
+    /// undecidable band is refused rather than resolved in the permissive
+    /// direction, because a cut at a guessed point is the lie this row
+    /// exists to stop. The remedy is the user's: snap the curves so they
+    /// cross, and the meeting that survives `join` is the one that cuts.
+    BoundaryUnclear,
+    /// The clicked curve is a closed ring and the verb is `Extend`, which
+    /// has no end to reach with. Task `TOOL-277`.
+    ///
+    /// A ring opens by *trimming* it — the sentence says so, rather than
+    /// the verb failing with a geometric refusal the user cannot connect
+    /// to what they clicked.
+    RingHasNoEnd,
+    /// The clicked curve does not lie in one plane perpendicular to the
+    /// active CPlane's normal. Task `TOOL-277`.
+    ///
+    /// The cut is measured in the plane and written back through it, so a
+    /// corner off the plane has no one cut point — and projecting it
+    /// silently would re-level a wall axis, which is the lie the refusal
+    /// exists to stop. Measured at `join`, the band
+    /// [`crate::kernel::ops::offset::OffsetError::NonPlanarCurve`] already
+    /// measures planarity at, and named for the corner the user re-draws
+    /// from.
+    NonPlanarCurve {
+        /// Index of the offending corner.
+        corner: usize,
+        /// Its signed distance from the plane, in metres.
+        deviation: f64,
+    },
     /// A typed point answered the contour-label pick, naming no contour.
     /// Task `TOOL-262`.
     ///
@@ -849,6 +912,32 @@ impl fmt::Display for ToolError {
             Self::NoTerrain => write!(
                 f,
                 "there is no terrain to drape onto; import one with ImportTerrain first"
+            ),
+            Self::NoCurvePicked => write!(
+                f,
+                "the curve is named by clicking it — a typed point names no curve"
+            ),
+            Self::NoCrossing => write!(f, "the curve meets the boundary nowhere; nothing was cut"),
+            Self::NoBoundaryAhead => write!(
+                f,
+                "the clicked end meets no boundary ahead of it; nothing was extended"
+            ),
+            Self::BoundaryIsSubject => write!(
+                f,
+                "the boundary is the curve itself; click a different curve to cut at"
+            ),
+            Self::BoundaryUnclear => write!(
+                f,
+                "the curves meet without crossing cleanly — snap them through one another \
+                 so the meeting survives the tolerance, then cut again"
+            ),
+            Self::RingHasNoEnd => {
+                write!(f, "a closed ring has no end to extend; trim it open first")
+            }
+            Self::NonPlanarCurve { corner, deviation } => write!(
+                f,
+                "corner {corner} lies {deviation} m off the active plane; the curve is cut \
+                 in the plane it is drawn on, so set its CPlane first"
             ),
             Self::NoContourPicked => write!(
                 f,
