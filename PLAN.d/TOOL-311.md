@@ -28,7 +28,15 @@ the band silently re-opens the kiss class.
 (with a spiral-shaped near-miss test — three corners, alternating turns, both
 projections positive), and the double-duty obligation at extrude's
 `check_crossing_segments`/intersect.rs's `IndeterminateCrossing`. Doc-plus-one-
-test; no behaviour change.
+test; no behaviour change. Folded in from the 2026-08-16 math-soundness panel
+(Operations & guarantees seat): the signed==Euclidean clause — both endpoints
+of every result segment sit at signed distance `d` from their carrier (the
+miter invariant, offset.rs:591-592,604-628), so the step component along the
+segment is `d − d ≡ 0` identically for arbitrary turn angles, Cauchy-Schwarz
+is saturated by construction, and TOOL-303's guarantee is certified on the
+Euclidean channel extrude measures with NO residual sliver case. If this row
+lands a consolidated proof section, TOOL-324's clause should sit inside it
+(TOOL-324 deps this row for exactly that reason).
 
 **What it must not do.** Must not change the collapse or crossing logic
 (TOOL-303 already moved the collapse threshold; this row records proofs about

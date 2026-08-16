@@ -32,7 +32,14 @@ chosen.
 **What it must not do.** Must not build general face-face intersection (Phase
 6). Depends on TOOL-306's stated sampler contract (a second caller of
 point-in-shell needs the contract written first) and orders against TOOL-305's
-validate.rs edit.
+validate.rs edit. Folded in from the 2026-08-16 math-soundness panel
+(Topology & validity seat): state the slope precondition in this row's seam
+contract — offset ≫ join escapes the refusal band only while the local
+terrain slope stays ≪ 1 over the probe's lateral drift, because the band test
+is 3D Euclidean distance to a sloped patch (validate.rs:950), so a steep face
+eats a normal-offset probe at distance `d·cos θ`. At survey slopes this is
+free; at a cliff it is the real constraint, and a probe into a heightfield
+face must account for it.
 
 **The extension it leaves room for (D12).** Phase 6 booleans: union's output is
 exactly the mass-producer of shared-face configurations, and this seam is where
