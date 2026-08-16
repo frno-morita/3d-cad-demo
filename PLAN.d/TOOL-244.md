@@ -1,4 +1,4 @@
-### TOOL-244 -- perf-baseline: refresh baseline.tsv to the current probe set (the six tess-stride rows TOOL-145 added are absent, so --check exits 2 'no baseline record' on a clean tree TODAY) -- re-record on a quiet machine AFTER TOOL-189 lands (a false-passing chord_deviation gate rubber-stamps the very regressions the refresh exists to catch) and with TOOL-238's hardware-mismatch warning in place; advisory-only posture unchanged (baseline.rs:44-52: a busy machine makes a hard gate a liar)
+### TOOL-244 -- perf-baseline: refresh baseline.tsv to the current probe set (the six tess-stride rows TOOL-145 added are absent, so --check exits 2 'no baseline record' on a clean tree TODAY) -- re-record on a quiet machine AFTER TOOL-189 lands (a false-passing chord_deviation gate rubber-stamps the very regressions the refresh exists to catch) and with TOOL-238's hardware-mismatch warning in place; advisory-only posture unchanged (baseline.rs:44-52: a busy machine makes a hard gate a liar) ... done 2026-08-16
 
 Filed by kimik3.20260815-051246-2c2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
