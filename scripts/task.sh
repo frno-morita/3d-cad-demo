@@ -7487,6 +7487,82 @@ cmd_mint() {
 # cwd. A claimless run (an ideas pass, an evaluation follow-up) files in
 # whichever tree it stands in, exactly as before.
 
+# Filing-rate tripwire (TOOL-338): advisory when many rows are filed between
+# product commits. A product commit is any commit that touches at least one
+# file outside .aurora/, PLAN.d/ and SESSIONS.d/ -- the three directories
+# that are exclusively coordination. The count reads MINT_TABLE (already
+# loaded by board_sync before the mint in cmd_file) so the walk is free.
+# The git log scan is bounded to 200 commits; beyond that, "today" is used.
+# Threshold is 10: a single evaluation panel typically files 3-8 rows; more
+# than 10 without an intervening product commit is a burst worth a printed
+# line, consistent with the 35 rows vs 1 commit that motivated TOOL-338.
+# Advisory only -- never a gate, never non-zero exit (brief: "must not do").
+filing_rate_advisory() { # <just-filed-id>
+  # Find the date (YYYY-MM-DD UTC) and short hash of the last product commit.
+  # A product commit has at least one changed file outside the coordination
+  # directories; a pure coordination commit has none.
+  local last_sha="" last_date="" today
+  today="$(date -u +%Y-%m-%d)"
+  local _fa_done=0
+  while IFS= read -r _fa_line; do
+    case "$_fa_line" in
+      COMMIT\ *)
+        # Seeing a new COMMIT header: check the previous commit first.
+        if [[ -n "$last_sha" && "$_fa_done" -eq 0 ]]; then
+          # is_coord=0 means we found a product file; _fa_done signals found.
+          [[ "$_fa_is_coord" -eq 0 ]] && { _fa_done=1; break; }
+        fi
+        # Start a new commit.
+        read -r _ _fa_sha _fa_date <<< "$_fa_line"
+        last_sha="${_fa_sha:0:7}"; last_date="$_fa_date"
+        _fa_is_coord=1
+        ;;
+      "")
+        # Blank line between header and file list: skip.
+        ;;
+      *)
+        # File path: mark product if outside coordination directories.
+        case "$_fa_line" in
+          .aurora/*|PLAN.d/*|SESSIONS.d/*) ;;
+          *) _fa_is_coord=0 ;;
+        esac
+        ;;
+    esac
+  done < <(git -C "$ROOT" log --format="COMMIT %H %as" --name-only -200 2>/dev/null)
+  # Handle the last commit from the loop (loop ends at EOF, not at next COMMIT).
+  if [[ "$_fa_done" -eq 0 && -n "$last_sha" && "${_fa_is_coord:-1}" -eq 0 ]]; then
+    _fa_done=1
+  fi
+  # If no product commit found in the last 200, fall back to today.
+  local since_date="${last_date:-$today}"
+  local since_sha="${last_sha}"
+  if [[ "$_fa_done" -eq 0 ]]; then
+    since_date="$today"
+    since_sha=""
+  fi
+
+  # Count TOOL-* and IDEA-* mint records with at: >= since_date.
+  # MINT_TABLE format: id TAB by TAB at (e.g. 2026-08-16T11:45:19Z).
+  # The date is the first 10 characters of the at field.
+  local count=0 _rid _rby _rat _rat_date
+  while IFS=$'\t' read -r _rid _rby _rat; do
+    [[ -n "$_rid" ]] || continue
+    case "$_rid" in TOOL-*|IDEA-*) ;; *) continue ;; esac
+    _rat_date="${_rat:0:10}"
+    [[ "$_rat_date" > "$since_date" || "$_rat_date" == "$since_date" ]] && count=$((count + 1))
+  done <<< "$MINT_TABLE"
+
+  # Threshold: 10 (reasoning in the header comment above).
+  local threshold=10
+  if [[ "$count" -gt "$threshold" ]]; then
+    if [[ -n "$since_sha" ]]; then
+      echo "advisory: $count row(s) filed since last product commit ($since_sha on $since_date) -- no gate (TOOL-338)"
+    else
+      echo "advisory: $count row(s) filed since $since_date with no product commit in last 200 -- no gate (TOOL-338)"
+    fi
+  fi
+}
+
 file_usage() {
   echo "usage: task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> [--land] -- <title>" >&2
   echo "  Mint the id, write the row (and a task's PLAN.d/<id>.md stub), and" >&2
@@ -7878,6 +7954,7 @@ EOF
     echo "  When the brief is filled, re-run the same check BEFORE done:" >&2
     echo "    scripts/check_citations.sh --only-frozen ${brief#"$ROOT"/} || echo FROZEN-RED" >&2
   fi
+  filing_rate_advisory "$id"
 
   # ------------------------------------------------------------------ lint
   # The third measured turn. A finding is reported with the row STILL WRITTEN

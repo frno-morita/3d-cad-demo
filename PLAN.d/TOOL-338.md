@@ -1,4 +1,4 @@
-### TOOL-338 -- Filing-rate tripwire: when >N rows are filed from evaluation passes in one day without an intervening product commit, task.sh file prints a one-line advisory naming the count (35 rows vs 1 commit on 2026-08-16 was only visible because a panel counted by hand; advisory, never a gate)
+### TOOL-338 -- Filing-rate tripwire: when >N rows are filed from evaluation passes in one day without an intervening product commit, task.sh file prints a one-line advisory naming the count (35 rows vs 1 commit on 2026-08-16 was only visible because a panel counted by hand; advisory, never a gate) … done 2026-08-16
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the Delivery & board integrity seat of the 2026-08-16 General evaluation panel.
