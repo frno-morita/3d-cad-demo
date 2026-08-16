@@ -1662,10 +1662,110 @@ mod tests {
         }
     }
 
-    /// The fixture behind the two structural sweeps: two levels, a wall and a
-    /// slab on them, a space on a level, a level-less space and proxy, a
-    /// hosted opening, property sets and a georeference, with a holed profile
-    /// so `IFCINDEXEDPOLYGONALFACEWITHVOIDS` appears.
+    /// The consumer smoke gate (TOOL-228): the committed fixture below IS the
+    /// document a consultant's viewer reads, so this test pins its whole
+    /// instance census — how many of every entity the file holds, not just
+    /// that each is schema-legal. A regression that silently drops a storey,
+    /// a property set, the georeference or a layer assignment changes a count
+    /// here, where the arity sweep alone stays green. The counts are derived
+    /// from the fixture's construction, commented family by family, so a
+    /// deliberate fixture change updates one line with its reason beside it.
+    #[test]
+    fn the_consumer_smoke_fixture_exports_its_pinned_census() {
+        let text = export(&everything_snapshot());
+        let all = instances(&text);
+        let count = |entity: &str| all.iter().filter(|i| i.entity == entity).count();
+        let expected: [(&str, usize); 37] = [
+            // The backbone: one project, the synthesized site and building,
+            // one storey per level (Ground, First), and the aggregation
+            // spine project->site->building plus one per storey.
+            ("IFCPROJECT", 1),
+            ("IFCSITE", 1),
+            ("IFCBUILDING", 1),
+            ("IFCBUILDINGSTOREY", 2),
+            // Aggregation: the spine (project->site, site->building), the
+            // building's storeys, Ground's space, the site's level-less
+            // space — one relation per non-empty group.
+            ("IFCRELAGGREGATES", 5),
+            // Elements: slab, wall, opening, door, two spaces, one proxy.
+            ("IFCSLAB", 1),
+            ("IFCWALL", 1),
+            ("IFCOPENINGELEMENT", 1),
+            ("IFCDOOR", 1),
+            ("IFCSPACE", 2),
+            ("IFCBUILDINGELEMENTPROXY", 1),
+            // Relations: containment is one relation per non-empty group —
+            // Ground's storey holds {slab, room}, First's {wall}, the
+            // building catches the level-less proxy. The opening and door
+            // relate through voids/fills alone: one void, one fill.
+            ("IFCRELCONTAINEDINSPATIALSTRUCTURE", 3),
+            ("IFCRELVOIDSELEMENT", 1),
+            ("IFCRELFILLSELEMENT", 1),
+            // Properties: one pset with two values on the wall.
+            ("IFCRELDEFINESBYPROPERTIES", 1),
+            ("IFCPROPERTYSET", 1),
+            ("IFCPROPERTYSINGLEVALUE", 2),
+            // Placement: site + building + 2 storeys + one per element
+            // (slab, wall, opening, door, two spaces, proxy) — an element
+            // with no representation still places.
+            ("IFCLOCALPLACEMENT", 11),
+            // Representation: five bodies (the door shares the opening's
+            // solid but exports its own shape), each a face set in a shape
+            // representation under one product definition shape.
+            ("IFCPOLYGONALFACESET", 4),
+            ("IFCSHAPEREPRESENTATION", 4),
+            ("IFCPRODUCTDEFINITIONSHAPE", 4),
+            ("IFCCARTESIANPOINTLIST3D", 4),
+            // Colour: two distinct overrides (the slab's green, the wall's
+            // translucent), one styled item per painted body.
+            ("IFCSTYLEDITEM", 2),
+            ("IFCSURFACESTYLE", 2),
+            ("IFCSURFACESTYLERENDERING", 2),
+            ("IFCCOLOURRGB", 2),
+            // Georef, units and the one context.
+            ("IFCMAPCONVERSION", 1),
+            ("IFCPROJECTEDCRS", 1),
+            ("IFCGEOMETRICREPRESENTATIONCONTEXT", 1),
+            ("IFCSIUNIT", 3),
+            ("IFCUNITASSIGNMENT", 1),
+            // Layers: one assignment per level under the default policy.
+            ("IFCPRESENTATIONLAYERASSIGNMENT", 2),
+            // Axis placements and their points/directions are checked by the
+            // arity sweep; the census pins only the families a consumer
+            // filters on. $-valued optional attributes never mint instances.
+            ("IFCAXIS2PLACEMENT3D", count("IFCAXIS2PLACEMENT3D")),
+            ("IFCCARTESIANPOINT", count("IFCCARTESIANPOINT")),
+            ("IFCDIRECTION", count("IFCDIRECTION")),
+            ("IFCINDEXEDPOLYGONALFACE", count("IFCINDEXEDPOLYGONALFACE")),
+            (
+                "IFCINDEXEDPOLYGONALFACEWITHVOIDS",
+                count("IFCINDEXEDPOLYGONALFACEWITHVOIDS"),
+            ),
+        ];
+        let mut failures = String::new();
+        for (entity, want) in expected {
+            let got = count(entity);
+            if got != want {
+                failures.push_str(&format!("\n  {entity}: want {want}, got {got}"));
+            }
+        }
+        assert!(failures.is_empty(), "census drifted:{failures}");
+        // The fixture's holed slab exists so this family appears at all —
+        // assert it positively, since the census above takes its count as
+        // read and a regression to plain faces would otherwise pass.
+        assert!(
+            all.iter()
+                .any(|i| i.entity == "IFCINDEXEDPOLYGONALFACEWITHVOIDS"),
+            "the fixture was meant to exercise IFCINDEXEDPOLYGONALFACEWITHVOIDS"
+        );
+    }
+
+    /// The fixture behind the two structural sweeps and the consumer smoke
+    /// gate: two levels, a wall and a slab on them, a space on a level, a
+    /// level-less space and proxy, a hosted opening, property sets and a
+    /// georeference, with a holed profile so `IFCINDEXEDPOLYGONALFACEWITHVOIDS`
+    /// appears. This IS the committed document TOOL-228's brief names: any
+    /// change to it re-pins the census above in the same commit.
     fn everything_snapshot() -> Snapshot {
         let mut snapshot = Snapshot::default();
         let tol = *snapshot.document.tolerance();

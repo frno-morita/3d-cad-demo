@@ -323,6 +323,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D92 | **`cp` aliases to Copy; CPlane takes `cpl`** — the AutoCAD/Rhino muscle-memory reflex wins because it is the architect-standard one | User decision 2026-08-15, answering IDEA-251's `decide` during the solstice ideas pass; asked as "which does TOOL-212 register" and answered "whichever is best understood by architects" — Copy is the command an architect's hands type as `cp` from two decades of AutoCAD/Rhino, CPlane is a Phase-5 tool with no taught reflex yet, so `cp`->Copy and CPlane moves to `cpl`. D12: irreversible once taught — the loser's users would have summoned the wrong tool forever, which is exactly why it was a `decide` row and not a silent pick. TOOL-212's brief records it; the alias table registers it. |
 | D93 | **`e` aliases to Delete** — the Rhino/ACAD erase reflex is registered; the Delete command's name and the Delete-key route (`AppShell.svelte:112`) are untouched | User decision 2026-08-15, answering IDEA-252's `decide` during the solstice ideas pass. Exact-match-wins keeps both doors (`registry.rs`'s resolution order: exact name -> exact alias -> prefix), so `delete` still resolves by name and `erase` by prefix; nothing is renamed. D12: irreversible once taught — TOOL-212's table ships with the most-typed erase reflex in CAD rather than reserving `e` for a command no roadmap row names. TOOL-212's brief records it; the alias table registers it. |
 | D94 | **The chrome's terrain-import report crosses as the completed command's prompt message (`state.svelte.ts`'s `#settleTerrainNotice` reads `PromptState` when the armed `ImportTerrain` ends `Idle`), not as a `TerrainSummary` returned through the command flow — `TerrainSummary` stays `importDem`'s record, for a caller that never asks a question** | Taken by `TOOL-161` 2026-08-15, against its brief's literal reading ("the `TerrainSummary` the command path cannot show is surfaced in the file notice"). **The summary is `importDem`'s whole shape**: it crosses as the return value of the one-call door that takes no window, no datum and no base — every question the command asks is already answered with a default. The menu route the brief exists to wire submits the *command* so the user answers those prompts; piping a summary back through the command flow would either interleave the record with the prompt stream (a new seam in `commands.rs`, which the row does not own) or submit `importDem` instead and delete the very prompting the brief says to keep ("the user answers the window prompt exactly as if they had typed the command"). The sentence the command ends with (`terrain_report`) already carries every fact the notice owes — the datum decision said out loud, the fill, the base, the CRS declaration — and it crosses in `PromptState.message`, the channel the command line already renders; the file notice mirrors it from there. **The trigger is narrow on purpose**: a command ending `Idle` *with a message* is `ImportTerrain`'s shape alone today (`Command::perform`'s contract is that `Some(sentence)` lands in the prompt; every other command ends `Idle` with none), and the armed flag is spent on any ending, so an Escape — no message, nothing imported — shows nothing, which is the truth. **D12 — the room left**: a caller that wants the record without prompts calls `importDem`, whose `TerrainSummary` is untouched and un-mirrored; a typed `ImportTerrain` arms no notice and reports in the command line only. |
+| D95 | **Aurora's named IFC4 Reference View consumer is BIMvision** — the free, RV-focused Windows viewer; this is the "real consumer" the `ifc.rs` header's no-IFC2x3-until-named precedent (`crate/src/persist/export/ifc.rs` module docs, "no IFC2x3 … built only when a real consumer is named") was waiting for | User decision 2026-08-16, answering TOOL-228's brief ("the first run names which downstream viewer the user reads with", from the 2026-08-14 eval panel's usability seat). Chosen over Solibri (the model-checking class — stronger QA story, but commercial, and not what the user reads with) and BlenderBIM/web-ifc (closest to Aurora's own browser-hosted direction, but not the traditional consultant viewer). What it obligates, stated so it is not re-litigated: the consumer smoke fixture (TOOL-228's pinned census over the committed document) is the *structural* half of "a consultant's viewer accepts it" — the *visual* half, an actual open-and-read of the emitted `.ifc` in BIMvision, is user-side verification and not CI-gateable (D22 admits no viewer dependency). If an IFC2x3 fallback is ever requested, this row's named consumer is the evidence the request is measured against. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -3519,6 +3520,36 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       two-boundary re-price test reproducing the old arithmetic inline.
       Suite: 1899 lib tests pass, 2 ignored; all four `check:core` legs
       green.
+
+- [x] `TOOL-228` — the IFC consumer smoke fixture, gated: the committed
+      document (two levels, a holed slab, a wall with a property set, a
+      hosted opening filled by a door, two spaces, a level-less proxy, and
+      a georeference) exports to `.ifc` and the test pins its whole
+      instance census, so a consultant-viewer-accepts-it is a gate rather
+      than anecdote. **Done 2026-08-16**
+      (`electrojet.20260816-060925-d56`). The `everything_snapshot()`
+      fixture behind the two structural sweeps IS the committed document
+      the brief names — its header now says so, and any change to it
+      re-pins the census in the same commit. The new test
+      (`the_consumer_smoke_fixture_exports_its_pinned_census`) asserts
+      the per-entity instance counts the arity sweep alone cannot: the
+      sweeps prove every instance is schema-legal and every reference
+      resolves, but nothing caught a regression that silently drops a
+      storey, the property set, the map conversion or a layer assignment
+      — each now moves a pinned count, derived from the fixture's
+      construction and commented family by family (aggregation groups,
+      per-storey containment, placement-per-element, one shape per
+      body, one style per distinct colour, one layer per level). A
+      positive `IFCINDEXEDPOLYGONALFACEWITHVOIDS` assertion guards the
+      holed-slab family the fixture exists to exercise, since the census
+      takes that count as read. The named consumer the brief owed —
+      the no-IFC2x3-until-named precedent's "first run" (the module
+      header of `crate/src/persist/export/ifc.rs`) — is recorded as
+      **D95**: BIMvision, user-chosen 2026-08-16; the
+      visual open-and-read half of acceptance is user-side verification,
+      not a CI gate (D22 admits no viewer dependency). Suite: 1959 lib
+      tests pass, 2 ignored; all four `check:core` legs green.
+
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
