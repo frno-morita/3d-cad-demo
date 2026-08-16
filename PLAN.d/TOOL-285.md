@@ -5,8 +5,10 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `crate/src/command/tools/mint.rs#every_minting_command_declares_all_three_options`
-(TOOL-227) sweeps five hand-listed `spec()`s for the shared three options.
+**The evidence.** mint.rs's `every_minting_command_declares_all_three_options`
+(TOOL-227; deleted by this row — its sweep now lives in
+`crate/tests/registry_reachability.rs#every_element_options_declare_consumer_is_discovered_by_the_scan`)
+sweeps five hand-listed `spec()`s for the shared three options.
 TOOL-283 considered widening it registry-wide and measured why it cannot,
 from inside the row: the only exhaustive list of tools is `command_registry`
 in `crate-wasm/src/wasm_api/commands.rs#command_registry`, which is

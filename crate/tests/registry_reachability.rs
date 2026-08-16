@@ -2399,3 +2399,193 @@ fn the_alias_gate_bites_on_a_stolen_prefix() {
     // new ambiguous prefix — which is precisely why the alias is attached.
     assert_eq!(resolves_to(&registry, "l").as_deref(), Some("Line"));
 }
+
+// ===========================================================================
+// `TOOL-285` — every `ElementOptions::declare` call site, swept, so the
+// shared three can never be spelled away
+//
+// `ElementOptions::declare` puts `Class`, `Level` and `Name` on a spec once,
+// so a spec *built through it* declares all three by construction — there is
+// no option list to read and no spelling to drift. What can drift is the
+// *set of consumers*: a minting command whose `spec()` skips the wrapper is
+// a mint the user cannot give a class, a level or a name to, on a green
+// board, because the omission is a missing call, which no compiler has an
+// opinion about.
+//
+// Until this row that property lived in `mint.rs`'s
+// `every_minting_command_declares_all_three_options`, which swept five
+// hand-listed `spec()`s — and `TOOL-227` had already updated four per-tool
+// spec lists by hand once when `Name=` joined. The exhaustive list exists
+// only in `command_registry`, which is wasm32-gated (D40: no host test
+// links it), so this gate takes this file's established shape instead
+// (`TOOL-18`'s, and every section above): the call sites are discovered by
+// reading the sources, and there is no list anywhere to go stale. A sixth
+// `declare` consumer lands with no edit here, and a seventh shared option
+// is `declare`'s own edit, not this gate's.
+//
+// The scan is *by block*: `tool_specs`'s `spec_in_impl` (TOOL-282) already
+// proves every registered tool's literal readable inside its own `impl Tool
+// for X` block, so an unreadable one fails there naming the tool — never
+// here vacuously. What this section adds is only which of those literals the
+// file wraps: the four consumers today, discovered as
+// `ElementOptions::declare(` occurrences outside `#[cfg(test)]` regions and
+// comments, each one required to sit in the same file as at least one spec
+// literal.
+//
+// # Which way each judgement fails
+//
+// | Case | Read as | If the reading is wrong |
+// | --- | --- | --- |
+// | a call site inside `#[cfg(test)]` | a fixture, skipped | a real consumer is excused — so the same exclusion `TOOL-50` measures against `runner.rs` is reused, not re-invented |
+// | a call site in a comment | prose, skipped | the consumer reports no literal: red, not green |
+// | one literal of a two-literal file unwrapped | wrapped, by the file's other | both two-literal files today wrap both or neither — the day that stops being true the sweep needs per-literal attribution, not a quiet pass |
+//
+// What this does not do: it never parses `.option(...)` chains (per-tool
+// options are each tool's own test), it never enumerates `command_registry`
+// (wasm32-gated, deliberately — D40), and it never compiles, links or
+// executes a spec.
+// ===========================================================================
+
+/// Every file under `command/tools/` holding at least one
+/// `ElementOptions::declare(` call outside `#[cfg(test)]` regions and
+/// comments, and every file holding a `CommandSpec::new("...")` literal.
+/// Pure, so the scan's failure directions are provoked on fixtures below.
+fn declare_consumer_files(sources: &[(String, String)]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut consumers = BTreeSet::new();
+    let mut literals = BTreeSet::new();
+
+    for (file, source) in sources {
+        let in_test = test_region_lines(source);
+        for (index, line) in source.lines().enumerate() {
+            if in_test[index] {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+                continue;
+            }
+            if trimmed.contains("ElementOptions::declare(") {
+                consumers.insert(file.clone());
+            }
+            if trimmed.contains("CommandSpec::new(\"") {
+                literals.insert(file.clone());
+            }
+        }
+    }
+
+    (consumers, literals)
+}
+
+#[test]
+fn every_element_options_declare_consumer_is_discovered_by_the_scan() {
+    let sources = tool_sources();
+    let (consumers, literals) = declare_consumer_files(&sources);
+
+    // Every consumer must sit in a file whose spec literals the alias gate
+    // already reads — a `declare(` in a file with no literal is the call
+    // decorating nothing, which is red, not an excuse.
+    let bare: Vec<&String> = consumers.difference(&literals).collect();
+    assert!(
+        bare.is_empty(),
+        "`ElementOptions::declare(` appears in {bare:?}, which hold no \
+         `CommandSpec::new(\"...\")` literal `spec_in_impl` can read. The \
+         shared three are being declared onto nothing the registry ever \
+         sees — either the literal moved, or the scan stopped matching."
+    );
+
+    // Anti-vacuity, aimed at the scan rather than the tree: the four
+    // consumers are known by name — `declare(` is a distinctive enough call
+    // that a scanner matching none of them has stopped reading, and that
+    // must fail *here*, loudly, rather than pass a vacuous sweep. This is a
+    // subset assertion for `KNOWN_TOOLS`'s reason: a fifth consumer landing
+    // correctly must not turn the gate red.
+    for known in ["boxes.rs", "extrude_crv.rs", "opening.rs", "wall.rs"] {
+        assert!(
+            consumers.contains(known),
+            "`{known}` holds an `ElementOptions::declare(` call site and the \
+             scan did not find it -- found {consumers:?}. If the consumer \
+             genuinely moved, update this floor; otherwise the scan has \
+             stopped matching and the sweep passes vacuously."
+        );
+    }
+}
+
+#[test]
+fn the_declare_scan_reads_call_sites_and_not_prose() {
+    let sources = vec![
+        (
+            "wall.rs".to_owned(),
+            "    fn spec() -> CommandSpec {\n\
+             \x20       ElementOptions::declare(CommandSpec::new(\"Wall\"))\n\
+             \x20   }"
+                .to_owned(),
+        ),
+        (
+            "line.rs".to_owned(),
+            "        CommandSpec::new(\"Line\")".to_owned(),
+        ),
+        (
+            "mod.rs".to_owned(),
+            "//! ElementOptions::declare(CommandSpec::new(\"Ghost\")) is the shape.\n\
+             // ElementOptions::declare( and CommandSpec::new(\"Phantom\")"
+                .to_owned(),
+        ),
+        (
+            "runner.rs".to_owned(),
+            "#[cfg(test)]\nmod tests {\n\
+             \x20   fn spec() -> CommandSpec {\n\
+             \x20       ElementOptions::declare(CommandSpec::new(\"Instant\"))\n\
+             \x20   }\n\
+             }"
+            .to_owned(),
+        ),
+    ];
+    let (consumers, literals) = declare_consumer_files(&sources);
+
+    // `wall.rs` is a consumer with a literal; `line.rs` a literal with no
+    // consumer. `mod.rs`'s prose mentions both tokens and is neither;
+    // `runner.rs`'s fixture is inside `#[cfg(test)]` and is neither — the
+    // measured exclusion, reused rather than re-invented.
+    assert_eq!(consumers, BTreeSet::from(["wall.rs".to_owned()]));
+    assert_eq!(
+        literals,
+        BTreeSet::from(["line.rs".to_owned(), "wall.rs".to_owned()])
+    );
+}
+
+#[test]
+fn the_declare_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
+    // A fixture proves the comparison works; it does not prove the gate is
+    // pointed at the tree. Delete one real consumer in memory and require
+    // the floor to report it; nothing is written to disk.
+    let sources = tool_sources();
+    let edited: Vec<(String, String)> = sources
+        .iter()
+        .map(|(name, text)| {
+            if name == "wall.rs" {
+                (
+                    name.clone(),
+                    text.replace(
+                        "ElementOptions::declare(CommandSpec::new(\"Wall\"))",
+                        "CommandSpec::new(\"Wall\")",
+                    ),
+                )
+            } else {
+                (name.clone(), text.clone())
+            }
+        })
+        .collect();
+    let (consumers, _) = declare_consumer_files(&edited);
+    assert!(
+        !consumers.contains("wall.rs"),
+        "deleting wall.rs's call site left it in the consumer set: {consumers:?}"
+    );
+
+    // ...and the unmutated tree found it, so the mutation measured the scan
+    // and not a pre-existing absence.
+    let (consumers, _) = declare_consumer_files(&sources);
+    assert!(
+        consumers.contains("wall.rs"),
+        "wall.rs's call site was not found in the real tree: {consumers:?}"
+    );
+}

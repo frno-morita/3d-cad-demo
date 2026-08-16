@@ -3661,6 +3661,27 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       2145 tests pass, 2 ignored; all four `check:core` legs green;
       `svelte-check` clean.
 
+ - [x] `TOOL-285` — registry-wide `ElementOptions::declare` sweep. **Done
+      2026-08-16** (`pulsar.20260816-072010-937`). `mint.rs`'s
+      `every_minting_command_declares_all_three_options` hand-listed five
+      `spec()`s — the list TOOL-227 already had to update by hand once —
+      and is deleted; the property now lives in a `TOOL-285` section of
+      `registry_reachability.rs` beside `TOOL-50`'s half, in the file's
+      established shape: `declare_consumer_files` discovers every
+      `ElementOptions::declare(` call site under `command/tools/` by
+      source scan (comments and `test_region_lines`'s measured
+      `#[cfg(test)]` exclusion reused, not re-invented), requires each to
+      sit in a file whose spec literals `spec_in_impl` (TOOL-282) already
+      proves readable, and pins the four known consumers
+      (`boxes/extrude_crv/opening/wall`) as a subset floor so a scanner
+      that stops matching fails red, not vacuous. `declare` puts the
+      shared three on a spec once, so a discovered call site *is* the
+      declaration — no option list is parsed anywhere, and a sixth
+      consumer lands with no edit to the gate. The `done` citations leg
+      caught the brief's own anchor naming the deleted mint.rs test; the
+      citation now names the test's new home. Suite: 1987 lib tests
+      pass, 2 ignored; all four `check:core` legs green.
+
  - [x] `TOOL-277` — the `Trim`/`Extend` pair for drawn curves: click a
       curve near the end to keep, click the boundary — or Enter for the
       implied nearest-crossing one. **Done 2026-08-16**

@@ -1062,7 +1062,6 @@ pub(super) fn base_elevation(footprint: &[DVec3], height: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Tool;
     use super::*;
     use crate::command::history::Snapshot;
     use crate::kernel::tol::Tolerance;
@@ -1494,30 +1493,6 @@ mod tests {
         // Whitespace-only is the bare instruction, not a name of spaces.
         options.set("Name", Some("   "));
         assert_eq!(options.resolve_name(), None);
-    }
-
-    /// The declaration itself is the claim, swept across every minting
-    /// command: `declare` puts the three options on each spec once, so no
-    /// tool can spell one away — and the four `spec()` lists are asserted
-    /// here rather than trusted, because those lists are the reachability
-    /// surface the session resolves `Name=` against.
-    #[test]
-    fn every_minting_command_declares_all_three_options() {
-        let specs: [(&str, CommandSpec); 5] = [
-            ("Box", super::super::BoxTool::spec()),
-            ("ExtrudeCrv", super::super::ExtrudeCrv::spec()),
-            ("Wall", super::super::WallTool::spec()),
-            ("Door", <super::super::Door as Tool>::spec()),
-            ("Window", <super::super::Window as Tool>::spec()),
-        ];
-        for (key, spec) in specs {
-            for option in ["Class", "Level", "Name"] {
-                assert!(
-                    spec.options().iter().any(|o| o == option),
-                    "{key} does not declare {option}"
-                );
-            }
-        }
     }
 
     /// A tool that mints through a second capture forwards `Class=` and
