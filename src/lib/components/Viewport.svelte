@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { Popover } from "bits-ui";
 
   import { aurora } from "$lib/aurora/state.svelte";
 
@@ -568,13 +569,51 @@
     The gesture list is the one thing here that has to stay true: since `2.12` a
     left-drag on empty space selects instead of orbiting (D60), and a hint that
     still said "drag orbit" would teach the one gesture that changed.
+
+    The `units=` readout beside it (`TOOL-331`, IDEA-278 settled the placement):
+    the document's display unit as a persistent cue, complementing the legend's
+    *grid* scale rather than duplicating it — one answers "how big is a square",
+    the other "what unit does this file present". The readout is the picker's
+    trigger: click opens the six abbreviations, one click sets one, through
+    `aurora.setDisplayUnit`, which drives the core's own `Units` command so
+    undo and the panel mirrors behave exactly as for the typed command. It is
+    deliberately NOT pointer-events-none — the legend never needed a click, and
+    this one is the whole point.
   -->
   {#if aurora.status === "ready"}
     <div
       class="text-muted-foreground/70 pointer-events-none absolute bottom-2 left-3 font-mono text-[11px]"
     >
       Z-up · grid 1 m / 10 m · click picks · shift+click adds · ctrl+click removes · drag
-      selects · right drag orbits · shift+drag pans · wheel zoom{#if aurora.selectionCount > 1}
+      selects · right drag orbits · shift+drag pans · wheel zoom · <Popover.Root>
+        <Popover.Trigger
+          title="Display unit — click to change (the Units command)"
+          class="text-foreground/80 hover:text-foreground pointer-events-auto cursor-pointer underline decoration-dotted underline-offset-2"
+          >units={aurora.displayUnit}</Popover.Trigger
+        >
+        <Popover.Portal>
+          <Popover.Content
+            side="top"
+            align="start"
+            sideOffset={4}
+            class="border-border bg-popover text-popover-foreground z-50 rounded-md border p-1 shadow-md"
+          >
+            <div class="flex flex-col">
+              {#each aurora.displayUnits as unit (unit)}
+                <Popover.Close
+                  onclick={() => aurora.setDisplayUnit(unit)}
+                  class="hover:bg-accent hover:text-accent-foreground rounded px-3 py-1 text-left font-mono text-[11px] {unit ===
+                  aurora.displayUnit
+                    ? 'text-foreground font-semibold'
+                    : 'text-muted-foreground'}"
+                >
+                  {unit}
+                </Popover.Close>
+              {/each}
+            </div>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>{#if aurora.selectionCount > 1}
         · <span class="text-foreground">{aurora.selectionCount} selected</span>
       {/if}
     </div>

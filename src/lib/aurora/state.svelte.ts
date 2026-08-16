@@ -1299,6 +1299,37 @@ export class AuroraState {
    */
   displayUnit = $state("m");
   displayUnitScale = $state(1);
+
+  /**
+   * The display-unit choices a picker may offer (`TOOL-331`): the
+   * abbreviations of the core's `Unit::ALL`, in its order.
+   *
+   * A mirror of the same registry the `Units` prompt reads, restated here
+   * because the core does not export it — the prompt's keyword list is the
+   * proof the two spellings are one vocabulary (`1.6`). If the core adds a
+   * unit, this list is stale in the safe direction: the readout still shows
+   * the new abbreviation (`displayUnit` is the document's own), and the
+   * picker offers one choice fewer until it is updated.
+   */
+  readonly displayUnits: readonly string[] = ["mm", "cm", "m", "km", "in", "ft"];
+
+  /**
+   * Set the display unit, as the viewport picker's click (`TOOL-331`).
+   *
+   * Two submissions through the ordinary door: `Units` opens the core's own
+   * command and the abbreviation answers its keyword prompt. Never a direct
+   * document poke — the command path is the one that pushes the history entry
+   * undo restores (`apply_display_unit`), skips the push when the unit is
+   * already current, and runs `#afterModelChange`, whose `refreshDisplayUnit`
+   * re-reads the mirrors above. A picker that wrote the document itself would
+   * redo all three, second.
+   */
+  setDisplayUnit(unit: string): void {
+    if (unit === this.displayUnit) return;
+    this.commandInput("Units");
+    this.commandInput(unit);
+  }
+
   /** What the open document is called: the last name opened or saved. */
   fileName = $state(DEFAULT_FILE_NAME);
   /**

@@ -1,0 +1,5 @@
+owner: fjord.20260816-122944-1d7
+finished: 2026-08-16T14:15:38Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations-leg red is in 12 PLAN.d briefs (TOOL-292/304/315/317-325) this claim does not own -- the TOOL-256/IDEA-256 class of D24-frozen line-number citations, red on landed work by construction; my six touched files are clean (typecheck 0 errors, check:core four legs green, ideas lint 0 findings). Owning fix is the available TOOL-256 row, not this chrome task.
