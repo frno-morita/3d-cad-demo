@@ -305,6 +305,31 @@ impl ElementOptions {
         }
     }
 
+    /// The value `set` recorded for `key`, or `None` when the key was never
+    /// set or was set bare — the inverse of [`ElementOptions::set`] for a
+    /// caller that has already resolved an option to the value it wants a
+    /// *second* capture to carry. `OpeningTool` (TOOL-280) passes the
+    /// opening's resolved level to the filling mint this way: the pair sits
+    /// at one elevation, so one resolution answers for both, and re-resolving
+    /// the name against the document would only re-read what the first mint
+    /// already asked. Only the three shared keys answer; a key this type
+    /// does not own reads as unset, exactly as `set` ignored it.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let field = if key.eq_ignore_ascii_case(Self::CLASS) {
+            &self.class
+        } else if key.eq_ignore_ascii_case(Self::LEVEL) {
+            &self.level
+        } else if key.eq_ignore_ascii_case(Self::NAME) {
+            &self.name
+        } else {
+            return None;
+        };
+        match field {
+            Override::Named(typed) => Some(typed.as_str()),
+            Override::Unset | Override::Cleared => None,
+        }
+    }
+
     /// The class the user asked for, or `None` to let [`classify`] answer.
     ///
     /// # Errors

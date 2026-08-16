@@ -3383,6 +3383,32 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       now supports. Suite: 2089 tests pass, 2 ignored; all four `check:core`
       legs green.
 
+- [x] `TOOL-280` — Opening tool mints the filling element: a `Door`/`Window`
+      run mints the void **and** the door/window filling it, so a drawn door
+      exports `IfcDoor`+`IFCRELFILLSELEMENT`, not only the hole. **Done
+      2026-08-16** (`ionosphere.20260816-070428-3c0`). The wiring TOOL-216's
+      entry names above: after the opening's own mint commits, the tool
+      drives the *same* footprint/sweep through `mint_extrusion` a second
+      time with the class forced to the kind's keyword
+      (`OpeningKind::class_keyword` — `Door` → `ElementClass::Door`,
+      `Window` → `ElementClass::Window`), so `fill_opening` seats the filling
+      onto the void's solid, puts it on the opening's level and links the
+      `Fills` edge — the host is cut exactly once, by the first mint alone,
+      and one run stays one undo record. The filling's level is carried from
+      the opening's one resolution through a new `ElementOptions::get`
+      (mint.rs; the inverse of `set`, so the pair cannot land on two
+      storeys). The sizing question the brief left at claim is settled: a
+      typed `Class=` governs the *opening's* override alone — the filling's
+      class is the kind's, never the user's — and the second mint's
+      `NoHost`/`ManyHosts` refusal is logged with `log::warn` while the run
+      still reports the opening standing (the hole is real whether or not
+      what closes it could be named; `fill_opening`'s own `undo_mint` is the
+      mechanism, the tool's catch the reporting). The done-condition pins
+      through an ifc.rs test driving the real `Wall`+`Door` *tools* — not a
+      hand-built document — showing `IFCDOOR` + `IFCRELFILLSELEMENT` beside
+      the opening's `IFCRELVOIDSELEMENT`. Suite: 2148 tests pass, 2 ignored;
+      all four `check:core` legs green.
+
 - [x] `TOOL-261` — BigTIFF (43-magic) support in `read_geotiff`, so
       county-scale Lantmäteriet exports past 4 GB read. **Done 2026-08-15**
       (`solstice2.20260815-160326-de7`). The row's premise — that the pinned

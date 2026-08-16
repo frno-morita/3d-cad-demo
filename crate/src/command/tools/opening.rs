@@ -1,5 +1,6 @@
 //! `Door` and `Window` — a hosted **opening** in a picked wall, honestly
-//! scoped. Task `TOOL-215`.
+//! scoped. Task `TOOL-215`; the filling half the run mints beside the
+//! opening is task `TOOL-280`.
 //!
 //! Until this row the only route to an opening was `Box Class=Opening` drawn
 //! inside a wall, hoping [`choose_host`](super::mint)'s witness-point probe
@@ -18,12 +19,12 @@
 //! two differ **only in their default `Width=`/`Height=`** (a 915 × 2040 mm
 //! passage door; a 1200 × 1200 mm window, both read from every BIM seat's
 //! schedules), so the kind is a constructor parameter, never state a run
-//! could disagree with. What a run mints is an **`Opening`** either way —
-//! the IFC export already emits `IfcOpeningElement` + `IFCRELVOIDSELEMENT`
-//! for one (`ifc.rs`, verified in the brief) — and the scheduled `IfcDoor` /
-//! `IfcWindow` *filling* the opening via `IfcRelFillsElement` is TOOL-216's
-//! row, which needs `ElementClass` variants and `RelationKind::Fills` this
-//! row deliberately does not add.
+//! could disagree with. What a run mints is the pair the command names: the
+//! **`Opening`** either way — the IFC export already emits
+//! `IfcOpeningElement` + `IFCRELVOIDSELEMENT` for one (`ifc.rs`, verified in
+//! the brief) — and, since TOOL-280, the scheduled `IfcDoor` / `IfcWindow`
+//! **filling** it via `IfcRelFillsElement`, through TOOL-216's `fill_opening`
+//! path the second mint below drives.
 //!
 //! # The four answers, and why each arrives the way it does
 //!
@@ -112,16 +113,43 @@
 //! Every refusal (`NoHost`, `ManyHosts`, `Subtract`) arrives as the mint's
 //! own sentence and mints nothing.
 //!
-//! Undo is the runner's, not this file's: one run mints one opening and cuts
-//! one host, reported as one [`Effect::Model`], so the whole act is one undo
-//! record — including the host's replaced solid, which the `Snapshot` clone
-//! restores whole.
+//! # The filling mint (TOOL-280)
+//!
+//! The opening's own mint committed, the same footprint and sweep go through
+//! [`mint_extrusion`] a **second** time, the class forced to the kind's
+//! filling class (`Door` → `ElementClass::Door`, `Window` →
+//! `ElementClass::Window`) and the level carried over from the opening's
+//! resolution (through [`ElementOptions::get`], so the pair sits at one
+//! elevation and one resolution answers for both). The second mint's
+//! `fill_opening` branch then finds the fresh opening by the void-cover
+//! probe, swaps the filling's swept block for the **void's own solid**, puts
+//! the filling on the opening's level, and links the `Fills` edge — the host
+//! is cut exactly once, by the first mint alone, because the second mint's
+//! prism *is* the opening and `fill_opening` seats it into the hole rather
+//! than subtracting anything. A typed `Class=` governs the *opening's*
+//! override alone (today's rule: it declines the forced `Opening`); the
+//! filling's class keyword is the kind's, never the user's — a `Door` run
+//! never mints a window.
+//!
+//! **The second mint's refusal leaves the hosted opening standing.** A
+//! `NoHost`/`ManyHosts` from `fill_opening`'s probe means the hole is real
+//! but what closes it could not be named — the refusal is logged
+//! (`log::warn`, the one channel a commit has that does not misreport the
+//! run) and the run still reports the opening. The hole is the thing the
+//! user drew; the filling is its honest extra, and `fill_opening`'s own note
+//! states the shape: a refused fill is one opening minted, not a failed run
+//! with nothing.
+//!
+//! Undo is the runner's, not this file's: one run mints one opening, cuts
+//! one host and seats one filling, reported as one [`Effect::Model`], so the
+//! whole act is one undo record — including the host's replaced solid, which
+//! the `Snapshot` clone restores whole.
 //!
 //! # What is deliberately not here
 //!
 //! - **No new `ElementClass` variants.** `Door`/`Window` *classes* are
-//!   TOOL-216's, with `RelationKind::Fills`; this row mints openings, and
-//!   the brief says so in its title.
+//!   TOOL-216's, with `RelationKind::Fills`; this file's first row minted
+//!   openings alone, and TOOL-280 wires the filling mint to them.
 //! - **No symbolic 2D representation** (swing arcs in DXF sections): a
 //!   consequence of TOOL-216 plus the section work, folded there.
 //! - **No sill offset.** The window sits at the click's height — the
@@ -174,6 +202,21 @@ impl OpeningKind {
         match self {
             Self::Door => "door",
             Self::Window => "window",
+        }
+    }
+
+    /// The `Class=` keyword the filling mint takes — the spelling
+    /// [`class_keyword`](super::mint::class_keyword) emits for the kind's
+    /// filling class, which is `ElementClass::Door` for `Door` and
+    /// `ElementClass::Window` for `Window`. The keyword for the second mint
+    /// is the kind's, never a typed `Class=`'s: the user's own override
+    /// governs the *opening's* class alone (a `Class=` of their own declines
+    /// the forced `Opening`), and the filling is always the class the command
+    /// is named — a `Door` run never mints a window.
+    const fn class_keyword(self) -> &'static str {
+        match self {
+            Self::Door => "Door",
+            Self::Window => "Window",
         }
     }
 }
@@ -618,6 +661,22 @@ impl OpeningTool {
         // height, flush with the floor for a door.
         let sweep = (base + height - z) * frame.up_dir.dot(DVec3::Z).signum();
         mint_extrusion(workspace, &footprint, sweep, &options)?;
+        // The filling half (TOOL-280): the same prism driven through the one
+        // mint a second time, its class the kind's — so `fill_opening` swaps
+        // its block for the void's solid and links the `Fills` edge rather
+        // than cutting anything again. Its refusal is logged and the run
+        // still reports the opening: the hole is real whether or not what
+        // closes it could be named, and one run is one undo record either
+        // way — both mints inside the one `Effect::Model`.
+        let mut filling = ElementOptions::default();
+        filling.set(ElementOptions::CLASS, Some(self.kind.class_keyword()));
+        filling.set(ElementOptions::LEVEL, options.get(ElementOptions::LEVEL));
+        if let Err(error) = mint_extrusion(workspace, &footprint, sweep, &filling) {
+            log::warn!(
+                "the {}'s filling mint was refused ({error}); the hosted opening stands",
+                self.kind.noun()
+            );
+        }
         Ok(Effect::Model)
     }
 }
@@ -878,7 +937,7 @@ mod tests {
             ),
             Ok(Effect::Model)
         );
-        assert_eq!(bench.element_count(), 2, "host and opening");
+        assert_eq!(bench.element_count(), 3, "host, opening and door");
         let opening = bench
             .state
             .document
@@ -927,7 +986,7 @@ mod tests {
             Ok(Effect::Model),
             "the projection lands the prism even picked off the axis"
         );
-        assert_eq!(bench.element_count(), 2);
+        assert_eq!(bench.element_count(), 3);
     }
 
     /// A negative along-distance measures from the far end — the schedule's
@@ -946,7 +1005,7 @@ mod tests {
             ),
             Ok(Effect::Model)
         );
-        assert_eq!(bench.element_count(), 2);
+        assert_eq!(bench.element_count(), 3);
     }
 
     /// An along-distance past the end is refused with the axis length
@@ -1136,5 +1195,197 @@ mod tests {
             "no along answer: nothing drawn"
         );
         assert_eq!(bench.element_count(), 1, "the wall alone");
+    }
+
+    // -- TOOL-280: the run mints the filling element beside the opening ----
+
+    /// The done-condition, whole: one `Door` run is three elements — the
+    /// host, the opening (class forced) and the door filling it — with the
+    /// `Fills` edge linked both ways, the door carrying the **void's own
+    /// solid** (not a second block: two solids in the topology serve the
+    /// three elements, the cut host's and the shared void's), the host cut
+    /// exactly once, and the document validating.
+    #[test]
+    fn a_door_run_mints_the_opening_and_the_door_filling_it() {
+        let mut bench = Bench::default();
+        let host = bench.wall();
+        assert_eq!(
+            drive(
+                &mut bench,
+                OpeningKind::Door,
+                DVec3::new(2.5, 0.0, 0.0),
+                AlongAnswer::Typed(2.5),
+            ),
+            Ok(Effect::Model)
+        );
+        assert_eq!(bench.element_count(), 3, "host, opening and door");
+        let opening = bench
+            .state
+            .document
+            .elements()
+            .find(|(_, element)| element.class().is_void())
+            .map(|(id, _)| id)
+            .expect("the opening");
+        let door = bench.state.document.filling_of(opening).expect("filled");
+        let door_element = bench.state.document.element(door).expect("live");
+        assert_eq!(door_element.class(), ElementClass::Door);
+        assert_eq!(bench.state.document.filled_by(door), Some(opening));
+        assert_eq!(bench.state.document.host_of(opening), Some(host));
+        // The door carries the void's own solid — the authored placeholder
+        // TOOL-216 scopes — and its level is the opening's.
+        let opening_element = bench.state.document.element(opening).expect("live");
+        assert_eq!(door_element.solid(), opening_element.solid());
+        assert_eq!(door_element.level(), opening_element.level());
+        // Two solids in the topology, not three: the cut host and the void
+        // the opening and door share — the door's swept block is gone (the
+        // mark-and-sweep rule `fill_opening` applies to its own mint's
+        // solid), the host's pre-cut solid went with the cut, and no second
+        // subtraction ran. The same count the mint's own TOOL-216 test pins.
+        assert_eq!(bench.state.topology.solids().len(), 2);
+        assert_eq!(bench.state.document.validate(), Vec::new());
+    }
+
+    /// A `Window` run is the other kind on exactly the same contract: the
+    /// filling mints as an `ElementClass::Window`, at the clicked height.
+    #[test]
+    fn a_window_run_mints_the_opening_and_the_window_filling_it() {
+        let mut bench = Bench::default();
+        bench.wall();
+        assert_eq!(
+            drive(
+                &mut bench,
+                OpeningKind::Window,
+                DVec3::new(2.5, 0.0, 0.9),
+                AlongAnswer::Typed(2.5),
+            ),
+            Ok(Effect::Model)
+        );
+        assert_eq!(bench.element_count(), 3, "host, opening and window");
+        let opening = bench
+            .state
+            .document
+            .elements()
+            .find(|(_, element)| element.class().is_void())
+            .map(|(id, _)| id)
+            .expect("the opening");
+        let window = bench.state.document.filling_of(opening).expect("filled");
+        assert_eq!(
+            bench.state.document.element(window).expect("live").class(),
+            ElementClass::Window
+        );
+        assert_eq!(bench.state.document.validate(), Vec::new());
+    }
+
+    /// The level the opening lands on is the level the filling lands on: one
+    /// resolution answers for both, so a window clicked at the storey
+    /// elevation seats its filling on that storey beside it.
+    #[test]
+    fn the_filling_lands_on_the_openings_storey() {
+        let mut bench = Bench::default();
+        let first = bench
+            .state
+            .document
+            .add_level(Level::new("First", 3.0).expect("finite"));
+        bench.wall_at(DVec3::new(0.0, 0.0, 3.0), 4.0);
+        assert_eq!(
+            drive(
+                &mut bench,
+                OpeningKind::Window,
+                DVec3::new(2.5, 0.0, 3.0),
+                AlongAnswer::Typed(2.5),
+            ),
+            Ok(Effect::Model)
+        );
+        let opening = bench
+            .state
+            .document
+            .elements()
+            .find(|(_, element)| element.class().is_void())
+            .map(|(id, _)| id)
+            .expect("the opening");
+        let window = bench.state.document.filling_of(opening).expect("filled");
+        assert_eq!(
+            bench.state.document.element(window).expect("live").level(),
+            Some(first)
+        );
+    }
+
+    /// A typed `Class=` governs the *opening's* override — never the
+    /// filling's: `Door Class=CurtainWallPanel`-style input keeps the typed
+    /// class on the void and the door is still a door. The filling then
+    /// *refuses* its fill (the void is no longer an `Opening`, so the probe
+    /// finds nothing it may fill) and the run still stands — the hole is
+    /// real whether or not what closes it could be named.
+    #[test]
+    fn a_typed_class_governs_the_opening_never_the_filling() {
+        let mut bench = Bench::default();
+        let host = bench.wall();
+        let mut tool = OpeningTool::of_kind(OpeningKind::Door);
+        tool.set_pick(crate::command::tools::Pick::Element {
+            element: host,
+            at: DVec3::new(2.5, 0.0, 0.0),
+        });
+        tool.advance(&Answer::Point(DVec3::new(2.5, 0.0, 0.0)));
+        tool.set_option("Class", Some("Generic"));
+        tool.advance(&Answer::Number(2.5));
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        // The void carries the typed class — `Generic` is not a void, so no
+        // element reads `is_void` here — and nothing fills it: the probe's
+        // class rule (`is_void`) found no opening to fill, the filling's mint
+        // refused, and the door was un-minted by the mint's own rule — one
+        // run, one typed hole, two elements.
+        let classes: Vec<ElementClass> = bench
+            .state
+            .document
+            .elements()
+            .map(|(_, element)| element.class())
+            .collect();
+        assert_eq!(classes, [ElementClass::Wall, ElementClass::Generic]);
+        let void = bench
+            .state
+            .document
+            .elements()
+            .map(|(id, _)| id)
+            .find(|&id| {
+                bench.state.document.element(id).expect("live").class() == ElementClass::Generic
+            })
+            .expect("the typed void");
+        assert_eq!(bench.state.document.filling_of(void), None);
+        assert_eq!(bench.element_count(), 2, "host and the typed void");
+        assert_eq!(bench.state.document.validate(), Vec::new());
+    }
+
+    /// One undo record restores the wall whole: the runner's `Snapshot` the
+    /// run reported once takes back the opening, the filling and the cut in
+    /// one restore — the three elements and their two relations are one
+    /// command's product, taken back as one.
+    #[test]
+    fn undoing_a_run_restores_the_wall_without_opening_or_filling() {
+        let mut bench = Bench::default();
+        let host = bench.wall();
+        let before = bench.state.clone();
+        assert_eq!(
+            drive(
+                &mut bench,
+                OpeningKind::Door,
+                DVec3::new(2.5, 0.0, 0.0),
+                AlongAnswer::Typed(2.5),
+            ),
+            Ok(Effect::Model)
+        );
+        assert_eq!(bench.element_count(), 3);
+
+        bench.state = before.clone();
+        assert_eq!(bench.element_count(), 1, "the wall alone");
+        let solid = bench
+            .state
+            .document
+            .element(host)
+            .expect("live")
+            .solid()
+            .expect("geometry");
+        let volume = bench.state.topology.solid_volume(solid).expect("a solid");
+        assert!((volume - 3.0).abs() < 1.0e-9, "{volume} m3: the whole wall");
+        assert_eq!(bench.state.document.validate(), Vec::new());
     }
 }

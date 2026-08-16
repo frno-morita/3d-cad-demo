@@ -2392,6 +2392,76 @@ mod tests {
         }
     }
 
+    /// The TOOL-280 contract, end to end: a **`Door` command run** — the
+    /// tool the user actually drives, not a hand-built document — mints the
+    /// opening and the door filling it in one commit, and the export of what
+    /// it drew shows `IFCDOOR` + `IFCRELFILLSELEMENT` beside the opening's
+    /// `IFCOPENINGELEMENT` + `IFCRELVOIDSELEMENT`. This is the test TOOL-216's
+    /// brief was one tool-wiring short of: the same export assertions as the
+    /// hand-built pair above, reached through the tool's own two mints.
+    #[test]
+    fn a_drawn_door_exports_the_door_filling_its_opening() {
+        use crate::command::session::Answer;
+        use crate::command::tools::{Door, FeatureSeq, Pick, Tool, WallTool, Workspace};
+
+        // A 5 m x 0.2 m x 3 m wall drawn through the real `Wall` tool, then a
+        // `Door` run: the host clicked at the axis's midpoint at floor
+        // height, the along-distance typed — the exact sentence a user
+        // drives, and the document TOOL-280's commit leaves.
+        let mut snapshot = Snapshot::default();
+        let mut features = FeatureSeq::new();
+        {
+            let tol = *snapshot.document.tolerance();
+            let mut workspace = Workspace {
+                state: &mut snapshot,
+                features: &mut features,
+                tol,
+            };
+            let mut wall = WallTool::default();
+            wall.set_context(crate::cplane::CPlane::world());
+            wall.advance(&Answer::Point(DVec3::ZERO));
+            wall.advance(&Answer::Point(DVec3::new(5.0, 0.0, 0.0)));
+            assert!(matches!(
+                wall.commit(&mut workspace),
+                Ok(crate::command::tools::Effect::Model)
+            ));
+            let host = workspace
+                .state
+                .document
+                .elements()
+                .next()
+                .map(|(id, _)| id)
+                .expect("one wall");
+            let mut door = Door::default();
+            door.set_pick(Pick::Element {
+                element: host,
+                at: DVec3::new(2.5, 0.0, 0.0),
+            });
+            door.advance(&Answer::Point(DVec3::new(2.5, 0.0, 0.0)));
+            door.advance(&Answer::Number(2.5));
+            assert!(matches!(
+                door.commit(&mut workspace),
+                Ok(crate::command::tools::Effect::Model)
+            ));
+        }
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let wall_id = find(&all, "IFCWALL").id;
+        let opening_id = find(&all, "IFCOPENINGELEMENT").id;
+        let door_id = find(&all, "IFCDOOR").id;
+        // The void: the opening voids the wall the run cut.
+        let voids = find(&all, "IFCRELVOIDSELEMENT");
+        let attrs = split_top(&voids.attributes);
+        assert_eq!(attrs[4], format!("#{wall_id}"));
+        assert_eq!(attrs[5], format!("#{opening_id}"));
+        // The fill: the door the same run minted fills the opening.
+        let fills = find(&all, "IFCRELFILLSELEMENT");
+        let attrs = split_top(&fills.attributes);
+        assert_eq!(attrs[4], format!("#{opening_id}"));
+        assert_eq!(attrs[5], format!("#{door_id}"));
+    }
+
     /// A window is the other filling class, on exactly the door's rule.
     #[test]
     fn a_window_fills_its_opening_and_exports_as_an_ifc_window() {
