@@ -10,8 +10,9 @@ lints, it does not invent design notes.
 command's `Session::finish` clears the session's `message` — so a sentence a
 finished command owed crossed as the *message* the session left behind (the
 muted `fileNotice` record styling) and a refusal that ended the run read as a
-record. `commands.rs#place_import_terrain`'s memory guard ("this import would
-retain ~X … past the ceiling") and `objects.rs#import_terrain_core`'s backstop
+record. `crate-wasm/src/wasm_api/commands.rs#fn place_import_terrain`'s memory
+guard ("this import would retain ~X … past the ceiling") and
+`crate-wasm/src/wasm_api/objects.rs#fn import_terrain_core`'s backstop
 ("this terrain would retain ~X … and no decimation stride brings it under")
 both returned that sentence as `Some(refusal)`, ending `ImportTerrain` `Idle`
 with the refusal in `message` — the chrome's `#settleTerrainNotice` routed
