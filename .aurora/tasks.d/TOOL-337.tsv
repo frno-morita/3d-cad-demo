@@ -1,0 +1,1 @@
+TOOL-337	0	TOOL-317	crate/src/persist/import/dem.rs	Re-derive retained_import_bytes's grid term on the post-TOOL-242 model: dem.rs:541-577's 'grid x3 (clone per push)' prose still cites D88's pre-Arc clone measurement; restate in distinct-grids terms and assert the x3 still bounds the import's own + next record (comment-accurate, not code-changing)
