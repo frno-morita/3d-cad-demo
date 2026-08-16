@@ -29,10 +29,14 @@
 //!   recomputes, and a bulged arc bows outside the corners it is drawn through,
 //!   so stating them exactly would take a second bounding-box routine to be
 //!   right about a number nobody reads. Omitting beats approximating.
-//! - **No text, no dimensions, no hatch.** A plan drawing wants all three and
-//!   the model holds none of them: there is no annotation in the document to
-//!   write, and inventing room names or wall tags at export would be the export
-//!   authoring the drawing.
+//! - **One annotation channel: section labels** (`TOOL-302`). A stored
+//!   section's cut loops carry an `MTEXT` naming the section they came from —
+//!   data `plan.rs`'s cut-source call site already held, emitted as-is, in the
+//!   section frame's own coordinates beside the linework. That is the one
+//!   channel: the model holds no other annotation, and inventing room names
+//!   or wall tags at export would be the export authoring the drawing.
+//!   **No dimensions, no hatch** — a plan drawing wants both and the model
+//!   holds neither.
 //! - **No blocks.** Repeated elements are not instanced in the model yet — every
 //!   solid is its own geometry — so a `BLOCK` per element type would carry one
 //!   `INSERT` each and save nothing. The two block records that *are* here
@@ -473,6 +477,25 @@ fn entities(shapes: &[PlanShape], handles: &mut Handles) -> String {
                         let _ = writeln!(out, "42\n{}", Real(vertex.bulge));
                     }
                 }
+            }
+            PlanGeometry::Text {
+                at,
+                height,
+                content,
+            } => {
+                // MTEXT rather than TEXT: R2000's own annotation entity, and
+                // the one a paragraph of more than a few words needs when a
+                // later channel arrives. The group set written here is the
+                // minimum a reader honours — insertion point, height, the
+                // string itself — with attachment point 1 (top-left) so the
+                // box hangs below and right of `at`, the corner `plan.rs`
+                // places clear of the linework.
+                entity_head(&mut out, "MTEXT", &shape.layer, handles);
+                out.push_str("100\nAcDbMText\n");
+                point(&mut out, 10, at.x, at.y);
+                let _ = writeln!(out, "40\n{}", Real(*height));
+                let _ = writeln!(out, "71\n1");
+                let _ = writeln!(out, "1\n{content}");
             }
         }
     }
@@ -1528,6 +1551,81 @@ mod tests {
         // The layer table names it too: an entity on a layer the table does
         // not hold is a file some readers refuse.
         assert!(text.contains("2\nSection A\n"), "the layer record");
+    }
+
+    /// The label that makes the drawing issueable (`TOOL-302`): the cut's
+    /// linework is followed by an `MTEXT` naming the stored section, on the
+    /// same layer, in the section frame's coordinates — clear of every corner
+    /// of the linework, at a model-space height that scales with the drawing.
+    #[test]
+    fn a_section_writes_an_mtext_naming_it_beside_its_linework() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame = crate::cplane::CPlane::new(
+            glam::DVec3::new(0.0, 2.0, 0.0),
+            glam::DVec3::X,
+            glam::DVec3::Z,
+            &tol,
+        )
+        .expect("a frame");
+        let text = export_dxf(&snapshot, &[("Section A", frame)], &DxfOptions::default())
+            .expect("a plan with a section");
+        let dxf = parse(&text);
+        let entities = dxf.entities();
+
+        // Footprint, the cut's chains, then the label — last, after the
+        // linework it names.
+        let mtexts: Vec<&(&str, Vec<(u16, &str)>)> = entities
+            .iter()
+            .filter(|entity| entity.0 == "MTEXT")
+            .collect();
+        assert_eq!(mtexts.len(), 1, "one label");
+        assert_eq!(
+            entities.last().map(|entity| entity.0),
+            Some("MTEXT"),
+            "the label rides after the cut's linework"
+        );
+        assert!(
+            entities
+                .iter()
+                .filter(|entity| entity.0 == "LWPOLYLINE")
+                .count()
+                >= 2,
+            "the footprint and the cut both draw"
+        );
+
+        let label = mtexts[0];
+        let find = |code: u16| {
+            label
+                .1
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("the MTEXT carries group {code}"))
+        };
+        assert_eq!(find(8), "Section A", "on the cut's own layer");
+        assert_eq!(find(1), "Section A", "the stored name, as-is");
+        assert_eq!(find(71), "1", "top-left attachment below the anchor");
+
+        // Beside the linework, in the same frame: the anchor hangs off the cut
+        // chains' bounding-box max corner, above and right of every corner the
+        // cut wrote (the chains on the section's layer, the label's own).
+        let anchor_x: f64 = find(10).parse().expect("a real");
+        let anchor_y: f64 = find(20).parse().expect("a real");
+        for chain in entities
+            .iter()
+            .filter(|entity| entity.0 == "LWPOLYLINE")
+            .filter(|entity| entity.1.iter().any(|(c, v)| (*c, *v) == (8, "Section A")))
+        {
+            for (x, y) in corners(chain) {
+                assert!(
+                    anchor_x > x && anchor_y > y,
+                    "anchor ({anchor_x}, {anchor_y}) collides with linework corner ({x}, {y})"
+                );
+            }
+        }
+        let height: f64 = find(40).parse().expect("a real");
+        assert!(height > 0.0, "a model-space height");
     }
 
     /// Every element's layer in the DXF is spelled exactly as the IFC export's

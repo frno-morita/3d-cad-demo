@@ -91,6 +91,15 @@ const CURVE_LAYER: &str = "Curves";
 /// What a section with no usable name is called, before de-duplication.
 const UNNAMED_SECTION: &str = "Section";
 
+/// The character height of a section label, in the drawing's metres.
+///
+/// Model space, not paper space: `TOOL-302`'s brief puts paper placement in
+/// the future sheet row, so a label scales with the linework it names and a
+/// plot at any scale shrinks or grows it with everything else. 2 m reads at a
+/// building's own plan scale without covering a room's cut — the choice a
+/// paper-space row revisits, not one it inherits.
+const SECTION_LABEL_HEIGHT: f64 = 2.0;
+
 /// One piece of plan linework, in the coordinates it will be written in.
 pub(super) struct PlanShape {
     /// The layer name, already legal as a DXF symbol and unique per source.
@@ -128,6 +137,23 @@ pub(super) enum PlanGeometry {
         vertices: Vec<PlanVertex>,
         /// Whether the last corner joins back to the first.
         closed: bool,
+    },
+    /// A run of annotation, placed in the same coordinates as the linework.
+    ///
+    /// The fourth shape, and the one the DXF module header's "no annotation in
+    /// the document to write" caveat now admits one channel of: a label a cut
+    /// *source* hands down with its linework, not a text the export authors.
+    /// `TOOL-302` lands exactly one producer — a section's stored name beside
+    /// its cut loops — and the variant is the seam every further channel
+    /// (dimensions, tags) appends through: the writer gains the one match arm
+    /// once, and each new channel is a new call site here, in plan space.
+    Text {
+        /// Where the text's first alignment point sits.
+        at: DVec2,
+        /// The nominal character height, in the drawing's own units (metres).
+        height: f64,
+        /// What it says — single-line, control characters already cleaned.
+        content: String,
     },
 }
 
@@ -200,7 +226,15 @@ pub(super) fn plan(
     for (index, (name, section_frame)) in sections.iter().enumerate() {
         let index = u32::try_from(index).expect("fewer sections than u32");
         let layer = layers.section(index, name);
-        section(snapshot, *section_frame, &frame, tol, &layer, &mut shapes)?;
+        section(
+            snapshot,
+            *section_frame,
+            &frame,
+            tol,
+            &layer,
+            name,
+            &mut shapes,
+        )?;
     }
 
     Ok(shapes)
@@ -610,6 +644,19 @@ fn bulge_of(sweep: f64, anticlockwise: bool) -> f64 {
 /// [`ExportError::Section`], naming the element — never a dropped loop, for
 /// the tier's own rule: a drawing that looks complete and is missing a wall
 /// is worse than no drawing.
+///
+/// The label (`TOOL-302`) is a [`PlanGeometry::Text`] naming the stored
+/// section, placed beside the cut's linework in the same frame coordinates:
+/// a drawing of a cut that says "Section A" somewhere on it is issueable, one
+/// that does not is linework with a provenance comment. The name is the
+/// stored one **as-is** — D25's name resolver is a separate row, and this
+/// channel's whole job is to be data the sheet row can position, not to
+/// reinterpret the document. A cut that produced no linework gets no label:
+/// there is nothing to be adjacent to, and a floating `Section A` metres from
+/// any geometry reads as a drawing defect rather than a note. Placement is
+/// the linework's bounding-box max corner, nudged one label-height up and
+/// right, so the text opens clear of every loop whatever the cut's shape —
+/// inside the loops it would collide with a wall's own linework.
 #[allow(clippy::too_many_arguments)]
 fn section(
     snapshot: &Snapshot,
@@ -617,6 +664,7 @@ fn section(
     _plan_frame: &Frame<'_>,
     tol: &Tolerance,
     layer: &str,
+    name: &str,
     out: &mut Vec<PlanShape>,
 ) -> Result<(), ExportError> {
     // The section plane, from the stored frame: origin on the plane, u and v
@@ -626,6 +674,7 @@ fn section(
     let plane = Plane::new(frame.origin(), frame.x_axis(), frame.y_axis(), tol)
         .expect("a CPlane is orthonormal by construction");
 
+    let mut extent: Option<(DVec2, DVec2)> = None;
     for (id, element) in snapshot.document.elements() {
         if !element.visible() {
             continue;
@@ -651,11 +700,38 @@ fn section(
             if vertices.len() < 2 {
                 continue;
             }
+            for vertex in &vertices {
+                extent = Some(match extent {
+                    None => (vertex.point, vertex.point),
+                    Some((min, max)) => (min.min(vertex.point), max.max(vertex.point)),
+                });
+            }
             out.push(PlanShape {
                 layer: layer.to_string(),
                 geometry: PlanGeometry::Chain {
                     vertices,
                     closed: true,
+                },
+            });
+        }
+    }
+
+    // The label rides last, after the linework it names: a reader walking the
+    // shape list meets the cut first and its name second, which is also the
+    // order a sheet row consumes them in.
+    if let Some((_, max)) = extent {
+        let cleaned: String = name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let content = cleaned.trim();
+        if !content.is_empty() {
+            out.push(PlanShape {
+                layer: layer.to_string(),
+                geometry: PlanGeometry::Text {
+                    at: max + DVec2::splat(SECTION_LABEL_HEIGHT),
+                    height: SECTION_LABEL_HEIGHT,
+                    content: content.to_string(),
                 },
             });
         }
@@ -1031,6 +1107,9 @@ mod tests {
                         PlanGeometry::Circle { centre, radius } => {
                             vec![(centre.x, centre.y), (*radius, 0.0)]
                         }
+                        PlanGeometry::Text { at, height, .. } => {
+                            vec![(at.x, at.y), (*height, 0.0)]
+                        }
                     };
                     (s.layer.clone(), points)
                 })
@@ -1069,8 +1148,8 @@ mod tests {
         let frame =
             CPlane::new(DVec3::new(0.0, 2.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
         let shapes = plan(&snapshot, &[("Section A", frame)], &options()).expect("a plan");
-        // The footprint (one shape) plus the cut (one shape).
-        assert_eq!(shapes.len(), 2, "the plan and the section");
+        // The footprint (one shape) plus the cut and its label.
+        assert_eq!(shapes.len(), 3, "the plan, the section and its label");
         let cut = &shapes[1];
         assert_eq!(cut.layer, "Section A");
         let (vertices, closed) = chain(cut);
@@ -1080,6 +1159,128 @@ mod tests {
             (shoelace(vertices) - 12.0).abs() < 1.0e-9,
             "4 m wide x 3 m tall is 12 m2 of cut; got {}",
             shoelace(vertices)
+        );
+    }
+
+    /// The label (`TOOL-302`): a cut's linework carries a text naming the
+    /// stored section it came from, on the same layer, in the same frame —
+    /// the channel that makes the drawing issueable and gives the sheet row
+    /// real content to position.
+    #[test]
+    fn a_sections_linework_carries_a_label_naming_the_section() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 2.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("Section A", frame)], &options()).expect("a plan");
+        let label = shapes.last().expect("the label rides last");
+        assert_eq!(label.layer, "Section A", "on the cut's own layer");
+        let PlanGeometry::Text {
+            at,
+            height,
+            content,
+        } = &label.geometry
+        else {
+            panic!("the label is a text, not {:?}", "linework");
+        };
+        assert_eq!(content, "Section A", "the stored name, as-is");
+        assert_eq!(*height, SECTION_LABEL_HEIGHT);
+        // Beside the linework, never inside it: above and right of every
+        // corner of the cut's bounding box.
+        let (vertices, _) = chain(&shapes[1]);
+        for vertex in vertices {
+            assert!(
+                at.x > vertex.point.x && at.y > vertex.point.y,
+                "label at {at:?} collides with linework corner {:?}",
+                vertex.point
+            );
+        }
+    }
+
+    /// Two same-named sections each label their own linework: the layers are
+    /// de-duplicated (the test above) and the labels are not — each says the
+    /// name the user stored, which is exactly what a sheet of two "Section A"
+    /// drawings needs to say.
+    #[test]
+    fn two_same_named_sections_each_carry_their_own_label() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let first =
+            CPlane::new(DVec3::new(0.0, 1.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let second =
+            CPlane::new(DVec3::new(0.0, 3.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(
+            &snapshot,
+            &[("Section A", first), ("Section A", second)],
+            &options(),
+        )
+        .expect("a plan");
+        let labels: Vec<(&str, &str)> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.geometry {
+                PlanGeometry::Text { content, .. } => {
+                    Some((shape.layer.as_str(), content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [("Section A", "Section A"), ("Section A-1", "Section A")],
+            "each cut is labelled by its own stored name on its own layer"
+        );
+    }
+
+    /// A section named only a control run carries no label — an MTEXT's own
+    /// line-break escape is a control character, so a label that cannot be a
+    /// single clean line is not written rather than written dirty. The layer
+    /// falls back the way it always did; only the text needs a clean line.
+    #[test]
+    fn a_section_named_only_controls_carries_no_label() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 2.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("\t", frame)], &options()).expect("a plan");
+        assert!(
+            shapes
+                .iter()
+                .all(|s| !matches!(s.geometry, PlanGeometry::Text { .. })),
+            "no single-line name, no label"
+        );
+    }
+
+    /// A control character inside an otherwise usable name becomes a space —
+    /// the rule the line-oriented exports already apply to element names — so
+    /// the label stays a single clean line for the MTEXT it becomes.
+    #[test]
+    fn a_control_named_section_labels_its_cut_with_a_clean_line() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 2.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("A\ttwo", frame)], &options()).expect("a plan");
+        let label = shapes.last().expect("a label");
+        let PlanGeometry::Text { content, .. } = &label.geometry else {
+            panic!("the label is a text");
+        };
+        assert_eq!(content, "A two", "a control character becomes a space");
+    }
+
+    /// A cut that produces no linework carries no label: there is nothing for
+    /// it to sit beside, and a floating name is a drawing defect, not a note.
+    #[test]
+    fn a_section_that_misses_everything_carries_no_label() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 0.0, 30.0), DVec3::X, DVec3::Y, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("Section A", frame)], &options()).expect("a plan");
+        assert!(
+            shapes
+                .iter()
+                .all(|s| !matches!(s.geometry, PlanGeometry::Text { .. })),
+            "no cut, no label"
         );
     }
 
@@ -1101,8 +1302,12 @@ mod tests {
             &options(),
         )
         .expect("a plan");
+        // One cut chain and one label apiece, each pair on its own layer.
         let layers: Vec<&str> = shapes[1..].iter().map(|s| s.layer.as_str()).collect();
-        assert_eq!(layers, ["Section A", "Section A-1"]);
+        assert_eq!(
+            layers,
+            ["Section A", "Section A", "Section A-1", "Section A-1"]
+        );
     }
 
     /// A cut a solid refuses — here a heightfield-carrying Site, the
