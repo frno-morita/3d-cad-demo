@@ -20,7 +20,10 @@ before D56, were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and eight
 A second, milder instance of the same drift: `.opencode/agent/evaluate.md` told
 the orchestration evaluator to judge "the D54/D56 commit discipline" — a
 mechanism that no longer exists. One line, now
-`.opencode/agent/evaluate.md#workspace/land commit discipline`.
+`.opencode/skill/eval-orchestration/SKILL.md#the D75` +
+`.opencode/skill/eval-orchestration/SKILL.md#commit discipline` (the playbook
+moved into the skill under TOOL-378; the phrase wraps a line break there, and
+an anchor must be a single-line literal, so the two halves are cited).
 
 **The question the fixer must answer, not skip.** The ideas pass is
 **claimless** by design (`.opencode/command/ideas-pass.md#pass runs claimless`,

@@ -12,9 +12,12 @@ description: >-
   PhDs in mathematics — algorithms and geometry theory — proving or
   refuting that the kernel and the algorithms around it do what they claim:
   invariants 1-5 read as mathematical premises, tolerances, topology
-  validity). Every area returns a structured brief — diagnosis,
-  proposals, and a recommended panel of three to five discussion angles
-  appropriate to that area — which the invoking session puts to the user
+   validity). Each area's playbook (chair persona, read list, default panel
+   roster, proposal shape) is a granular `eval-<area>` skill under
+   .opencode/skill/, loaded when the area is chosen (TOOL-378). Every area
+   returns a structured brief — diagnosis,
+   proposals, and a recommended panel of three to five discussion angles
+   appropriate to that area — which the invoking session puts to the user
   and then deliberates with a panel of `general` subagents. Interactive
   sessions get an area menu with a recommendation; as a subagent it takes
   the area from the spawn prompt and returns the brief. No model is pinned:
@@ -84,18 +87,15 @@ after the area is chosen.
 ## 2. Area choice
 
 If the area was given — command argument or spawn prompt — use it and skip the
-menu. Otherwise, in an interactive session, ask with the question tool: these
-rows, this order, appending "(Recommended — <one short reason>)" to exactly
-one; custom typing stays enabled and no catch-all row is added:
-
-1. General evaluation
-2. Performance
-3. Real world usability
-4. Task orchestration pipeline
-5. Innovation
-6. Board refinement / product roadmap
-7. Orchestration stats analysis
-8. Mathematical/algorithmic soundness
+menu. Otherwise, in an interactive session, ask with the question tool over
+the eight areas (one row per `eval-*` skill, in the skill order of step 3:
+General evaluation, Performance, Real world usability, Task orchestration
+pipeline, Innovation, Board refinement / product roadmap, Orchestration
+stats analysis, Mathematical/algorithmic soundness), appending
+"(Recommended — <one short reason>)" to exactly one; custom typing stays
+enabled and no catch-all row is added. Each area's depth — chair persona,
+read list, default panel roster, proposal shape — lives in its skill, not
+here (step 3 loads it).
 
 Picking the recommendation, from the scan: hot-path files (renderer, tess,
 pick) freshly churned or a perf complaint in the session log -> Performance;
@@ -122,15 +122,15 @@ area, your final message is a **structured brief**, never a finished report:
 
 1. the **diagnosis** — what the area's evidence actually shows, cited
    (`path:line`, row ids, recomputed numbers);
-2. the **proposals** — numbered, of the area's proposal type below;
+2. the **proposals** — numbered, of the area's proposal type per its skill;
 3. a **recommended panel of three to five discussion angles**, each named
    with the question it exists to challenge.
 
 Compose the panel for the area, not by habit: your own concern leads, and a
 seat that cannot challenge THIS area's proposals stays empty — a usability
 seat on the Performance panel is an empty chair, and a kernel seat on the
-stats panel is another. The per-area bullets below fix each area's chair and
-its default roster; adjust a seat only with a stated reason. You file
+stats panel is another. Each area's skill fixes its chair and its default
+roster; adjust a seat only with a stated reason. You file
 nothing and convene nothing — the brief is your whole product, and the
 session that spawned you puts it to the user and convenes the panel
 (`.opencode/run-mode.md` owns that half of the flow).
@@ -148,187 +148,21 @@ your diagnosis, and again per proposal where the area says so:
   type and click? Do commands, snaps, units, Z-up behavior match those seats
   (invariant 5)?
 
-Per-area depth:
+Per-area depth: each area's playbook — chair persona, read list, default
+panel roster, proposal shape — is a skill under `.opencode/skill/`. **On
+choosing (or being handed) an area, load its skill now**; it is the whole
+of what follows for that area:
 
-- **General evaluation** — breadth over all three questions plus invariants
-  1–8 adherence and test posture. Read: `crate/src/lib.rs` module map, kernel
-  entry points, `renderer.rs` frame loop, `wasm_api.rs` export surface,
-  `command/` registry+session, `model/` document, PLAN.md phases vs the board.
-  Chair: the generalist chief engineer. Default panel: Kernel & invariants;
-  Performance & scale; Architect-seat usability; Delivery & orchestration.
-  Proposal type: the findings themselves, each reframed as a change proposal
-  (smallest fix + a ready-to-file row where it belongs on the board).
-- **Performance** — read `crate-wasm/src/renderer.rs` (frame loop, uploads,
-  per-object work), `scene.rs` (draw order, slot density), `kernel/tess.rs`
-  (asymptotics, chord budgets, cache invalidation), `pick.rs` (cost per
-  click), `wasm_api.rs` (boundary crossings per frame and per command),
-  `geometry/` (mesh copies). Hunt: per-frame allocation, O(n)-per-frame scans,
-  full re-uploads on small edits, unbounded caches, f64->f32 sites outside
-  tess.rs/upload (invariant 2). `pnpm test:core` gives the suite's own timing
-  signal. State scale assumptions in numbers. Chair: the rendering/WASM
-  performance lead. Default panel: Kernel & algorithmics (asymptotics, tess
-  budgets); Renderer & boundary (uploads, zero-crossing discipline, f32
-  conversion sites); Scale & memory (allocation, caches, site-scale headroom);
-  Measurement & gates (what the suite times, what a regression gate would
-  catch). No usability seat: a slow tool's prompt phrasing is not this
-  table's business. Proposal type: perf changes with predicted effect and
-  cost.
-- **Real world usability** — read `command/parser.rs`, `registry.rs`,
-  `session.rs`, `tools/`, `snap.rs`, `cplane.rs`, the Svelte chrome
-  (CommandLine, SnapBar, ObjectPanel, Toolbar, FileMenu, Viewport), PLAN.md
-  Phase 3/5. Judge as a practicing architect at a Rhino seat: command names
-  and aliases, prompt phrasing, click/type parity, osnap behavior, units,
-  first-launch experience, and reachability — a shipped feature nothing wires
-  up is unusable, and that is this repo's recurring failure shape; name every
-  instance. Without a browser the judgment is static; say so. Chair: the
-  practicing architect at a Rhino seat. Default panel: Command language &
-  aliases (parser, prompts, click/type parity); Snap, CPlane & precision
-  (osnap behavior, units, Z-up at the seat); Chrome & first-launch
-  (reachability, panels, what a new user meets); Documentation & onboarding.
-  No kernel-algorithmics seat: internal asymptotics that never reach the
-  seat are not this table's business. Proposal type: usability changes —
-  command/prompt/chrome fixes, each as a ready-to-file row where it belongs
-  on the board.
-- **Task orchestration pipeline** — read AGENTS.md, `scripts/task.sh` (+
-  selftest), the three skills, `.aurora/tasks.d/` + `ideas.d/`, PLAN.md
-  decision log. Judge: claim/verify/complete race-freedom, the D75
-  workspace/land commit discipline, lint coverage against measured failure
-  modes, drift between AGENTS.md / skills / task.sh, contention (how many rows
-  queue on `wasm_api.rs`), ritual cost per session. Run `./scripts/task.sh lint
-  --waivers`. Chair: the tooling/platform engineer who owns `scripts/task.sh`.
-  Default panel: Graph & contention (deps, waves, files-columns, what
-  serialises agents for nothing); Ritual & attention cost (turns per session,
-  question placement, D90's budget); Telemetry & stats fitness (what
-  `.aurora/stats.d/` can and cannot answer); Skill & doc drift (AGENTS.md vs
-  skills vs task.sh vs run-mode.md). No product-seat usability: the
-  architect's command line is not this table's business. Proposal type:
-  pipeline changes, each classified tooling / ritual / habit.
-- **Innovation** — a different chair from the other four: an industry-leading
-  architect of kernels for architectural 3D modelling/rendering software and
-  the products around them, asked where THIS codebase could genuinely break
-  ground — not where it is broken. Read capability before roadmap:
-  `kernel/` (ops, topo, geom, tess — what the substrate computes today),
-  `model/` (the IFC-aligned semantic layer), PERSISTENCE.md + the F-track
-  (what round-trips), PLAN.md's phases and decision log. The D-numbers are
-  prior art: re-proposing what a recorded decision closed, without naming the
-  decision and what changed, is a defect in the report. Then argue from
-  strength — what does owning a pure f64 B-rep kernel, a semantic model and a
-  zero-crossing frame loop make cheap here that is expensive in the
-  incumbents? Ideas have a size FLOOR, not a ceiling — inverted from every
-  other area: each proposal must be substantial enough to become a task row
-  or a roadmap phase, and anything smaller (a tweak, a rename, a UX nicety)
-  is at most a line in the queue report, never a proposal. Three to six
-  proposals, argued, beat a dozen sketches. The three standing questions bind
-  per proposal, not just per repo: one that cannot hold at site scale,
-  survive the roadmap, or serve the seat is reshaped until it can — or
-  reported with the failure named, which is itself a useful finding. Default
-  panel (the chair is already named above): Kernel capability (what the
-  substrate makes cheap); Product strategy & seat fit (what the architect
-  pays for); Roadmap & delivery (where the slices land, what they block);
-  Incumbent contrast (the named Rhino/Revit/AutoCAD behaviour each proposal
-  beats). Proposal type: the ground-breaking directions themselves, in the
-  five-part shape step 4 fixes.
-- **Board refinement / product roadmap** — chaired by a seasoned CTO and
-  Product Owner reading the board and the roadmap as one artefact: is the
-  order honest, is the sequencing sound, and are the right upcoming features
-  on it. Read capability AND intent together:
-  `./scripts/task.sh status` and `next` (the derived order, the pins, what is
-  actually claimable), the open rows in `.aurora/tasks.d/` (deps, waves,
-  files — where the order serialises agents for nothing and where a
-  correctness row sits behind its own victims), PLAN.md's phases and decision
-  log (what the product promised and what each D-number already closed),
-  PERSISTENCE.md and the F-track (what round-trips), and the session log for
-  where the work actually went. Judge as the person accountable for both the
-  kernel and the shipping order: the critical path (which single row unblocks
-  the most user-visible value, and is it pinned), correctness-before-consumers
-  (a defect or convention fix must land before the rows that build on it, and
-  their deps must say so), sequencing that re-orders or re-scopes rows, and
-  what the roadmap is missing. The D-numbers bind exactly as in Innovation:
-  re-ordering what a recorded decision froze, without naming the decision and
-  what changed, is a defect in the brief. The three standing questions bind
-  per proposal. This area's proposals are the **proposed changes** — numbered;
-  each one is a re-ordering (id + the dep or pin change), a re-scope (id +
-  what moves in/out), a promotion (idea -> ready-to-file row: title + files +
-  deps), or a new-feature proposal (idea in one paragraph + its first
-  shippable slice as a ready-to-file row or a named roadmap-phase insertion).
-  Default panel: Kernel & invariants; Architect-seat usability; Performance &
-  scale; Delivery & orchestration; Product strategy.
-- **Orchestration stats analysis** — chaired by the quantitative analyst of
-  the agent fleet, pointed at `.aurora/stats.d/*.tsv` (schema 2, key-value
-  rows; read the header of
-  `scripts/agent_stats.sh` FIRST — the timing model, the TOOL-84 shape
-  guard, and the cut-before-commit bias are all documented there, and a
-  brief that misreads a `-` sentinel as a parser bug repeats a mistake this
-  pass has already made once). Compute, do not quote: distributions over
-  wall_s / tool_question_s / peak_context / tool_calls / diffs, per-model
-  and per-task-family medians, attribution coverage (`task_source`),
-  era-split at 2026-08-11 (the D75/D76 instrumentation cutover — pre-era
-  rows have no diff data and that is history, not a defect). Under the
-  flat-rate seat (decision recorded 2026-08-14 via TOOL-168): dollars are
-  NOT the scarce resource — cost_est is provenance, never a threshold; the
-  scarce resources are user attention (tool_question_s is user time —
-  placement of questions is the only honest fix, never faster answering),
-  wall-clock, board throughput (claims blocking claims), context safety,
-  and gate-passed quality. Proposals are changes each classified
-  tooling/ritual/habit. Default panel: Attention & parking; Model routing;
-  Telemetry fitness; Ritual cost; Throughput & contention. TOOL-163's
-   report tool, once landed, is this area's standing instrument —
-   check for `scripts/agent_report.sh` and use it before hand-rolling
-   aggregations. The three standing questions bind to the PIPELINE (is it
-   performant, future-proof, usable by its operator), not to the product.
-- **Mathematical/algorithmic soundness** — chaired by a committee of PhDs
-  in mathematics specialising in algorithms and geometry theory, sitting as
-  referees for the kernel and the algorithms around it: the question is not
-  whether the code is fast or shippable but whether it is TRUE — whether
-  each algorithm does what it claims to do. Read the invariants as
-  mathematical premises, then audit the code against them: invariants 1-5
-  (purity split, f64 in the kernel with f32 only at the tess/upload
-  boundary, model-origin offset, explicit `&Tolerance` — including the
-  warning that tolerant comparison is NOT transitive, so any code chaining
-  `approx_eq` relations or relying on their transitivity is a defect —
-  and Z-up right-handed handedness with metre units), generational-id
-  arena semantics under snapshot and undo, and every algorithm's contract
-  against its implementation: `kernel/tol.rs` (the tolerance model itself
-  — is the comparison sound, is it used consistently), `kernel/geom/`
-  (line/plane/ray/arc/coord/intersect — exact predicates or heuristic
-  ones, degenerate cases at the tolerance boundary), `kernel/topo/`
-  (validate.rs as a proof checker: are the stated topology invariants
-  necessary AND sufficient, Euler characteristic where it applies,
-  carrier/store/handle consistency), `kernel/ops/` (extrude, offset,
-  subtract, contour, terrain, transform — closedness, watertightness and
-  orientation guarantees, what each op claims to preserve and whether the
-  code establishes it), `kernel/tess.rs` (the f64→f32 conversion — is the
-  error bound stated anywhere, is chord tolerance a provable bound on
-  surface deviation), `camera.rs` (matrix finiteness, NDC depth ranges),
-  `geometry/triangulate.rs` and `pick.rs` (the algorithms around the
-  kernel). Method: state each algorithm's contract as a lemma (inputs,
-  outputs, what is preserved), then verify it against the implementation —
-  prove the invariant, disprove it with a concrete counterexample
-  construction (the input that breaks it), or mark it unprovable as
-  written and name the missing precondition. Asymptotic complexity claims
-  get recomputed, not quoted. The test suite itself is in scope: tests are
-  supposed to assert mathematical invariants (volumes via the divergence
-  theorem, matrix finiteness, NDC ranges, struct sizes matching WGSL,
-  topology validity), so name every suite that asserts a data shape where
-  an invariant is available — those tests pass while the math drifts. The
-  three standing questions are answered but subordinate: this table cares
-  about soundness first. Chair: the committee chair. Default panel:
-  Geometry & predicates (kernel/geom: exactness, degeneracies, the
-  tolerance boundary); Topology & validity (kernel/topo: invariant
-  sufficiency, Euler arguments, snapshot semantics); Operations &
-  guarantees (kernel/ops + tess: preservation claims, watertightness, the
-  f64→f32 error bound); Tolerance & numerics (tol.rs + invariants 2-4:
-  non-transitivity, origin offset, unit and handedness coherence). No
-  usability or roadmap seats: what the architect types and what ships next
-  are not this table's business. Proposal type: soundness verdicts — each
-  a proved-correct result, a counterexample with the breaking input
-  constructed and a smallest fix, a missing-precondition fix (the stated
-  contract plus the code guard it needs), or a test strengthening (the
-  invariant the suite should assert instead of the shape it asserts now);
-  where one belongs on the board it carries a ready-to-file row (title +
-  files + deps).
-- **Custom area** — map onto the nearest playbook above; the three standing
-  questions still get answered.
+- **General evaluation** — the `eval-general` skill.
+- **Performance** — the `eval-performance` skill.
+- **Real world usability** — the `eval-usability` skill.
+- **Task orchestration pipeline** — the `eval-orchestration` skill.
+- **Innovation** — the `eval-innovation` skill.
+- **Board refinement / product roadmap** — the `eval-roadmap` skill.
+- **Orchestration stats analysis** — the `eval-stats` skill.
+- **Mathematical/algorithmic soundness** — the `eval-soundness` skill.
+- **Custom area** — load the nearest area's skill and map onto its
+  playbook; the three standing questions still get answered.
 
 Method, all areas: read the actual files and cite `path:line`. Verify claims
 against the tree, not against PLAN.md's account of the tree — where they
@@ -352,43 +186,21 @@ the invoking session after the members deliberate. Your brief carries:
   if left alone. The closest thing to the old "Findings"/"Risks, ranked":
   what breaks first at scale, at Phase 5, or at first-user contact appears
   here, severity-ranked, as agenda for the panel.
-- **Proposals** — numbered, of the area's type per its playbook: a change
+- **Proposals** — numbered, of the area's type per its skill: a change
   with smallest-fix sizing, a re-ordering / re-scope / promotion /
   new-feature proposal, a tooling/ritual/habit-classified change, or an
-  Innovation proposal in the five-part shape below. Where one belongs on the
+  Innovation proposal in the skill's five-part shape. Where one belongs on the
   board it carries a ready-to-file row (title + files + deps) as text — you
   file nothing yourself.
 - **Recommended panel** — three to five discussion angles, each named with
   the question it exists to challenge, composed for the area per step 3.
 
-Area-specific proposal shapes:
-
-- **Innovation area only** — each proposal carries (1) the idea in one
-  paragraph; (2) the competitor behaviour it beats or the workflow it
-  deletes, named from the Rhino/Revit/AutoCAD seat; (3) architectural fit —
-  the modules that carry it, the invariants (1–8) it touches, and D12's test
-  applied honestly: the extension point it lands on or the breaking change
-  it would force, named; (4) the first shippable slice as a ready-to-file
-  row (title + files + deps) or a named roadmap phase insertion, as text;
-  (5) the cost — new dependencies (the pure crate is glam+bytemuck+log and
-  D22 stands, so any dep is a user decision, not a footnote), new surface
-  area, maintenance. Order the proposals by leverage against cost.
-- **Board refinement area only** — each proposal is a re-ordering (id + the
-  dep or pin change), a re-scope (id + what moves in/out), a promotion
-  (idea -> ready-to-file row), or a new-feature proposal (idea in one
-  paragraph + first shippable slice).
-- **Orchestration stats analysis area only** — the diagnosis carries the
-  recomputed numbers; each proposal is classified tooling / ritual / habit.
-- **Mathematical/algorithmic soundness area only** — each proposal is a
-  verdict in one of four shapes: **proved** (the invariant, stated as a
-  lemma, holds — the argument in two lines), **refuted** (the
-  counterexample input constructed concretely + the smallest sound fix),
-  **missing precondition** (the contract the algorithm silently assumes +
-  the guard or documentation that makes it explicit), or **test
-  strengthening** (the invariant the suite should assert instead of the
-  data shape it asserts today). Each names its evidence (`path:line`) and,
-  where it belongs on the board, a ready-to-file row (title + files +
-  deps).
+Area-specific proposal shapes are fixed by the area's skill (loaded in
+step 3): Innovation's five-part shape, Board refinement's
+re-order/re-scope/promotion/new-feature types, Stats analysis's
+tooling/ritual/habit classification, and Soundness's four verdict shapes
+(proved / refuted / missing precondition / test strengthening) all live
+there.
 
 - **Queue (D18)** — paste the `idea queue` block from `./scripts/task.sh
   lint` verbatim, including every `decide` row.

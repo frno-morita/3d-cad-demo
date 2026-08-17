@@ -92,7 +92,7 @@ On the answer:
      discussion angles appropriate to the area** — the chair's own concern
      leads, and seats that cannot challenge THIS area's proposals stay
      empty (a usability seat on the Performance panel is an empty chair;
-     `evaluate.md`'s per-area bullets fix each area's default roster).
+     each area's `eval-<area>` skill fixes its default roster — TOOL-378).
 
      Relay that brief to the user in full, then ask with the question tool
      — a `multiple: true` picker over the proposed panel angles plus every
@@ -126,7 +126,7 @@ On the answer:
       specialising in algorithms and geometry theory, referees for the
       kernel and the algorithms around it. Spawn the panel members with the
       same read-only discipline and ask each for verdicts in the four
-      shapes `evaluate.md` fixes (proved / refuted / missing precondition /
+      shapes the `eval-soundness` skill fixes (proved / refuted / missing precondition /
       test strengthening) rather than generic challenges; a refuted claim
       must carry the concrete counterexample input.
   4. present the end-of-evaluation menu (see "End-of-run menus" below).

@@ -15,4 +15,6 @@ Requested area: $ARGUMENTS
 If the requested area above is empty, run the context scan and present the
 interactive area menu — the eight fixed rows with "(Recommended — <reason>)"
 appended to exactly one, custom typing enabled. If it names an area, skip the
-menu and chair that area's panel directly.
+menu and chair that area's panel directly. Either way, once the area is known,
+load its `eval-<area>` skill — the area's chair persona, read list, default
+panel roster and proposal shape live there (TOOL-378).
