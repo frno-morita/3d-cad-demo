@@ -1,4 +1,4 @@
-### TOOL-310 -- Route terrain.rs's survey-boundary crossing check through geom::intersect::segments_cross
+### TOOL-310 -- Route terrain.rs's survey-boundary crossing check through geom::intersect::segments_cross -- done 2026-08-17 (`twilight.20260817-061141-cec`)
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (Geometry &

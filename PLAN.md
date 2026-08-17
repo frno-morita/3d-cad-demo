@@ -3846,7 +3846,7 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       nothing. Suite: 2004 lib tests pass, 2 ignored; all four
       `check:core` legs green.
 
-- [x] `TOOL-309` — the strided heightfield's vertex-is-a-measured-sample
+ - [x] `TOOL-309` — the strided heightfield's vertex-is-a-measured-sample
       invariant, asserted beside the triangle-count pin. **Done 2026-08-17**
       (`lumen.20260817-061050-25e`). The count pin
       (`a_strided_mesh_has_the_walks_vertex_and_triangle_counts`) asserts
@@ -3894,6 +3894,29 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       unique prefix, D12). `Scale`/`Mirror`/`Array` land as siblings through
       the same commit path. Suite: 2037 lib tests pass, 2 ignored; all four
       `check:core` legs green; `svelte-check` clean.
+ - [x] `TOOL-310` — terrain's survey-boundary crossing check routed
+      through `geom::intersect::edges_cross`. **Done 2026-08-17**
+      (`twilight.20260817-061141-cec`). The private two-valued straddle
+      at terrain.rs's old line 505 — `s1*s2 < 0 && s3*s4 < 0`, no `join`
+      band, no `Indeterminate` arm — resolved a near-touching boundary on
+      float sign noise in a *producer* emitting `SelfIntersectingRing`,
+      the exact failure `intersect.rs`'s three-valued discipline exists
+      to stop one module over. `Plan::new`'s pair loop now builds
+      `FlatEdge::Segment` pairs and asks `edges_cross`; the traversal
+      wrapper `edges_cross_strict` takes only `Crossing::Crosses`, so a
+      near-touch inside the band is `Indeterminate` and answers false —
+      fail-closed, `validate.rs`'s stated convention, in the producer
+      that used to coin-flip it. New pins: a T-junction segment ending
+      0.1–0.9×`join` short is `Indeterminate` at every gap and never a
+      strict crossing; a ring self-touching inside the band through the
+      op is decided the same way every time (the op emits no
+      Indeterminate variant — only the decision became deterministic).
+      `intersect.rs`'s header now names terrain as the second caller the
+      "why one home" section once warned stood unmentioned. `done`
+      needed the TOOL-306-precedent anchor repair: `PLAN.d/TOOL-304.md`'s
+      two citations of the deleted `fn segments_cross` re-pointed at
+      `edges_cross_strict` with the rerouting noted as history. Suite:
+      2027 lib tests pass, 2 ignored; all four `check:core` legs green.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

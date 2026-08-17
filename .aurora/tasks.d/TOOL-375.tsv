@@ -1,0 +1,1 @@
+TOOL-375	0	TOOL-346	PLAN.d/TOOL-304.md	Re-anchor PLAN.d/TOOL-304.md's two terrain.rs#fn segments_cross citations: TOOL-310 deleted the function (routed through geom::intersect::edges_cross), so done's citations leg refuses with 2 anchor findings on a brief no live claim owns -- hit by TOOL-310's done today; re-point both at the new edges_cross_strict / the edges_cross routing

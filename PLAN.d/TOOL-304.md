@@ -16,9 +16,10 @@ today by `crate/src/kernel/ops/section.rs#fn a_curved_edge_is_refused_by_name`, 
 `ring_contains_point` (~1097), subtract's `ring_contains` (~2099),
 **`crate/src/kernel/topo/topology.rs#fn ring_contains`'s fourth signed-angle-sum copy** (fed by pcurve endpoints —
 arc-exposed TODAY, its comment already says "the day two modules share it is the
-day it moves to geom"; there are now four), and **`crate/src/kernel/ops/terrain.rs#fn segments_cross`'s hand-rolled
+day it moves to geom"; there are now four), and **`crate/src/kernel/ops/terrain.rs#fn edges_cross_strict`'s then-hand-rolled
 two-valued crossing predicate** (no `join` band at all — resolves near-touches
-on float sign noise in a producer). Also: `crate/src/kernel/topo/validate.rs#pub const fn genus` and ~1137-1141
+on float sign noise in a producer; TOOL-310 since routed it through
+`geom::intersect::edges_cross`, which is that predicate gaining the band). Also: `crate/src/kernel/topo/validate.rs#pub const fn genus` and ~1137-1141
 say χ=2 + checks "certifies a sphere" — true of the abstract complex; the
 EMBEDDING is not checked (TOOL-305's counterexample passes the whole validator).
 And the guard asymmetry: `crate/src/command/tools/trim.rs#fn commit`'s irrefutable `let DrawnCurve::Polyline` is
@@ -26,9 +27,11 @@ a COMPILE tripwire; extrude's `CurvedProfileEdge` is a runtime `Err` a future
 author lifts silently (TOOL-313 audits this).
 
 **What done looks like.** One line at each of the TWO remaining unlanded sites:
-`crate/src/kernel/ops/terrain.rs#fn segments_cross` gains the bandless-crossing
+`crate/src/kernel/ops/terrain.rs#fn edges_cross_strict` gains the bandless-crossing
 caveat ("no `join` band — near-touches resolve on float sign noise in a
-producer"), and `crate/src/kernel/topo/validate.rs`'s genus docs gain the
+producer"; written when the predicate was the raw straddle — TOOL-310 since
+routed it through `geom::intersect::edges_cross`, making the caveat history),
+and `crate/src/kernel/topo/validate.rs`'s genus docs gain the
 qualification "certifies the abstract complex; embedding is not checked".
 Doc-only; no behaviour change. The SET-naming of the four signed-angle-sum
 copies is TOOL-322's, conditioned on its dedup disposition. The other seven

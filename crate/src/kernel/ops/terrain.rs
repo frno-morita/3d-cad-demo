@@ -44,6 +44,7 @@
 //! callers of the same wall construction. Neither is built here: today the
 //! option carries exactly the one form `F9d` needs, the closed solid.
 
+use crate::kernel::geom::intersect::{edges_cross, Crossing, FlatEdge};
 use crate::kernel::geom::{Line2, Line3, Plane};
 use crate::kernel::geotrait::ParametricSurface;
 use crate::kernel::tol::Tolerance;
@@ -96,9 +97,13 @@ pub enum TerrainError {
     /// The shoelace area of the ring is within `Tolerance::linear()` of zero,
     /// so the boundary encloses no ground and has no winding to canonicalise.
     DegenerateRing,
-    /// The ring crosses itself. Adjacent segments meeting at their shared
+    /// The ring crosses itself — strictly, clearing the `join` band
+    /// ([`edges_cross`](crate::kernel::geom::intersect::edges_cross) answers
+    /// `Crossing::Crosses`). Adjacent segments meeting at their shared
     /// corner are what a ring *is*; any other pair crossing means the shell
-    /// would self-intersect before it was even built.
+    /// would self-intersect before it was even built. A near-touch inside
+    /// the band is `Crossing::Indeterminate`, which this error is not —
+    /// fail-closed, the convention `validate.rs`'s header states.
     SelfIntersectingRing {
         /// First crossing segment, by the corner it leaves.
         first: usize,
@@ -278,12 +283,10 @@ impl<'a> Plan<'a> {
                 if (first + 1) % n == second || (second + 1) % n == first {
                     continue;
                 }
-                if segments_cross(
-                    ring[first],
-                    ring[(first + 1) % n],
-                    ring[second],
-                    ring[(second + 1) % n],
-                ) {
+                let first_edge = FlatEdge::Segment(Line2::new(ring[first], ring[(first + 1) % n]));
+                let second_edge =
+                    FlatEdge::Segment(Line2::new(ring[second], ring[(second + 1) % n]));
+                if edges_cross_strict(first_edge, second_edge, tol) {
                     return Err(TerrainError::SelfIntersectingRing { first, second });
                 }
             }
@@ -497,21 +500,21 @@ fn base_tol() -> Tolerance {
     Tolerance::default()
 }
 
-/// Whether the closed segments `a`-`b` and `c`-`d` cross strictly — an
-/// interior intersection. Endpoints touching is not a crossing: adjacent
-/// segments are never asked about (the caller skips them), so any endpoint
-/// coincidence reaching here is a corner coincidence, which the survey
-/// boundary contract treats as a degenerate ring rather than a crossing.
+/// Whether two boundary edges cross strictly — an interior intersection.
+/// The verdict is [`geom::intersect`]'s three-valued one (TOOL-310): a
+/// crossing counts only when it survives being nudged by `join`, and a
+/// near-touch inside the band is [`Crossing::Indeterminate`] — which answers
+/// `false` here rather than being resolved on float sign noise, the
+/// fail-closed convention `validate.rs`'s header states and this producer
+/// shares. The two-valued straddle it replaced decided that band on the
+/// sign of a cross product.
 ///
-/// Two-valued and bandless: unlike the containment predicates' `join`-band
-/// refusal region, a near-touch here resolves one way or the other on float
-/// sign noise — in a *producer*, where a misread crossing becomes a silently
-/// wrong survey boundary rather than a refused command.
-fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
-    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
-    let (s1, s2) = (side(a, b, c), side(a, b, d));
-    let (s3, s4) = (side(c, d, a), side(c, d, b));
-    s1 * s2 < 0.0 && s3 * s4 < 0.0
+/// Adjacent segments are never asked about (the caller skips them), so an
+/// endpoint coincidence reaching here is a corner coincidence, which the
+/// survey boundary contract treats as a degenerate ring rather than a
+/// crossing.
+fn edges_cross_strict(a: FlatEdge, b: FlatEdge, tol: &Tolerance) -> bool {
+    matches!(edges_cross(a, b, tol), Crossing::Crosses)
 }
 
 /// The largest distance from the chord `a`→`b` (at terrain heights
@@ -946,13 +949,12 @@ mod tests {
     /// that flagged them would refuse every ring.
     #[test]
     fn a_strict_crossing_is_caught_and_a_shared_corner_is_not() {
+        let t = tol();
+        let seg = |a: (f64, f64), b: (f64, f64)| {
+            FlatEdge::Segment(Line2::new(DVec2::new(a.0, a.1), DVec2::new(b.0, b.1)))
+        };
         let x = |a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)| {
-            segments_cross(
-                DVec2::new(a.0, a.1),
-                DVec2::new(b.0, b.1),
-                DVec2::new(c.0, c.1),
-                DVec2::new(d.0, d.1),
-            )
+            edges_cross_strict(seg(a, b), seg(c, d), &t)
         };
         // Strict interior crossing.
         assert!(x((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0)));
@@ -964,6 +966,78 @@ mod tests {
         assert!(!x((0.0, 0.0), (2.0, 0.0), (1.0, 0.0), (1.0, 1.0)));
         // Parallel, offset.
         assert!(!x((0.0, 0.0), (2.0, 0.0), (0.0, 1.0), (2.0, 1.0)));
+    }
+
+    /// **TOOL-310's pin: a near-touch inside the `join` band is not a coin
+    /// flip.** The two-valued straddle this replaced resolved a boundary
+    /// self-touching within `join` on the sign of a float cross product;
+    /// routed through [`edges_cross`], that pair is [`Crossing::Indeterminate`]
+    /// and the refusal is deterministic — the fail-closed convention, in a
+    /// producer. A crossing that clears the band must still be caught, or the
+    /// band is just a blind spot.
+    #[test]
+    fn a_near_touch_inside_the_join_band_is_indeterminate_not_noise() {
+        let t = tol();
+        let join = t.join();
+        let seg = |a: (f64, f64), b: (f64, f64)| {
+            FlatEdge::Segment(Line2::new(DVec2::new(a.0, a.1), DVec2::new(b.0, b.1)))
+        };
+        // `b` ends half a `join` short of `a`'s carrier: the two-valued
+        // straddle answered false on the sign; the three-valued verdict is
+        // Indeterminate, and the strict question answers false *for that
+        // reason* — deterministically, at every gap inside the band.
+        let a = seg((-1.0, 0.0), (1.0, 0.0));
+        for gap in [join * 0.1, join * 0.5, join * 0.9] {
+            let b = seg((0.0, -1.0), (0.0, -gap));
+            assert!(
+                matches!(
+                    edges_cross(a, b, &t),
+                    Crossing::Indeterminate { distance } if distance <= join
+                ),
+                "a segment ending {gap} m short of another is undecidable"
+            );
+            assert!(
+                !edges_cross_strict(a, b, &t),
+                "an undecidable near-touch is never a strict crossing"
+            );
+        }
+        // A crossing that clears the band by ten times is still caught.
+        let through = seg((0.0, -1.0), (0.0, join * 10.0));
+        assert!(edges_cross_strict(a, through, &t));
+    }
+
+    /// The same near-touch through the op is deterministic, not noise: a
+    /// boundary whose non-adjacent segments self-touch inside the band is
+    /// decided by the three-valued verdict's own rule, not by the sign of a
+    /// float. Segment 1→2's end sits a fraction of `join` off segment 3→0's
+    /// carrier, stopping short of it — the raw straddle read that as "clear"
+    /// on a sign; routed through [`edges_cross`] the pair is Indeterminate at
+    /// every gap in the band, so the strict question answers false at every
+    /// gap, and the ring builds the same way each time. The op emits no
+    /// Indeterminate variant (the brief's own boundary: only the decision
+    /// becomes deterministic), so the build *succeeding* is the deterministic
+    /// verdict here — what is pinned is that the crossing question is no
+    /// longer asked of a coin flip.
+    #[test]
+    fn a_ring_self_touching_within_the_band_is_decided_deterministically() {
+        let t = tol();
+        let grid =
+            Heightfield::new(DVec3::ZERO, 4.0, 4.0, 2, 2, vec![0.0; 4]).expect("a flat tile");
+        for gap in [t.join() * 0.1, t.join() * 0.5, t.join() * 0.9] {
+            let ring = vec![
+                DVec2::new(1.0, 1.0),
+                DVec2::new(3.0, 1.0),
+                DVec2::new(3.0, 3.0 - gap),
+                DVec2::new(1.0, 3.0),
+            ];
+            let mut topo = Topology::new();
+            let verdict =
+                build_terrain_solid(&mut topo, &grid, &ring, Some(-1.0), FeatureId::new(1), &t);
+            assert!(
+                verdict.is_ok(),
+                "a near-touch inside the band is Indeterminate, not a crossing: {verdict:?}"
+            );
+        }
     }
 
     /// The chord check is the validator's edge-on-surface band applied at

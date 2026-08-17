@@ -12,9 +12,12 @@
 //! # Why one home rather than a copy each
 //!
 //! Three callers want this question answered. `extrude`'s
-//! `check_crossing_segments` asks it today; `check_loop_containment` in
-//! `kernel/topo/validate.rs` shares the same corner-level blind spot and is the
-//! second (`IDEA-69`); `snap.rs`'s unbuilt `Intersection` is the third. **D21**
+//! `check_crossing_segments` asks it today; `terrain`'s survey-boundary
+//! crossing check routes here since TOOL-310 (its two-valued straddle was the
+//! fourth private copy this section once warned stood unmentioned);
+//! `check_loop_containment` in `kernel/topo/validate.rs` shares the same
+//! corner-level blind spot and is the third (`IDEA-69`); `snap.rs`'s unbuilt
+//! `Intersection` is the fourth. **D21**
 //! is the repo's precedent for duplicating a primitive instead of sharing it,
 //! and it turns entirely on refusing an *upward* dependency — that reason is
 //! absent here, because `kernel/geom` sits **below** `kernel/ops`, `kernel/topo`
@@ -29,7 +32,7 @@
 //! edges meeting at a corner should be skipped, and which error a crossing
 //! raises are all questions about the caller's own data, and
 //! `check_crossing_segments` in `kernel/ops/extrude.rs` is the worked example of
-//! what stays behind.
+//! what stays behind (`terrain.rs`'s `Plan::new` loop is the second).
 //!
 //! # The extension this shape leaves room for (D12): the arc arm
 //!
@@ -122,8 +125,9 @@ pub enum Crossing {
 /// One edge, in the plane its caller flattened it into.
 ///
 /// An enum over a single variant, and deliberately so (**D12**). A caller's
-/// traversal — `check_crossing_segments` in `kernel/ops/extrude.rs` is the one
-/// that exists — asks one question of every pair of edges, "do these two
+/// traversal — `check_crossing_segments` in `kernel/ops/extrude.rs` and the
+/// survey-boundary loop in `kernel/ops/terrain.rs`'s `Plan::new` are the two
+/// that exist — asks one question of every pair of edges, "do these two
 /// cross?", and routes it through [`edges_cross`]. When a curved profile edge
 /// becomes legal, or when `snap.rs`'s `Intersection` arrives carrying arcs, an
 /// in-plane arc lands here as a second variant and the pairwise dispatch grows a
