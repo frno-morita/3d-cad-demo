@@ -64,6 +64,11 @@ import {
   type LineageNode,
   type RevisionInfo,
 } from "./persistence";
+// The bundled sample DEM (`TOOL-374`), as an emitted asset URL rather than
+// module content — see `SAMPLE_SITE_URL` for why `?url` and not `public/` or
+// `?raw`. Vite's client types declare the `?url` suffix; the value is the
+// hashed path the browser fetches.
+import sampleSiteUrl from "./sample-site.asc?url";
 
 export type Status = "idle" | "initializing" | "ready" | "unsupported" | "error";
 
@@ -483,6 +488,31 @@ const TERRAIN_IMPORT_FORMAT: FileFormat = {
   description: "Esri ASCII grid DEM",
   mime: "application/octet-stream",
 };
+
+/**
+ * The bundled sample site's bytes, as a URL Vite emits (`TOOL-374`).
+ *
+ * A `?url` import rather than a `public/` path on purpose: Vite resolves it at
+ * build time, so a renamed or deleted asset is a **build error** instead of a
+ * 404 the user meets in the affordance — and the emitted name is
+ * content-hashed, so a later edit to the grid cannot be served from a stale
+ * cache. `?raw` would inline the grid into the JS bundle, which is the one
+ * thing this row's brief rules out.
+ *
+ * The extension the fetch-and-route shape leaves room for (D12): further
+ * sample documents (a wall set, a survey DXF) are one more import and one more
+ * call to the door below — no loader, no manifest, no boot-time work.
+ */
+const SAMPLE_SITE_URL: string = sampleSiteUrl;
+
+/**
+ * What the sample site is called when it reaches the import flow.
+ *
+ * The name the file notice and the import record quote, so it reads like the
+ * file a user would have picked — a synthetic tile, named as one, never
+ * implying survey provenance it does not have.
+ */
+const SAMPLE_SITE_NAME = "sample-site.asc";
 
 /**
  * `name` with `extension` in place of the one it has.
@@ -1167,9 +1197,16 @@ export class AuroraState {
    *
    * Derived in {@link refreshObjects} from the same pull that rebuilds
    * `objects` (a summary whose label is `IfcSite`), not a separate boundary
-   * read: the label is already "what the model calls this thing", and the
-   * starter scene holds no Site, so this is `false` on a fresh boot and the
-   * surface-snap note stays shut until terrain is actually imported.
+   * read: the label is already "what the model calls this thing".
+   *
+   * `false` before the first refresh, and `true` on a fresh boot **since
+   * `TOOL-365`**, whose seed scene mints a `Site` from a synthetic heightfield
+   * exactly as the DEM import does (`objects.rs#fn seed_site`). The clause
+   * here previously said the starter scene held none; that was true when
+   * `TOOL-333` wrote it and is not true now. What reads this: the surface-snap
+   * note, and the sample-site affordance (`TOOL-374`), which offers itself
+   * only while this is `false` — a cleared, new or opened document with no
+   * terrain in it.
    */
   hasSite = $state(false);
   /**
@@ -2548,8 +2585,46 @@ export class AuroraState {
   }
 
   /**
-   * The shared door behind both terrain routes (`TOOL-161`): deliver the
-   * bytes, then submit the command.
+   * Load the bundled sample site: fetch the shipped synthetic `.asc` and hand
+   * its bytes to the same door a dropped file takes (`TOOL-374`).
+   *
+   * **The teaching value is the flow, so the flow is not bypassed.** This
+   * arrives at `#terrain` exactly where `importTerrainBytes` does, which parks
+   * the bytes and submits `ImportTerrain` — so the user answers the same
+   * window/`All`, `Stride=`, `Datum=` and `Base=` questions as with survey
+   * data, and the grid is the only thing that came pre-supplied. Nothing is
+   * minted at boot: the fetch happens on the click and nowhere else.
+   *
+   * It calls the private door rather than the public {@link importTerrainBytes}
+   * because that method is itself a `#whileBusy` wrapper, and a nested call
+   * would hit the `fileBusy` guard and return having done **nothing** — the
+   * failure would be a silent no-op, which is the worst shape available here.
+   * One wrapper, one guard, and the fetch inside it so a slow network disables
+   * the File buttons for its duration like any other file operation.
+   *
+   * A failed fetch is a *notice*, not an error: the bundled asset is missing
+   * or unreachable, which the user cannot act on and did not cause, so it
+   * reads as one sentence rather than a thrown-error banner.
+   */
+  async loadSampleSite(): Promise<void> {
+    await this.#whileBusy("Could not load the sample site", async () => {
+      if (this.viewingRevision !== null) return;
+      const response = await fetch(SAMPLE_SITE_URL);
+      if (!response.ok) {
+        this.fileNotice = `No sample site loaded: the bundled ${SAMPLE_SITE_NAME} could not be read (${response.status}).`;
+        return;
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      this.#terrain({ name: SAMPLE_SITE_NAME, bytes });
+    });
+  }
+
+  /**
+   * The shared door behind every terrain route (`TOOL-161`): deliver the
+   * bytes, then submit the command. Three reach it today — the picker
+   * (`importTerrain`), a dropped file (`importTerrainBytes`) and the bundled
+   * sample (`loadSampleSite`, `TOOL-374`) — and they differ only in where the
+   * bytes came from, which is the whole reason this is one method.
    *
    * A `false` return from `importTerrainBytes` is the parser's refusal, which
    * the door logs as a warning rather than throwing — so the notice here is

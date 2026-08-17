@@ -547,6 +547,45 @@
     NOT pointer-events-none — the ✕ has to be clickable, which the gesture
     legend below never needed.
   -->
+  <!--
+    The sample-site affordance (`TOOL-374`). Terrain is the one thing the site
+    verbs cannot be tried without: Drape, Contour, ContourLabel, Section-on-site
+    and `SnapKind.Surface` all refuse with "import one with ImportTerrain first"
+    while the document holds no `Site`, and until this button existed the only
+    way past that sentence was owning an Esri `.asc`.
+
+    Shown exactly when the refusal is reachable — the document has no terrain
+    (`hasSite`) and is editable (`viewingRevision === null`; a viewing copy
+    edits nothing, `F8`). Since `TOOL-365` the starter scene seeds a Site, so a
+    fresh boot does NOT show this: it appears after Clear, on a new document, or
+    on an opened one with no terrain, which is precisely when the verbs are dead
+    surface. It offsets below the orientation hint when both are up, because the
+    two can genuinely coexist (a toolbar Clear does not submit a command, so it
+    does not dismiss that hint).
+
+    The click routes the bundled grid through the ordinary import flow, so what
+    follows is the `ImportTerrain` window prompt — the button supplies a file,
+    not an outcome.
+  -->
+  {#if aurora.status === "ready" && !aurora.hasSite && aurora.viewingRevision === null}
+    <div
+      class="absolute left-1/2 -translate-x-1/2 {aurora.firstRunHint
+        ? 'top-14'
+        : 'top-3'}"
+    >
+      <button
+        type="button"
+        class="bg-background/90 text-muted-foreground hover:text-foreground flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs shadow-sm disabled:opacity-50"
+        title="Import a small bundled sample DEM, so the terrain commands have a site to work on"
+        disabled={aurora.fileBusy}
+        onclick={() => aurora.loadSampleSite()}
+      >
+        <span>No terrain in this document —</span>
+        <span class="text-foreground font-medium">load the sample site</span>
+      </button>
+    </div>
+  {/if}
+
   {#if aurora.status === "ready" && aurora.firstRunHint}
     <div
       class="bg-background/90 text-muted-foreground absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-sm"
