@@ -1,0 +1,1 @@
+TOOL-420	TOOL-419	crate/src/command/tools/mod.rs	Explode over curves (extends explode.rs): a free polyline explodes to its segment polylines (Polyline::segments, one undo record); Site-parented contours and recipe-held footprints refuse by name -- trim.rs's add_curve-parenthood seam stated as policy
