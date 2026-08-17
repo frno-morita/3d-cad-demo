@@ -22,6 +22,21 @@ agents understand this and don't run the full suite until their chunk goes
 green", and "print what chunk a failed test belongs to so the agent knows
 where to debug".
 
+Measured again mid-TOOL-396 (same day, the session that filed this note):
+TWO further wrong-assumption waits, both of the shape this row exists to
+kill. (a) A `done` refusal was diagnosed by running the full gate REPEATEDLY
+and grepping its stream for FINDING/FAILED, burning minutes per guess, when
+`./scripts/task.sh done <id> <who> > /tmp/done.log 2>&1; rc=$?` writes the
+whole verdict to a file in one run and the failing leg reads in full — the
+user's exact words: "log it to a file so we can read all instead of guessing
+with grep." (b) The refusing leg was `shellcheck -- scripts/task_selftest.sh`
+— a leg the agent did not know the gate HAD, because the Commands table and
+the Testing-conventions section name tests/lint/clippy/fmt/wasm and never
+shellcheck, so a session editing only the selftest was refused by a leg it
+assumed did not exist. Both are the same defect: the gate's full leg list
+and the log-to-a-file habit are written down nowhere an agent reads before
+its first refusal.
+
 **What done looks like.**
 1. AGENTS.md's `task.sh selftest` Commands-table row (and/or the Testing
    conventions section) states the loop explicitly: debug with
@@ -35,6 +50,16 @@ where to debug".
    obvious from the log alone.
 3. A selftest pin: a fixture check forced red in a scratch chunk reports
    that chunk's identity; the green suite is untouched.
+4. AGENTS.md names the gate's FULL leg list where an agent reads it before
+   its first refusal: citations, citations (own brief), tests, clippy, fmt,
+   wasm, AND `shellcheck -- scripts/task_selftest.sh` — the leg nobody
+   suspects when editing only the selftest (measured mid-TOOL-396). The
+   `check:core` row's "the four legs `done` runs" phrasing is corrected at
+   the same time — `done` runs more than four.
+5. AGENTS.md's `done` guidance adds the log-to-a-file habit, measured
+   mid-TOOL-396 against grep-the-stream: on a refusal, run
+   `./scripts/task.sh done <id> <who> > /tmp/done.log 2>&1; rc=$?` ONCE and
+   read the file — do not re-run the multi-minute gate per grep guess.
 
 **What it must not do.** Do not change what the full suite runs or its exit
 codes — `done`'s gate and CI keep the whole-suite contract. Do not weaken
@@ -44,7 +69,10 @@ threading the section text into FAIL lines needs state, it must survive the
 `eval "$(chunk_text ...)"` worker shape. Do not renumber chunks or add
 markers; chunk identity must stay derived from the `# @chunk` markers
 themselves. Deps on TOOL-386/388/389/392 are load-bearing: this row edits
-the same files and lands after them.
+the same files and lands after them. Criteria 4-5 are AGENTS.md edits ONLY
+— they document the gate as it exists, never touch the legs themselves, and
+they must not drift into re-arguing which legs `done` should run (that is
+not this row).
 
 **The extension it leaves room for (D12).** Naming the failing chunk is the
 thin end of self-locating test output: the same channel later carries the

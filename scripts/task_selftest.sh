@@ -3940,6 +3940,97 @@ expect_status 0 "status on a pure-coordination board"
 expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "S T" \
   "a pure-coordination board is unchanged in order -- same key everywhere, id decides"
 
+# ------------------------------------------------------- graph scale (TOOL-396)
+#
+# The 2026-08-17 wedge: a stale ~500-row workspace snapshot fed the board-
+# order closure 500 active nodes, the O(n^3) reach[ii,jj] array ate 27G/20G/
+# 11G in orphaned sorts, and nothing in the suite exercised a graph above
+# SIX rows. TOOL-395 deleted the closure from the hot path; this section is
+# what keeps it from coming back green. The fixture's expected order is
+# DERIVED from the documented sort rule (pins, then direct dependents desc,
+# then kind, then wave, then natural id -- the comment block above
+# ordered_rows), computed by an independent sort in this file, NOT pinned by
+# hand: an expectation copied from observed output rubber-stamps whatever
+# the code does, which is the vacuous test this suite exists to forbid.
+# The graph is a strict chain (300 rows) over a wide fan (200 leaves): every
+# row is an active node -- sparse rows would skip the edge pass and pass
+# vacuously. A poisoned-cycle graph then asserts the cycle witness FIRES
+# instead of hanging. Wall-clock bounds are SECONDS-based and coarse (an
+# order of magnitude over healthy) -- never RSS, which has no portable
+# probe on the macOS/bash-3.2 floor.
+
+section "graph scale: a wired ~500-row chain+fan board orders by the"
+echo    "documented rule, derived not pinned, and fast (TOOL-396)"
+
+scale_t0=$SECONDS
+{
+  printf 'CHAIN000|-|crate/src/c000.rs|Chain root\n'
+  for i in $(seq 1 299); do
+    printf 'CHAIN%03d|CHAIN%03d|crate/src/c%03d.rs|Chain link %d\n' "$i" "$((i - 1))" "$i" "$i"
+  done
+  printf 'FANROOT|-|crate/src/fan.rs|Fan root\n'
+  for i in $(seq 1 200); do
+    printf 'FAN%03d|FANROOT|crate/src/f%03d.rs|Fan leaf %d\n' "$i" "$i" "$i"
+  done
+} > "$LINTBOX/.aurora-scale-rows"
+while IFS= read -r line; do scale_rows+=("$line"); done < "$LINTBOX/.aurora-scale-rows"
+
+# The independent reference: recompute each row's key from the sort rule in
+# the fixture file itself (dcnt = direct dependents, wave = longest-path
+# depth) and emit ids in key order. This duplicates the RULE, never the
+# implementation -- a hand-pinned order was tried first and drifted twice in
+# one session, which is why the reference is computed.
+{
+  # dcnt per row: how many rows name this one as a dep.
+  awk -F'|' '{ if ($2 != "-") { n = split($2, d, ","); for (i = 1; i <= n; i++) dcnt[d[i]]++ } rows[NR] = $1; dep[NR] = $2 }
+    END {
+      # longest-path depth by relaxation, the documented wave rule.
+      for (i = 1; i <= NR; i++) wave[rows[i]] = 0
+      changed = 1; passes = 0
+      while (changed && passes < NR) {
+        passes++; changed = 0
+        for (i = 1; i <= NR; i++) {
+          if (dep[i] == "-") continue
+          n = split(dep[i], d, ",")
+          for (j = 1; j <= n; j++) if (wave[d[j]] + 1 > wave[rows[i]]) { wave[rows[i]] = wave[d[j]] + 1; changed = 1 }
+        }
+      }
+      for (i = 1; i <= NR; i++)
+        printf "%010d~%010d~%s\n", 999999999 - (dcnt[rows[i]] + 0), wave[rows[i]], rows[i]
+    }' "$LINTBOX/.aurora-scale-rows" | LC_ALL=C sort | cut -d~ -f3
+} > "$LINTBOX/.aurora-scale-expected"
+
+lint_graph "${scale_rows[@]}"
+unset scale_rows
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status on the 501-row wired board"
+expect_eq "$(order_ids)" "$(cat "$LINTBOX/.aurora-scale-expected")" \
+  "the board order matches an independent derivation of the documented sort rule (direct dependents, wave, id)"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 0 "lint on the 501-row wired board"
+expect_out "0 finding(s)" "and clean -- scale alone finds nothing"
+scale_elapsed=$((SECONDS - scale_t0))
+expect_eq "$([ "$scale_elapsed" -lt 60 ] && echo under)" "under" \
+  "the whole scale chapter (build + derive + status + lint) ran in ${scale_elapsed}s, under the 60s coarse bound -- healthy is seconds"
+rm -f "$LINTBOX/.aurora-scale-rows" "$LINTBOX/.aurora-scale-expected"
+
+section "graph scale: a poisoned cycle STOPS at the pass cap -- the witness"
+echo    "fires and the command returns, it never hangs (TOOL-396)"
+
+cyc_t0=$SECONDS
+lint_graph \
+  'X|Y|crate/src/x.rs|One half of the poisoned pair'\
+  'Y|X|crate/src/cy.rs|Other half'\
+  'Z|-|crate/src/cz.rs|A root beside it'
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status survives the cycle (the wave cap bottoms the rows out)"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 1 "lint reports the cycle"
+expect_out "dependency cycle" "tagged as the cycle it is"
+cyc_elapsed=$((SECONDS - cyc_t0))
+expect_eq "$([ "$cyc_elapsed" -lt 30 ] && echo under)" "under" \
+  "and the poisoned chapter returned in ${cyc_elapsed}s -- a wedged closure would burn the harness timeout instead"
+
 section "the printed wave is DERIVED on read (TOOL-340): there is no stored"
 echo    "numeral to print -- the 'wave 36' premise that steered an evaluation"
 echo    "(TOOL-287) cannot exist as a bare fact because the numeral is computed"
