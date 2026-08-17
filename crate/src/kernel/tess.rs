@@ -3967,8 +3967,8 @@ mod tests {
         assert_eq!(2 * cells_x * cells_y, 2, "one strided cell, two triangles");
     }
 
-    /// **The brief's third done-condition.** Every vertex a strided mesh emits
-    /// is a grid sample *the walk keeps* — measured ground, never an
+    /// **The brief's third done-condition (TOOL-145).** Every vertex a strided
+    /// mesh emits is a grid sample *the walk keeps* — measured ground, never an
     /// interpolation invented between samples, and never a sample the stride
     /// dropped. The one exception is the exact path's own: a boundary clip
     /// corner, which is a point *on* the bilinear patch by construction. On
@@ -4013,7 +4013,159 @@ mod tests {
         }
     }
 
-    /// **The brief's fourth done-condition.** The error bound is *computed
+    /// **TOOL-309: the vertex-is-a-measured-sample invariant, beside the
+    /// triangle-count pin.** The count pin above asserts the *shape* of a
+    /// strided mesh; a stride bug that interpolates vertices passes it. This
+    /// asserts the *content*: every vertex the strided mesh emits is one of
+    /// the source heightfield's own samples, to the f32 band the upload
+    /// narrows to — for k = 1, 8, 64 at a small (65×65) grid, the strides a
+    /// display actually walks (1 the exact path, 8 a working LOD, 64 a
+    /// silhouette's).
+    ///
+    /// The fixture is larger than the pyramid's so the largest stride has
+    /// interior cells to drop: a fully-covered 65×65 gentle terrain (an
+    /// analytic surface no two samples of which agree in z), whose top loop
+    /// runs on the grid's outermost samples, so every cell is covered whole
+    /// and no clip corner — the one vertex class the invariant excepts — is
+    /// emitted at all. The backdrop's vertices sit past the top's and are
+    /// not the assertion's subject.
+    #[test]
+    fn a_strided_meshs_vertices_are_all_measured_samples() {
+        // A 65×65 grid at 0.5 m spacing: stride 64 walks 0, 64 in each
+        // direction (two kept samples per axis, one strided cell), stride 8
+        // walks 0, 8, …, 64 (nine per axis), stride 1 is the exact path's
+        // own walk — the three cases together cover a stride that divides
+        // the grid's extent exactly and one that is it.
+        const N: usize = 65;
+        let mut elevations = Vec::with_capacity(N * N);
+        for j in 0..N {
+            for i in 0..N {
+                // A gentle, distinct-per-sample surface: no two samples
+                // share a z, so an interpolated vertex can never pass for
+                // a measured one by coincidence.
+                elevations.push((i as f64 * 0.7 + j as f64 * 1.3).sin() * 0.4 + 2.0);
+            }
+        }
+        // The full-extent, fully-covering boundary: the loop runs the grid's
+        // outermost samples, so every cell is covered whole and no clip
+        // corner — the one vertex class the invariant excepts — is emitted
+        // at all. A one-face shell, so the mesh is the top alone: no
+        // backdrop's vertices to count past.
+        let (topo, solid) = {
+            let grid =
+                crate::kernel::topo::Heightfield::new(DVec3::ZERO, 0.5, 0.5, N, N, elevations)
+                    .expect("a 65x65 grid");
+            let feature = FeatureId::new(1);
+            let name = |role: NameRole| PersistentName::new(feature, role);
+            let (w, h) = ((N - 1) as f64 * 0.5, (N - 1) as f64 * 0.5);
+            let z0 = grid.elevations()[0];
+            let corners = [
+                DVec3::new(0.0, 0.0, z0),
+                DVec3::new(w, 0.0, z0),
+                DVec3::new(w, h, z0),
+                DVec3::new(0.0, h, z0),
+            ];
+            let mut topo = Topology::new();
+            let vs: Vec<_> = corners
+                .iter()
+                .map(|&p| topo.add_vertex(p, name(NameRole::Body)))
+                .collect();
+            let mut es = Vec::with_capacity(4);
+            for j in 0..4 {
+                let k = (j + 1) % 4;
+                es.push(
+                    topo.add_edge(
+                        vs[j],
+                        vs[k],
+                        crate::kernel::topo::Curve::Line(Line3::new(corners[j], corners[k])),
+                        name(NameRole::Body),
+                    )
+                    .expect("live vertices"),
+                );
+            }
+            let uses: Vec<EdgeUse> = (0..4)
+                .map(|j| {
+                    EdgeUse::with_pcurve(
+                        es[j],
+                        Orientation::Forward,
+                        crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                            corners[j].truncate(),
+                            corners[(j + 1) % 4].truncate(),
+                        )),
+                    )
+                })
+                .collect();
+            let loop_id = topo.add_loop(uses).expect("live edges");
+            let face = topo
+                .add_face(
+                    Surface::Heightfield(grid),
+                    Orientation::Forward,
+                    loop_id,
+                    vec![],
+                    name(NameRole::Body),
+                )
+                .expect("live loop");
+            let shell = topo.add_shell(vec![face]).expect("live face");
+            let solid = topo
+                .add_solid(shell, vec![], name(NameRole::Body))
+                .expect("live shell");
+            (topo, solid)
+        };
+
+        let face = topo.face(topo_first_face(&topo, solid)).expect("live");
+        let Surface::Heightfield(grid) = face.surface() else {
+            panic!("the fixture's first face is the heightfield");
+        };
+        let (dx, dy) = grid.spacing();
+        let origin = grid.origin();
+        // The top is the whole mesh (a one-face shell): its vertex count is
+        // the kept walk's outer product, no clip corners exist to add to it,
+        // and there is no backdrop to count past.
+        for k in [1usize, 8, 64] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let mesh = strided_mesh(&topo, solid, stride);
+            let kept_i = stride.kept(N);
+            let kept_j = stride.kept(N);
+            let top_vertices = kept_i.len() * kept_j.len();
+            assert_eq!(
+                mesh.vertices.len(),
+                top_vertices,
+                "stride {k}: every emitted vertex is a kept sample's slot"
+            );
+            // The grid-snap itself is guarded: a vertex that does not land
+            // on a sample's (x, y) fails HERE, with its own message, rather
+            // than silently rounding to a sample it is not.
+            for v in mesh.vertices.iter().take(top_vertices) {
+                let (px, py) = (f64::from(v.position[0]), f64::from(v.position[1]));
+                let pz = v.position[2];
+                let fi = (px - origin.x) / dx;
+                let fj = (py - origin.y) / dy;
+                let i = fi.round();
+                let j = fj.round();
+                assert!(
+                    i >= 0.0 && j >= 0.0 && i < N as f64 && j < N as f64,
+                    "stride {k}: ({px}, {py}) is off the grid"
+                );
+                assert!(
+                    (fi - i).abs() < 1e-4 && (fj - j).abs() < 1e-4,
+                    "stride {k}: ({px}, {py}) snaps to ({i}, {j}) but is not on a sample: \
+                     ({fi}, {fj}) in grid units — an interpolated vertex"
+                );
+                let (i, j) = (i as usize, j as usize);
+                assert!(
+                    kept_i.contains(&i),
+                    "stride {k} emitted a dropped column {i}"
+                );
+                assert!(kept_j.contains(&j), "stride {k} emitted a dropped row {j}");
+                // Bit-near, not bit-exact: the position arrived narrowed to
+                // f32, so the comparison band is the upload's own.
+                let sample = grid.elevations()[j * N + i] as f32;
+                assert_eq!(pz, sample, "stride {k}: vertex z is not the sample's");
+            }
+        }
+    }
+
+    /// **The brief's fourth done-condition (TOOL-145).** The error bound is *computed
     /// from the grid* and it is an upper bound on what the display draws:
     /// measured per dropped sample against the strided cell's bilinear
     /// interpolant, so a flat grid bounds at zero at every stride, a stride

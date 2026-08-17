@@ -3846,6 +3846,32 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       nothing. Suite: 2004 lib tests pass, 2 ignored; all four
       `check:core` legs green.
 
+- [x] `TOOL-309` — the strided heightfield's vertex-is-a-measured-sample
+      invariant, asserted beside the triangle-count pin. **Done 2026-08-17**
+      (`lumen.20260817-061050-25e`). The count pin
+      (`a_strided_mesh_has_the_walks_vertex_and_triangle_counts`) asserts
+      the *shape* of a strided mesh; a stride bug that interpolates
+      vertices passes it — the available invariant is content: every
+      displayed vertex is a measured sample. The new test
+      (`a_strided_meshs_vertices_are_all_measured_samples`, beside the
+      count pin in `crate/src/kernel/tess.rs`) builds a fully-covered
+      65×65 analytic terrain (a gentle sin surface, no two samples sharing
+      a z, so an interpolated vertex cannot pass for a measured one by
+      coincidence) and asserts for k = 1, 8, 64 — the exact path, a working
+      LOD, and a silhouette's stride, the last with interior cells to drop
+      at that grid size — that every emitted vertex snaps onto a grid
+      sample's `(x, y)` (the snap itself guarded, so an off-sample vertex
+      fails with its own message rather than silently rounding), is a
+      column and row the walk KEEPS, and carries that sample's z to the
+      f32 band the upload narrows to. A one-face shell keeps the fixture
+      free of clip corners — the one vertex class the invariant excepts
+      (a boundary clip corner is on the strided bilinear patch by
+      construction, and TOOL-129's clip tests own it) — and of backdrop
+      vertices, so the whole mesh is the assertion's subject. The count
+      pin stays: it guards the index arithmetic, the new assertion guards
+      the content. Suite: 2026 lib tests pass, 2 ignored; all four
+      `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
