@@ -3872,6 +3872,29 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the content. Suite: 2026 lib tests pass, 2 ignored; all four
       `check:core` legs green.
 
+- [x] `TOOL-370` — the `Rotate` command: the transform family's third verb,
+      typed at last. **Done 2026-08-17** (`skypilot.20260817-061003-8e3`).
+      The gumball could rotate all along; the command line could not — a
+      Rhino/AutoCAD user typing `ro` got Unknown. `RotateTool` in
+      `command/tools/transform.rs` is a sibling of `Displace`, not a third
+      `Verb`: it collects a centre, then the angle as typed **degrees**
+      (`45` at the `Expect::Number` prompt — a bare `<45` polar at a point
+      prompt arrives pre-resolved as a *point*, the half-answer the module
+      docs name) or as **two picks** (base→reference swung to base→second,
+      measured by `atan2` of the out-of-plane cross against the in-plane
+      dot). The axis is the active CPlane's normal via `Tool::set_context`,
+      world Z by default — Rhino's `Rotate` in the plan viewport, and the
+      axis the gumball's rotate handles already use. The commit is the
+      gumball's own path: `transform_solid` with a translation sandwich
+      about the centre, behind the family's cloned-snapshot rollback, one
+      undo record; curves rotate in place and keep their handles (`4.11`'s
+      rule). A repeated pick (reference = centre) refuses `NoAngleThrough`
+      rather than measuring `atan2(0, 0)`. Registered beside Move/Copy; one
+      button in the Toolbar Transform group. No alias (`Ro` resolves by
+      unique prefix, D12). `Scale`/`Mirror`/`Array` land as siblings through
+      the same commit path. Suite: 2037 lib tests pass, 2 ignored; all four
+      `check:core` legs green; `svelte-check` clean.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

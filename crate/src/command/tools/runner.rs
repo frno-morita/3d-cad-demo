@@ -555,7 +555,7 @@ mod tests {
     use crate::command::tools::opening::{Door, Window};
     use crate::command::tools::polyline::Polyline;
     use crate::command::tools::rectangle::Rectangle;
-    use crate::command::tools::transform::{CopyTool, MoveTool};
+    use crate::command::tools::transform::{CopyTool, MoveTool, RotateTool};
     use crate::command::tools::trim::{Extend, Trim};
     use crate::command::tools::wall::WallTool;
     use crate::cplane::CPlane;
@@ -897,6 +897,9 @@ mod tests {
             .register::<CopyTool>(&mut registry)
             .expect("CopyTool");
         runner
+            .register::<RotateTool>(&mut registry)
+            .expect("RotateTool");
+        runner
             .register::<CPlaneTool>(&mut registry)
             .expect("CPlaneTool");
         runner.register::<Offset>(&mut registry).expect("Offset");
@@ -926,7 +929,7 @@ mod tests {
             refusals.is_empty(),
             "the product's own table must apply clean: {refusals:?}"
         );
-        assert_eq!(registry.len(), 30, "19 tools + 11 performed");
+        assert_eq!(registry.len(), 31, "20 tools + 11 performed");
         assert_eq!(
             resolves(&registry, "ex"),
             "Extend",

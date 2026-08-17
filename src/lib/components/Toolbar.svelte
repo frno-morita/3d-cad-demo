@@ -99,12 +99,17 @@
       label: "Transform",
       needsSelection: true,
       tools: [
-        // Both titles name the *selection* as the subject, because that is the
-        // one thing these two ask for and never prompt about: the core takes
-        // what is selected when the run starts and asks only for the two
-        // points (`command/tools/transform.rs`).
+        // The titles name the *selection* as the subject, because that is the
+        // one thing these ask for and never prompt about: the core takes
+        // what is selected when the run starts and asks only for the points
+        // (or the angle) — `command/tools/transform.rs`.
         { command: "Move", title: "Move the selection from a base point to a second point" },
         { command: "Copy", title: "Copy the selection from a base point to a second point" },
+        {
+          command: "Rotate",
+          title:
+            "Rotate the selection about a picked centre: type the degrees, or pick two points to show the angle",
+        },
       ],
     },
     {

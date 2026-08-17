@@ -92,7 +92,7 @@ use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
     apply_alias_plan_and_reservations, BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool,
     Distance, Door, Drape, Effect, Extend, ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome,
-    Polyline, Rectangle, Selection, ToolContext, ToolRunner, Trim, WallTool, Window,
+    Polyline, Rectangle, RotateTool, Selection, ToolContext, ToolRunner, Trim, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -700,6 +700,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // for Copy) are attached from `Registry::alias_plan` below, not here.
         runner.register::<MoveTool>(&mut registry),
         runner.register::<CopyTool>(&mut registry),
+        // `TOOL-370`'s `Rotate`: the family's third verb, over the gumball's
+        // own `transform_solid` path. No alias: `Ro` resolves by unique
+        // prefix (`Rectangle` shares only `r`..`re`), and the D12 argument
+        // is `Move`'s.
+        runner.register::<RotateTool>(&mut registry),
         // `5.1`'s `CPlane`, the first tool that writes drawing context rather
         // than the model: it reports `Effect::Context` and the runner sets the
         // session's plane from it, so nothing here changes. Its alias (`cpl`,

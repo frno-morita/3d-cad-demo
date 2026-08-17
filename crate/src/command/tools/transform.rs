@@ -1,4 +1,5 @@
-//! `Move` and `Copy` — the two typed transform commands. Task `4.6`.
+//! `Move`, `Copy` and `Rotate` — the typed transform commands. Tasks `4.6`
+//! and `TOOL-370`.
 //!
 //! # Why a tool and not a performed command
 //!
@@ -17,7 +18,7 @@
 //!   exactly the half that matters;
 //! - the seam a tool asks across (see the module docs of
 //!   [`super`]) means osnaps, Ortho, typed absolute/relative/polar coordinates
-//!   and `1.7`'s unit scaling all reach these two verbs with no work here.
+//!   and `1.7`'s unit scaling all reach these verbs with no work here.
 //!   `r5,0,0` at the second prompt is a typed displacement, which is how a
 //!   distance is entered exactly today;
 //! - the runner's one-undo-record-per-command rule then applies structurally.
@@ -25,12 +26,16 @@
 //! # The shape both verbs share
 //!
 //! Base point, then second point; the displacement between them is what is
-//! spent. That is deliberately the acquisition `Rotate`, `Scale` and `Mirror`
-//! reuse (**D12**) — a base point plus one more answer — so it lives in
-//! [`Displace`], which those verbs extend rather than copy. The named extension
-//! left open is Rhino's mid-drag numeric distance, where a typed number is read
-//! along the direction the cursor indicates: that needs a live cursor direction
-//! at the prompt, which is `3.4`'s acquisition state and not a tool's.
+//! spent. That is deliberately the acquisition `Scale` and `Mirror` reuse
+//! (**D12**) — a base point plus one more answer — so it lives in
+//! [`Displace`], which those verbs extend rather than copy. `Rotate` is a
+//! sibling rather than a third [`Verb`]: its second half collects an *angle*
+//! (typed degrees, or two picks about the base), not a second displacement, so
+//! it shares the selection state and the refusal vocabulary but not the
+//! state machine. The named extension left open is Rhino's mid-drag numeric
+//! distance, where a typed number is read along the direction the cursor
+//! indicates: that needs a live cursor direction at the prompt, which is
+//! `3.4`'s acquisition state and not a tool's.
 //!
 //! # What each verb spends the displacement on
 //!
@@ -69,8 +74,10 @@
 //! is the direction that ends with one path rather than two.
 
 use super::{Effect, Selection, Step, Tool, ToolError, Workspace};
+use crate::command::parser::Angle;
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::cplane::CPlane;
 use crate::kernel::ops::transform::{copy_solid, transform_solid};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
@@ -541,6 +548,286 @@ impl Tool for CopyTool {
     }
 }
 
+/// Which question [`RotateTool`] is waiting on.
+///
+/// The state is the base point, the reference pick and the answers in between,
+/// which is also the whole state machine — the same shape [`Displace`]'s two
+/// `Option`s take, split into an enum only because the typed and two-pick
+/// paths ask different second questions and a wrong-kind answer must re-ask
+/// *that* question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotateStep {
+    /// Nothing yet: ask for the rotation centre.
+    Base,
+    /// The centre is in: ask for the angle — typed degrees, or the reference
+    /// pick of a two-pick angle.
+    AngleOrReference,
+    /// The reference pick is in: ask for the second point of the angle.
+    Second,
+}
+
+/// `Rotate` — turn the selection about the active CPlane's normal, through a
+/// base point. Task `TOOL-370`.
+///
+/// **The third verb of the family, and a sibling rather than a third
+/// [`Verb`].** It reuses what `Move`/`Copy` established — the selection
+/// slices, the refusals, [`move_element`] and [`place_curve`]'s write halves,
+/// and `Displace::apply`'s everything-or-nothing rollback (re-stated at
+/// [`RotateTool::apply`]) — and collects an *angle* rather than a second
+/// displacement, which is why `Displace`'s two-point machine is not its
+/// state. The kernel path is the one the gumball already proves:
+/// [`transform_solid`] with a `from_translation(centre) * from_axis_angle *
+/// from_translation(-centre)` sandwich (`gumball.rs:776-778`), in the pure
+/// layer where **D40** lets it be tested at all.
+///
+/// **The axis is the active construction plane's normal**, pushed in through
+/// [`Tool::set_context`] at `start` and defaulted to world Z — Rhino's
+/// `Rotate` in the plan viewport, and the axis the gumball's rotate handles
+/// already turn about. A future `Rotate3D` (an axis from two picks) is a
+/// second tool over this one's commit, not a keyword on this one: the axis
+/// question is one this command deliberately does not ask.
+///
+/// **Typed degrees at the angle prompt, not polar syntax.** `<45` at an
+/// `Expect::Point` prompt is the parser's *polar coordinate* and arrives as
+/// an [`Answer::Point`] the tool would have to un-resolve — the half-answer
+/// the module docs name. So the second prompt is `Expect::Number`: `45`
+/// arrives as `Answer::Number(45)` read as degrees, and a click arrives as an
+/// `Answer::Point` the session synthesises from the pick — one prompt, both
+/// routes, which is exactly what `Prompt`'s `expect` means. `Scale` and
+/// `Mirror` land as siblings through the same commit path, and the gumball's
+/// mid-drag numeric entry (PLAN.md Phase 4) reuses the degrees parsing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RotateTool {
+    /// Where the machine is waiting.
+    step: RotateStep,
+    /// The rotation centre, `None` until picked.
+    base: Option<DVec3>,
+    /// The reference pick of a two-pick angle, held until the second pick
+    /// completes it. `None` on the typed route.
+    reference: Option<DVec3>,
+    /// The second pick of a two-pick angle. `None` until picked; a run with
+    /// `second` set is a run ready to commit.
+    second: Option<DVec3>,
+    /// The typed angle, `Some` once a number arrived at the angle prompt —
+    /// kept beside `reference` rather than over it, because the two routes
+    /// answer different prompts and a tool's state is what it was answered,
+    /// not one slot reused for two meanings.
+    typed: Option<Angle>,
+    /// The rotation axis: the active plane's normal, world Z until
+    /// [`Tool::set_context`] says otherwise (the runner calls it before
+    /// [`Tool::begin`], so a prompt never reads the default unless the run
+    /// genuinely started in the world frame).
+    axis: DVec3,
+    /// The curves selected when the run started — see [`Displace::curves`].
+    curves: Vec<DrawnCurveId>,
+    /// The elements selected when the run started, on the same terms.
+    elements: Vec<ElementId>,
+}
+
+impl Default for RotateTool {
+    fn default() -> Self {
+        Self {
+            step: RotateStep::Base,
+            base: None,
+            reference: None,
+            second: None,
+            typed: None,
+            axis: DVec3::Z,
+            curves: Vec::new(),
+            elements: Vec::new(),
+        }
+    }
+}
+
+impl RotateTool {
+    /// Nothing is selected, so there is no subject the angle could turn.
+    fn nothing_selected(&self) -> bool {
+        self.curves.is_empty() && self.elements.is_empty()
+    }
+
+    /// The prompt for the state the machine is in.
+    ///
+    /// Rhino's wordings, for [`Verb::base_prompt`]'s reason: "Center of
+    /// rotation" and "Angle or first reference point" are what a Rhino user's
+    /// hands already type against.
+    fn next_step(&self) -> Step {
+        if self.nothing_selected() {
+            return Step::Commit;
+        }
+        match self.step {
+            RotateStep::Base => Step::Ask(Prompt::point("Center of rotation")),
+            RotateStep::AngleOrReference => {
+                Step::Ask(Prompt::number("Angle or first reference point"))
+            }
+            RotateStep::Second => Step::Ask(Prompt::point("Second reference point")),
+        }
+    }
+
+    /// Take one answer, routing it by the prompt it arrived at.
+    ///
+    /// Re-asking rather than guessing, for [`Displace::advance`]'s reason and
+    /// one more: the angle prompt takes *two* kinds, so the one it did not
+    /// get is not automatically wrong — a point at it is the reference pick,
+    /// a number is the angle, and only a keyword re-asks.
+    fn route(&mut self, answer: &Answer) -> Step {
+        match (self.step, answer) {
+            (RotateStep::Base, Answer::Point(point)) => {
+                self.base = Some(*point);
+                self.step = RotateStep::AngleOrReference;
+            }
+            (RotateStep::AngleOrReference, Answer::Number(degrees)) => {
+                // Read as degrees, signed — `Answer::Number` is a bare scalar
+                // in metres only *because lengths are the session's business*
+                // (see `Expect::Number`); a tool that asked for an angle owns
+                // its unit, and degrees are what the prompt's words offer.
+                // `Angle` refuses a non-finite value at the boundary the way
+                // the parser's own angles are refused.
+                match Angle::from_degrees(*degrees) {
+                    Some(angle) => {
+                        self.typed = Some(angle);
+                        return Step::Commit;
+                    }
+                    None => return self.next_step(),
+                }
+            }
+            (RotateStep::AngleOrReference, Answer::Point(point)) => {
+                self.reference = Some(*point);
+                self.step = RotateStep::Second;
+            }
+            (RotateStep::Second, Answer::Point(point)) => {
+                self.second = Some(*point);
+                return Step::Commit;
+            }
+            _ => {}
+        }
+        self.next_step()
+    }
+
+    /// The signed angle from the base→reference direction to the base→second
+    /// direction about `axis`, or `None` when either direction has no usable
+    /// in-plane length.
+    ///
+    /// `atan2` of the signed out-of-plane cross against the in-plane dot, in
+    /// the plane perpendicular to the axis: the sign convention is the
+    /// right-hand rule about `axis`, so +90° about +Z carries +X to +Y —
+    /// matching the typed route and the gumball's `from_axis_angle` commit.
+    /// `None` when either pick *is* the base (within [`Tolerance::linear`]):
+    /// a zero direction has no angle about any axis, and refusing rather than
+    /// measuring `atan2(0, 0)` is the discipline [`CPlane`]'s constructors
+    /// hold two non-spanning hints to.
+    fn measured_angle(
+        &self,
+        base: DVec3,
+        from: DVec3,
+        to: DVec3,
+        tol: &Tolerance,
+    ) -> Option<Angle> {
+        let project = |vector: DVec3| vector - self.axis * vector.dot(self.axis);
+        let (u, v) = (project(from - base), project(to - base));
+        let unusable = |vector: DVec3| !vector.is_finite() || vector.length() < tol.linear();
+        if unusable(u) || unusable(v) {
+            return None;
+        }
+        Angle::from_radians(u.cross(v).dot(self.axis).atan2(u.dot(v)))
+    }
+
+    /// Apply the collected rotation, or say why not — [`Displace::apply`]'s
+    /// rules, re-stated for an angle rather than a displacement: everything
+    /// or nothing behind a cloned snapshot (a mid-loop refusal after several
+    /// writes restores the state from before the first), and Enter before
+    /// the angle is `Effect::Nothing` rather than a refusal. The
+    /// [`FeatureSeq`](super::FeatureSeq) stays outside the rollback for
+    /// `Displace::apply`'s reason: a burnt id costs a number, a reused one
+    /// costs two derivations the same persistent name.
+    fn apply(&self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
+        if self.nothing_selected() {
+            return Err(ToolError::NothingSelected);
+        }
+        let (Some(base), Some(angle)) = (self.base, self.angle(workspace.tol)?) else {
+            // Enter at any prompt before the angle ends the command with
+            // nothing done — Rhino's behaviour, and `Displace::apply`'s.
+            return Ok(Effect::Nothing);
+        };
+        let trans = DAffine3::from_translation(base)
+            * DAffine3::from_axis_angle(self.axis, angle.radians())
+            * DAffine3::from_translation(-base);
+
+        let rollback = workspace.state.clone();
+        match self.place(workspace, trans) {
+            Ok(()) => Ok(Effect::Model),
+            Err(error) => {
+                *workspace.state = rollback;
+                Err(error)
+            }
+        }
+    }
+
+    /// The run's angle from the collected state — typed if typed, measured if
+    /// picked, `None` if the run ended before either.
+    fn angle(&self, tol: Tolerance) -> Result<Option<Angle>, ToolError> {
+        match (self.typed, self.reference, self.second) {
+            (Some(angle), _, _) => Ok(Some(angle)),
+            (None, Some(reference), Some(second)) => {
+                let base = self.base.expect("the angle prompt follows the base");
+                self.measured_angle(base, reference, second, &tol)
+                    .ok_or(ToolError::NoAngleThrough)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The write half of [`RotateTool::apply`] — [`Displace::place`]'s order
+    /// (elements, then curves, selection order within each) so a refusal a
+    /// caller sees never depends on iteration order.
+    fn place(&self, workspace: &mut Workspace<'_>, trans: DAffine3) -> Result<(), ToolError> {
+        for &element in &self.elements {
+            move_element(workspace, element, trans)?;
+        }
+        let tol = workspace.tol;
+        for &curve in &self.curves {
+            place_curve(
+                &mut workspace.state.document,
+                curve,
+                trans,
+                &tol,
+                Verb::Move,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Tool for RotateTool {
+    fn spec() -> CommandSpec {
+        // No alias, for `MoveTool`'s reason: `Ro` already resolves this by
+        // unique prefix, and the alias that costs nothing is the one not
+        // taken.
+        CommandSpec::new("Rotate")
+    }
+
+    fn begin(&mut self) -> Step {
+        self.next_step()
+    }
+
+    fn advance(&mut self, answer: &Answer) -> Step {
+        self.route(answer)
+    }
+
+    fn set_selection(&mut self, selection: Selection<'_>) {
+        self.curves = selection.curves.to_vec();
+        self.elements = selection.elements.to_vec();
+    }
+
+    fn set_context(&mut self, cplane: CPlane) {
+        self.axis = cplane.z_axis();
+    }
+
+    fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
+        self.apply(workspace)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +946,407 @@ mod tests {
         tool.advance(&Answer::Point(from));
         tool.advance(&Answer::Point(to));
         tool.commit(&mut bench.workspace())
+    }
+
+    // ===================================================================
+    // `TOOL-370` — Rotate
+    //
+    // The assertions pin the two invariants a rotation owes: the shape is
+    // unchanged (volume through the divergence theorem) and the place is the
+    // rotated one (bounds through the same transform, applied exactly). The
+    // sign convention is the right-hand rule about the active plane's normal,
+    // shared with the typed route and the gumball: +90° about +Z carries +X
+    // to +Y.
+    // ===================================================================
+
+    /// The centre of a block's own footprint, so a quarter turn lands on a
+    /// predictable cell rather than a swathe of empty space.
+    const CENTRE: DVec3 = DVec3::new(2.5, 2.0, 0.0);
+
+    /// The axis-aligned bounds of the bench block's four footprint corners
+    /// under `turn`, at height range `z0..z1` — a rotated box is not the box
+    /// with rotated corners (a quarter turn swaps the corners' roles), so the
+    /// assertion maps every corner and takes the component-wise envelope.
+    fn turned_bounds(turn: impl Fn(DVec3) -> DVec3, z0: f64, z1: f64) -> (DVec3, DVec3) {
+        let corners = [
+            DVec3::new(0.0, 0.0, z0),
+            DVec3::new(5.0, 0.0, z0),
+            DVec3::new(5.0, 4.0, z0),
+            DVec3::new(0.0, 4.0, z0),
+        ];
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        for corner in corners {
+            let p = turn(corner);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        (min, DVec3::new(max.x, max.y, z1))
+    }
+
+    /// Drive a `RotateTool` through the base pick and one answer — a typed
+    /// angle or the reference pick — then commit. The two-pick route drives
+    /// `advance` a third time; see `run_rotate_picked`.
+    fn run_rotate(
+        bench: &mut Bench,
+        selection: Selection<'_>,
+        base: DVec3,
+        angle_degrees: f64,
+    ) -> Result<Effect, ToolError> {
+        let mut tool = RotateTool::default();
+        tool.set_selection(selection);
+        tool.begin();
+        tool.advance(&Answer::Point(base));
+        tool.advance(&Answer::Number(angle_degrees));
+        tool.commit(&mut bench.workspace())
+    }
+
+    /// The two-pick route: base, reference, second.
+    fn run_rotate_picked(
+        bench: &mut Bench,
+        selection: Selection<'_>,
+        base: DVec3,
+        reference: DVec3,
+        second: DVec3,
+    ) -> Result<Effect, ToolError> {
+        let mut tool = RotateTool::default();
+        tool.set_selection(selection);
+        tool.begin();
+        tool.advance(&Answer::Point(base));
+        tool.advance(&Answer::Point(reference));
+        tool.advance(&Answer::Point(second));
+        tool.commit(&mut bench.workspace())
+    }
+
+    #[test]
+    fn rotate_answers_to_its_rhino_name_with_no_options_and_no_alias() {
+        let spec = RotateTool::spec();
+        assert_eq!(spec.name(), "Rotate");
+        assert!(spec.options().is_empty(), "Rotate declares options");
+        assert!(
+            spec.aliases().is_empty(),
+            "`Ro` resolves by unique prefix; an accepted alias cannot be withdrawn (D12)"
+        );
+    }
+
+    #[test]
+    fn rotate_asks_for_a_centre_then_an_angle_or_the_two_picks() {
+        let mut bench = Bench::default();
+        let selection = [bench.block()];
+
+        let mut tool = RotateTool::default();
+        tool.set_selection(elements(&selection));
+        assert_eq!(tool.begin(), Step::Ask(Prompt::point("Center of rotation")));
+        assert_eq!(
+            tool.advance(&point(2.5, 2.0, 0.0)),
+            Step::Ask(Prompt::number("Angle or first reference point")),
+            "the angle prompt takes a typed number or the reference pick"
+        );
+        // The two-pick route asks once more; the typed route commits here.
+        assert_eq!(
+            tool.advance(&point(5.0, 2.0, 0.0)),
+            Step::Ask(Prompt::point("Second reference point"))
+        );
+        assert_eq!(tool.advance(&point(2.5, 5.0, 0.0)), Step::Commit);
+    }
+
+    #[test]
+    fn rotate_with_nothing_selected_refuses_before_asking_anything() {
+        let mut bench = Bench::default();
+        bench.block();
+        let before = bench.state.clone();
+
+        let mut tool = RotateTool::default();
+        assert_eq!(tool.begin(), Step::Commit, "no question to ask");
+        assert_eq!(
+            tool.commit(&mut bench.workspace()),
+            Err(ToolError::NothingSelected)
+        );
+        assert_eq!(bench.state, before, "a refusal writes nothing");
+    }
+
+    /// A quarter turn about the block's own footprint centre: the 5 × 4
+    /// footprint becomes 4 × 5, the volume is unchanged, and the bounds land
+    /// where the right-hand rule puts them.
+    #[test]
+    fn a_rotated_element_keeps_its_volume_and_turns_its_place() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+        let (before_min, before_max) = bench.bounds(element);
+        let volume = bench.volume(element);
+        let source = bench.solid_of(element);
+
+        assert_eq!(
+            run_rotate(&mut bench, elements(&[element]), CENTRE, 90.0),
+            Ok(Effect::Model)
+        );
+
+        assert_eq!(
+            bench.state.document.element_count(),
+            1,
+            "a rotate mints no element"
+        );
+        let (after_min, after_max) = bench.bounds(element);
+        let turn = |p: DVec3| {
+            let d = p - CENTRE;
+            CENTRE + DVec3::new(-d.y, d.x, d.z)
+        };
+        let (want_min, want_max) = turned_bounds(turn, before_min.z, before_max.z);
+        assert!(
+            (after_min - want_min).length() < 1.0e-9,
+            "{after_min:?} vs {want_min:?}"
+        );
+        assert!(
+            (after_max - want_max).length() < 1.0e-9,
+            "{after_max:?} vs {want_max:?}"
+        );
+        assert!((bench.volume(element) - volume).abs() < 1.0e-9);
+
+        let image = bench.solid_of(element);
+        assert_ne!(image, source, "the element points at the image");
+        assert!(
+            bench.state.topology.solid_volume(source).is_none(),
+            "the source handle is dead: a rotate is an edit, not a copy"
+        );
+        assert_eq!(bench.state.topology.solids().len(), 1);
+        let tol = *bench.state.document.tolerance();
+        assert!(validate_solid(&bench.state.topology, image, &tol).is_empty());
+        assert!(bench.state.document.validate().is_empty());
+    }
+
+    /// The two-pick route measures the angle the drawing already holds — here
+    /// the same quarter turn, shown rather than typed, and the sign is the
+    /// right-hand rule about +Z: +X swung to +Y is +90°.
+    #[test]
+    fn a_two_pick_angle_measures_what_the_drawing_holds() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+
+        assert_eq!(
+            run_rotate_picked(
+                &mut bench,
+                elements(&[element]),
+                CENTRE,
+                CENTRE + DVec3::X,
+                CENTRE + DVec3::Y,
+            ),
+            Ok(Effect::Model)
+        );
+
+        let turn = |p: DVec3| {
+            let d = p - CENTRE;
+            CENTRE + DVec3::new(-d.y, d.x, d.z)
+        };
+        let (want_min, _) = turned_bounds(turn, 0.0, 3.0);
+        assert!((bench.bounds(element).0 - want_min).length() < 1.0e-9);
+    }
+
+    /// A negative typed angle turns the other way: -90° about +Z carries +X
+    /// to -Y.
+    #[test]
+    fn a_negative_angle_turns_the_other_way() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+
+        assert_eq!(
+            run_rotate(&mut bench, elements(&[element]), CENTRE, -90.0),
+            Ok(Effect::Model)
+        );
+
+        let turn = |p: DVec3| {
+            let d = p - CENTRE;
+            CENTRE + DVec3::new(d.y, -d.x, d.z)
+        };
+        let (want_min, _) = turned_bounds(turn, 0.0, 3.0);
+        assert!((bench.bounds(element).0 - want_min).length() < 1.0e-9);
+    }
+
+    /// The axis is the active plane's normal, not always world Z: a frame
+    /// whose Z is world +X turns the block's footprint into an elevation —
+    /// the same command in a front view, which is what a CPlane is for.
+    #[test]
+    fn the_axis_is_the_active_planes_normal() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+        let volume = bench.volume(element);
+
+        // A plane at the model origin whose normal is world +X.
+        let frame = CPlane::from_normal(DVec3::ZERO, DVec3::X).expect("a frame");
+        assert!((frame.z_axis() - DVec3::X).length() < 1.0e-12);
+
+        let mut tool = RotateTool::default();
+        tool.set_selection(elements(&[element]));
+        tool.set_context(frame);
+        tool.begin();
+        tool.advance(&Answer::Point(CENTRE));
+        tool.advance(&Answer::Number(90.0));
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+
+        // About +X through the centre: +Y -> +Z, so the 4 m of footprint in Y
+        // becomes height, and the 3 m of height becomes depth in -Y.
+        let (after_min, after_max) = bench.bounds(element);
+        let turn = |p: DVec3| {
+            let d = p - CENTRE;
+            CENTRE + DVec3::new(d.x, -d.z, d.y)
+        };
+        let footprint = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(5.0, 0.0, 0.0),
+            DVec3::new(5.0, 4.0, 0.0),
+            DVec3::new(0.0, 4.0, 0.0),
+            DVec3::new(0.0, 0.0, 3.0),
+            DVec3::new(5.0, 0.0, 3.0),
+            DVec3::new(5.0, 4.0, 3.0),
+            DVec3::new(0.0, 4.0, 3.0),
+        ];
+        let mut want_min = DVec3::splat(f64::INFINITY);
+        let mut want_max = DVec3::splat(f64::NEG_INFINITY);
+        for corner in footprint {
+            let p = turn(corner);
+            want_min = want_min.min(p);
+            want_max = want_max.max(p);
+        }
+        assert!(
+            (after_min - want_min).length() < 1.0e-9,
+            "{after_min:?} vs {want_min:?}"
+        );
+        assert!(
+            (after_max - want_max).length() < 1.0e-9,
+            "{after_max:?} vs {want_max:?}"
+        );
+        assert!((bench.volume(element) - volume).abs() < 1.0e-9);
+        let tol = *bench.state.document.tolerance();
+        assert!(validate_solid(&bench.state.topology, bench.solid_of(element), &tol).is_empty());
+    }
+
+    /// A selected curve turns too, and keeps its handle — `4.11`'s rule,
+    /// spent through the same `place_curve` a `Move` spends it through.
+    #[test]
+    fn a_selected_curve_rotates_in_place_and_keeps_its_handle() {
+        let mut bench = Bench::default();
+        let corners = [
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 1.0, 0.0),
+        ];
+        let curve = bench.draw(&corners, false);
+
+        assert_eq!(
+            run_rotate(&mut bench, curves(&[curve]), DVec3::ZERO, 90.0),
+            Ok(Effect::Model)
+        );
+
+        let moved = bench.only_polyline();
+        let turn = |p: DVec3| DVec3::new(-p.y, p.x, p.z);
+        for (was, now) in corners.iter().zip(moved.points()) {
+            assert!((*now - turn(*was)).length() < 1.0e-12);
+        }
+        assert!(
+            bench.state.document.curve(curve).is_some(),
+            "the handle the user selected still resolves: a rotate is an edit"
+        );
+    }
+
+    /// A reference pick that *is* the centre has no direction, so it has no
+    /// angle: refused as `NoAngleThrough`, and the state is as it was.
+    #[test]
+    fn a_reference_pick_at_the_centre_is_refused_and_rolls_back() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+        let before = bench.state.clone();
+
+        assert_eq!(
+            run_rotate_picked(
+                &mut bench,
+                elements(&[element]),
+                CENTRE,
+                CENTRE,
+                CENTRE + DVec3::Y,
+            ),
+            Err(ToolError::NoAngleThrough)
+        );
+        assert_eq!(bench.state, before, "a refusal writes nothing");
+    }
+
+    /// Enter at any prompt before the angle ends the command with nothing
+    /// done — the same answer `Move` gives, and no error to report.
+    #[test]
+    fn enter_before_the_angle_does_nothing() {
+        for picks in 0..3 {
+            let mut bench = Bench::default();
+            let element = bench.block();
+            let before = bench.state.clone();
+
+            let mut tool = RotateTool::default();
+            tool.set_selection(elements(&[element]));
+            tool.begin();
+            for i in 0..picks {
+                tool.advance(&point(f64::from(i), 0.0, 0.0));
+            }
+            assert_eq!(
+                tool.commit(&mut bench.workspace()),
+                Ok(Effect::Nothing),
+                "{picks} pick(s)"
+            );
+            assert_eq!(bench.state, before, "{picks} pick(s)");
+        }
+    }
+
+    /// A keyword at the angle prompt re-asks rather than guessing — the seam
+    /// a click and a future inference engine answer through.
+    #[test]
+    fn an_answer_of_the_wrong_kind_re_asks_the_angle_question() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+        let mut tool = RotateTool::default();
+        tool.set_selection(elements(&[element]));
+        tool.begin();
+        tool.advance(&point(0.0, 0.0, 0.0));
+        assert_eq!(
+            tool.advance(&Answer::Keyword("Close".to_owned())),
+            Step::Ask(Prompt::number("Angle or first reference point"))
+        );
+    }
+
+    /// The rollback is the whole state, including the part already written:
+    /// with two elements selected and the second refused (a body assembled
+    /// from two features cannot be reminted), the first is put back — the
+    /// same guarantee `a_refused_copy_rolls_back_what_it_had_already_done`
+    /// pins for `Copy`, through the re-stated `apply`.
+    #[test]
+    fn a_refused_rotate_rolls_back_what_it_had_already_done() {
+        let mut bench = Bench::default();
+        let element = bench.block();
+        let (topology, solid) =
+            test_shapes::box_with_cavity(test_shapes::Placement::ORIGIN, 4.0, 1.0);
+        bench.state.topology = topology;
+        let host = bench.state.document.add_element(ElementClass::Wall);
+        bench
+            .state
+            .document
+            .element_mut(host)
+            .expect("the host")
+            .set_solid(Some(solid))
+            .expect("an authored element takes geometry");
+        let before = bench.state.clone();
+
+        let refused = run_rotate(
+            &mut bench,
+            // The multi-feature body first: `move_element` refuses it, with
+            // the plain block still unwritten — order is selection order,
+            // and the refusal is what is pinned, not which element survived.
+            elements(&[host, element]),
+            CENTRE,
+            45.0,
+        );
+        assert!(
+            matches!(refused, Err(ToolError::Transform(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            bench.state, before,
+            "the topology and the elements are as they were"
+        );
     }
 
     #[test]

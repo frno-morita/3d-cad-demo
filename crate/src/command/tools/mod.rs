@@ -99,7 +99,7 @@ pub use rectangle::Rectangle;
 pub use runner::{
     apply_alias_plan_and_reservations, BuildRefusal, Outcome, ToolContext, ToolRunner,
 };
-pub use transform::{copy_element, CopyTool, MoveTool};
+pub use transform::{copy_element, CopyTool, MoveTool, RotateTool};
 pub use trim::{Extend, Trim};
 pub use wall::WallTool;
 
@@ -603,6 +603,15 @@ pub enum ToolError {
         /// far apart the picks happened to be.
         deviation: f64,
     },
+    /// A two-pick angle with no angle in it: the reference or the second pick
+    /// is the rotation centre (within tolerance), so its direction from the
+    /// centre has no angle about any axis. Task `TOOL-370`.
+    ///
+    /// [`NoCircleThrough`](ToolError::NoCircleThrough)'s shape — a pick
+    /// repeated — carried as a unit variant rather than with a measured field:
+    /// what the user fixes is the pick, and "the two picks are one point" is
+    /// the whole diagnosis either way.
+    NoAngleThrough,
     /// `Name=` named no construction plane this document knows. Task `5.1`.
     ///
     /// [`UnknownLevel`](ToolError::UnknownLevel)'s shape, for the same reason: a
@@ -875,6 +884,11 @@ impl fmt::Display for ToolError {
                 f,
                 "no construction plane passes through those three points: they are within \
                  {deviation} m of one line"
+            ),
+            Self::NoAngleThrough => write!(
+                f,
+                "no angle passes through those points: a reference pick is the rotation \
+                 centre; pick a point away from it"
             ),
             Self::UnknownFrame { typed, candidates } => {
                 let known = or_no_frames(candidates);
