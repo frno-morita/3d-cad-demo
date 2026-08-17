@@ -83,6 +83,21 @@ import type { Plugin } from "@opencode-ai/plugin"
 //    grace below; an idle-open resume is equally silent, and equally
 //    correct to skip.
 //
+//    The stand-down LATCHES (TOOL-377, measured 2026-08-17): the first
+//    own/foreign/grace signal flips `stoodDown`, a plain boolean that
+//    never flips back. The pre-latch code recomputed standDown from the
+//    raw flags on every attemptOnce, and a resumed session keeps
+//    replaying history / late bus traffic into noteForeignMessage after
+//    the grace — so the suppression never settled, activity() stayed
+//    false on a resume (its sessions are never ownSessions-created), and
+//    the effect-verification loop re-submitted the trigger into the live
+//    conversation on every attempt (dozens in one resumed session). A
+//    latch is not a recency gate: it keys on the first OBSERVED signal,
+//    not a timestamp, so clean back-to-back fleet starts — silent buses
+//    — still fire, and a fleet subagent emitting after the latch still
+//    flips it the first time it is seen. The raw flags stay: the latch
+//    reads them, and the suppression log reports them.
+//
 // 5. The RESUME grace is the one conservative residue: a user can resume
 //    and type within the window between `server.connected` and the first
 //    own/foreign signal, and that typed prompt IS this TUI's activity —
@@ -133,6 +148,10 @@ export const RunModeMenu: Plugin = async ({ client }) => {
   let foreignFleet = false // parentID-bearing session.created/updated with no root of
   // ours: a concurrent window's fleet at work
   let graceTraffic = false // message.* naming a non-own session inside the resume grace
+  let stoodDown = false // the LATCH (TOOL-377): set once, by the first resume
+  // evidence; never cleared. standDown() below reads the raw flags through
+  // this, so suppression never depends on graceTraffic being continuously
+  // re-observed while a resumed session replays history onto the bus.
   const ownSessions = new Set<string>() // sessions created on this process's bus
 
   // Effect-verification: a submit landed iff the bus shows own traffic. Any
@@ -140,7 +159,10 @@ export const RunModeMenu: Plugin = async ({ client }) => {
   // is also what makes attemptOnce honest.
   const activity = () => ownRootCreated || ownActivity
 
-  const standDown = () => ownRootCreated || ownActivity || foreignFleet || graceTraffic
+  const standDown = () => {
+    if (ownRootCreated || ownActivity || foreignFleet || graceTraffic) stoodDown = true
+    return stoodDown
+  }
 
   const toast = (message: string, variant: "info" | "warning") =>
     client.tui.showToast({ body: { message, variant } }).catch(() => {})
@@ -212,11 +234,14 @@ export const RunModeMenu: Plugin = async ({ client }) => {
   }
 
   // One append+submit, believed only when the bus shows a message landing.
+  // The stand-down latch is re-read between polls so a resume signal
+  // arriving mid-verify stops the cycle instead of re-submitting (TOOL-377).
   async function attemptOnce(): Promise<boolean> {
     await client.tui.appendPrompt({ body: { text: TRIGGER } }).catch(() => {})
     await client.tui.submitPrompt().catch(() => {})
     for (let poll = 0; poll < EFFECT_POLLS; poll++) {
       if (activity()) return true
+      if (standDown()) return false
       await sleep(EFFECT_POLL_MS)
     }
     return false
@@ -254,7 +279,7 @@ export const RunModeMenu: Plugin = async ({ client }) => {
       if (standDown()) {
         void log(
           "info",
-          `run-mode trigger suppressed (ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
+          `run-mode trigger suppressed (latched=${stoodDown} ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
         )
         done = true
         return
@@ -272,7 +297,7 @@ export const RunModeMenu: Plugin = async ({ client }) => {
         if (standDown()) {
           void log(
             "info",
-            `run-mode trigger suppressed (ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
+            `run-mode trigger suppressed (latched=${stoodDown} ownRoot=${ownRootCreated} own=${ownActivity} foreignFleet=${foreignFleet} grace=${graceTraffic})`,
           )
           done = true
           return

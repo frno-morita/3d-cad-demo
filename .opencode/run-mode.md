@@ -4,7 +4,10 @@ A fresh top-level opencode session in this repo starts by OFFERING A CHOICE,
 not by claiming work. The trigger is either:
 
 - an automatic `[auto: session start]` message injected by
-  `.opencode/plugins/run-mode-menu.ts` (so `opencode .` alone is enough), or
+  `.opencode/plugins/run-mode-menu.ts` (so `opencode .` alone is enough —
+  and exactly once per process: re-entering an existing session injects
+  nothing, the plugin's stand-down latching on the first resume signal,
+  TOOL-377), or
 - a first user message that names no concrete work ("go", "hi", "next",
   "what should I do", or similar).
 
