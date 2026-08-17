@@ -156,6 +156,18 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 /// // Ctrl+Z reaches it. This is the limitation D48 stated and left open.
 /// assert!(history.can_undo());
 /// ```
+///
+/// **A host driver builds its session with
+/// [`Session::from_document`](crate::command::session::Session::from_document),
+/// not [`Session::new`]** (`TOOL-290`). The example above is honest only
+/// because [`Snapshot::default`]'s document is metric and unsurveyed: over a
+/// millimetre document a bare session reads `3500` as 3500 m and this loop
+/// writes geometry three orders of magnitude wrong, with no refusal at any
+/// layer — the display unit and the georeference are `Document` facts, and the
+/// session holds no document by design. The seat pushes them per event
+/// (`wasm_api/commands.rs#fn dispatch`); a headless driver wires them once, at
+/// construction, and the tests at the end of this file pin the two wirings to
+/// the same world coordinates.
 #[derive(Debug, Default)]
 pub struct ToolRunner {
     tools: Vec<Registered>,
@@ -719,6 +731,34 @@ mod tests {
             }
         }
 
+        /// A bench over `state`, with the session **wired from that state's
+        /// document once, at construction** — a headless driver's shape
+        /// exactly (`TOOL-290`): nothing pushes a document fact per event
+        /// afterwards, the way the seat's `dispatch` does.
+        ///
+        /// The registry is [`Bench::new`]'s, taken back out of the session it
+        /// was moved into rather than rebuilt, so the two constructors cannot
+        /// drift into registering different tables.
+        fn wired_over(state: Snapshot) -> Self {
+            let mut bench = Self::new();
+            bench.session =
+                Session::from_document(bench.session.registry().clone(), &state.document);
+            bench.history = History::new(&state);
+            bench.state = state;
+            bench
+        }
+
+        /// A bench over `state` wired the way the **seat** wires one: bare at
+        /// construction, with both document facts pushed before every line of
+        /// text — `wasm_api/commands.rs#fn dispatch`, reproduced here so the
+        /// two wirings can be compared on the host (`TOOL-290`).
+        fn seated_over(state: Snapshot) -> Self {
+            let mut bench = Self::new();
+            bench.history = History::new(&state);
+            bench.state = state;
+            bench
+        }
+
         fn event(&mut self, event: CommandEvent) -> Outcome {
             let mut ctx = ToolContext {
                 session: &mut self.session,
@@ -731,6 +771,13 @@ mod tests {
                 },
             };
             self.runner.handle(event, &mut ctx)
+        }
+
+        /// One typed line the way the seat delivers one: the document's facts
+        /// pushed first, on the one path that hands text to the parser.
+        fn seat_input(&mut self, text: &str) -> Outcome {
+            self.session.set_document_facts(&self.state.document);
+            self.input(text)
         }
 
         /// Answer the pending prompt the way `3.4`'s acquisition loop will:
@@ -1856,6 +1903,151 @@ mod tests {
 
         assert_eq!(bench.session.cplane(), &CPlane::world());
         assert_eq!(bench.session.mode(), Mode::Idle, "the command is over");
+    }
+
+    // -- host wiring: driving the coroutine from a document (`TOOL-290`) -----
+
+    /// A millimetre, georeferenced document — the state a real site file is in,
+    /// and the one where both wired facts change the answer.
+    fn site_state() -> Snapshot {
+        let mut state = Snapshot::default();
+        state
+            .document
+            .set_display_unit(crate::model::Unit::Millimetre);
+        state.document.set_georef(Some(
+            crate::model::MapConversion::with_rotation(
+                crate::model::ProjectedCrs::from_epsg(25832),
+                512_345.678,
+                6_179_876.543,
+                42.5,
+                0.3,
+                0.999_6,
+            )
+            .expect("a realistic georeference"),
+        ));
+        state
+    }
+
+    /// **What the row is for**: a driver that constructs its session with
+    /// `Session::from_document` and never pushes a document fact again lands
+    /// typed geometry at the same world coordinates the seat lands it at.
+    ///
+    /// Asserted as an equality between two wirings over one document rather
+    /// than against literals alone, because the literal is the easy half: the
+    /// property a script runner needs is that *the seat's answer* is the one it
+    /// gets, so a future change to how the unit is read fails here whichever
+    /// side it changes.
+    #[test]
+    fn a_session_wired_from_the_document_draws_what_the_seat_draws() {
+        let script = ["Line", "w0,0,0", "w3500,0,0"];
+
+        let mut driver = Bench::wired_over(site_state());
+        for line in script {
+            driver.input(line);
+        }
+
+        let mut seat = Bench::seated_over(site_state());
+        for line in script {
+            seat.seat_input(line);
+        }
+
+        assert_eq!(
+            driver.only_curve().points(),
+            seat.only_curve().points(),
+            "the headless wiring must resolve exactly as the seat's per-event push"
+        );
+        assert_eq!(
+            driver.only_curve().points(),
+            [DVec3::ZERO, DVec3::new(3.5, 0.0, 0.0)],
+            "3500 in a millimetre document is 3.5 m"
+        );
+    }
+
+    /// The hole this constructor closes, pinned as a *test* so it cannot come
+    /// back silently: the same script over a bare `Session::new` writes
+    /// geometry a thousand times too big, with no refusal at any layer — the
+    /// mis-scale the kernel referee named. `Bench::new` is that bare wiring
+    /// (`Session::new`, nothing pushed), which is why this reads as an
+    /// inequality against the seat's answer above.
+    #[test]
+    fn a_bare_session_over_a_millimetre_document_mis_scales_by_the_unit() {
+        let mut bare = Bench::new();
+        bare.state = site_state();
+        for line in ["Line", "w0,0,0", "w3500,0,0"] {
+            bare.input(line);
+        }
+
+        assert_eq!(
+            bare.only_curve().points(),
+            [DVec3::ZERO, DVec3::new(3500.0, 0.0, 0.0)],
+            "unwired, 3500 mm is read as 3500 m: three orders of magnitude, silently"
+        );
+    }
+
+    /// The georeference leg of the same wiring: a survey coordinate typed at a
+    /// point prompt resolves through the *document's* conversion, and the same
+    /// line over an unwired session is refused rather than resolved against an
+    /// identity — which would write coordinates no survey agreed to.
+    #[test]
+    fn a_wired_session_resolves_a_survey_point_and_a_bare_one_refuses_it() {
+        let state = site_state();
+        let expected = state
+            .document
+            .georef()
+            .expect("the fixture's conversion")
+            .model_from_map(DVec3::new(512_400.0, 6_179_900.0, 45.0));
+
+        let mut driver = Bench::wired_over(state);
+        driver.input("Line");
+        driver.input("m512400,6179900,45");
+        driver.input("m512410,6179900,45");
+        let start = driver.only_curve().points()[0];
+        assert!(
+            (start - expected).length() <= 1e-9,
+            "{start} is not the model point the georeference states"
+        );
+
+        let mut bare = Bench::new();
+        bare.state = site_state();
+        bare.input("Line");
+        let refused = bare.input("m512400,6179900,45");
+        assert_eq!(
+            refused.reply,
+            Reply::Rejected(crate::command::session::SessionError::MapWithoutGeoref),
+            "an unwired session has no conversion, and says so"
+        );
+        assert_eq!(bare.curve_count(), 0);
+    }
+
+    /// The third leg, and the reason `from_document` does **not** read it off
+    /// the document: the *active* plane is session state (D38), so what a
+    /// document offers is a frame by **name** — a level or a stored frame — and
+    /// a driver that means to replay a script on one resolves it and says so.
+    /// Once it has, typed coordinates land on that plane through the same path
+    /// a `CPlane` command's do.
+    #[test]
+    fn a_driver_may_start_on_a_frame_the_document_names() {
+        let mut state = Snapshot::default();
+        state
+            .document
+            .add_level(crate::model::Level::new("Level 2", 3.0).expect("a finite elevation"));
+        let mut bench = Bench::wired_over(state);
+
+        let frame = bench
+            .state
+            .document
+            .frame_named("Level 2")
+            .expect("the level just added");
+        bench.session.set_cplane(frame);
+
+        bench.input("Line");
+        bench.input("0,0");
+        bench.input("2,3");
+        assert_eq!(
+            bench.only_curve().points(),
+            [DVec3::new(0.0, 0.0, 3.0), DVec3::new(2.0, 3.0, 3.0)],
+            "a script on Level 2 draws at Level 2's elevation"
+        );
     }
 
     /// Two runs of a model tool are two records, and undo walks back through

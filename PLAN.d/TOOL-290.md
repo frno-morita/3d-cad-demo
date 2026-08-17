@@ -1,4 +1,4 @@
-### TOOL-290 -- Session::from_document host-wiring: display unit, georef, CPlane for headless drivers
+### TOOL-290 -- Session::from_document host-wiring: display unit, georef, CPlane for headless drivers ... done 2026-08-17
 
 Filed by the 2026-08-16 Innovation evaluation pass (kernel referee row 4;
 TOOL-295's run.rs consumes it). Depends on TOOL-289 (shares `tools/runner.rs`).
@@ -28,3 +28,19 @@ pick, opening.rs:31-38) stay unreachable from scripts by typed refusal.
 
 **The extension it leaves room for (D12).** TOOL-295 is the consumer; any
 future host driver (a REPL, a benchmark binary) uses the same constructor.
+
+**What shipped (2026-08-17).** `Session::from_document(registry, &Document)`
+plus `Session::set_document_facts(&mut self, &Document)` in
+`crate/src/command/session.rs` — the constructor is `new` + that one call, so
+the *set* of facts is written down once instead of twice. Two facts are wired:
+display unit and georef. **The third is a finding, not an omission**: the
+ACTIVE CPlane is session state (D38), so no `Document` holds one — what a
+document holds is NAMED frames, and a driver starting on one resolves it with
+`Document::frame_named` and calls `set_cplane`, with the not-called-that
+refusal worded at the caller (TOOL-289's policy seam). Four host tests in
+`crate/src/command/tools/runner.rs` drive the real coroutine: the wired driver
+draws exactly what the seat's per-event push draws, an unwired one over a
+millimetre document is pinned at 1000x wrong, a survey point resolves wired
+and is refused bare, and a script on `Level 2` lands at its elevation. The
+seat's own two pushes (`crate-wasm/src/wasm_api/commands.rs`, not this row's
+file) are unchanged and are the follow-up TOOL-418 re-points.

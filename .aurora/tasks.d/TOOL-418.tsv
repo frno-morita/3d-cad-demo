@@ -1,0 +1,1 @@
+TOOL-418	TOOL-358	crate-wasm/src/wasm_api/commands.rs	Re-point dispatch's two document-fact pushes at Session::set_document_facts (TOOL-290): commands.rs:996-1005 sets display unit and georef by hand, so a third fact wired at the kernel constructor would reach the headless driver and silently not the seat

@@ -48,6 +48,19 @@
 //! A command that asks nothing (`SelAll`) is legal: it runs, sits in
 //! [`Mode::Running`], and the caller calls [`Session::finish`] in the same turn.
 //!
+//! ## Whoever constructs a session owes it the document's facts (`TOOL-290`)
+//!
+//! Holding no `Document` is what makes the rules above testable, and it puts a
+//! duty on the constructor: the display unit and the georeference are
+//! *document* facts this module resolves input against, so a caller that
+//! builds a bare [`Session::new`] over a millimetre document mis-scales every
+//! unsuffixed length by 1000 — silently, because metres are a perfectly valid
+//! answer. [`Session::from_document`] is that wiring in one call, and
+//! [`Session::set_document_facts`] is the same act for a caller that pushes
+//! per event (the seat's `wasm_api/commands.rs#fn dispatch`, whose two
+//! adjacent setter calls it is). A host driver replaying a typed script
+//! (`TOOL-295`) constructs with the former and needs no browser to be right.
+//!
 //! ## Pull, not push
 //!
 //! [`Session::prompt_state`] returns a fresh [`PromptState`] snapshot; nothing is
@@ -102,6 +115,7 @@ use super::registry::{CommandId, Match, Registry, Resolution};
 use crate::cplane::CPlane;
 use crate::model::georef::MapConversion;
 use crate::model::unit::Unit;
+use crate::model::Document;
 use crate::snap::SnapKindSet;
 use glam::DVec3;
 use std::fmt;
@@ -631,6 +645,76 @@ impl Session {
             candidates: Vec::new(),
             error: None,
         }
+    }
+
+    /// A session over `registry`, told everything `document` states about input
+    /// resolution: the display unit an unsuffixed length is read in (`1.7`) and
+    /// the georeference an `m`-prefixed survey coordinate resolves through
+    /// (`TOOL-127`). [`Session::new`] plus [`Session::set_document_facts`], and
+    /// the constructor a host driver wants (`TOOL-290`).
+    ///
+    /// **The document is borrowed for the call and not kept**, so the
+    /// document-less design above is intact: every rule in this module is still
+    /// reachable with no model, and the setters are still the primitive. What
+    /// this adds is the one thing a `Session::new` cannot give — a caller with
+    /// a decoded document in hand cannot forget a fact it does not know exists.
+    /// A headless replay of a typed script (`TOOL-295`) constructing bare would
+    /// read `3500` in a millimetre document as 3500 m and write geometry three
+    /// orders of magnitude wrong with no refusal anywhere; the seat is right
+    /// today only because `wasm_api/commands.rs#fn dispatch` pushes both facts
+    /// on the one path that hands text to the parser.
+    ///
+    /// # The CPlane is deliberately not read from the document
+    ///
+    /// The session starts on [`CPlane::world`], and that is the honest answer
+    /// rather than a gap: the **active** construction plane is session state,
+    /// not document state (**D38** — it is outside the undo ring for the same
+    /// reason), so there is nothing in a `Document` to read it from. What a
+    /// document holds is *named* frames — its levels and its stored frames,
+    /// [`Document::named_frames`] — and a driver that means to replay a script
+    /// on one resolves it by name and says so:
+    ///
+    /// ```
+    /// use aurora::command::registry::Registry;
+    /// use aurora::command::session::Session;
+    /// use aurora::model::{Document, Level};
+    ///
+    /// let mut document = Document::new();
+    /// document.add_level(Level::new("Level 2", 3.0).expect("a finite elevation"));
+    ///
+    /// let mut session = Session::from_document(Registry::new(), &document);
+    /// let frame = document.frame_named("Level 2").expect("the level just added");
+    /// session.set_cplane(frame);
+    /// assert_eq!(session.cplane().origin().z, 3.0);
+    /// ```
+    ///
+    /// The refusal for a name nothing is called stays the caller's to word —
+    /// `TOOL-289`'s seam, and the reason this takes no name itself: a seat logs
+    /// and carries on, a script runner fails loudly naming the line.
+    pub fn from_document(registry: Registry, document: &Document) -> Self {
+        let mut session = Self::new(registry);
+        session.set_document_facts(document);
+        session
+    }
+
+    /// Tell the session every `Document` fact input resolution needs, in one
+    /// call: [`Session::set_display_unit`] and [`Session::set_georef`].
+    ///
+    /// The two setters stay the primitive — a caller that has a unit and no
+    /// document still calls one of them — and this exists so that the *set* of
+    /// facts is written down in one place. The alternative is what the code
+    /// looked like before `TOOL-290`: two adjacent pushes at the boundary, and
+    /// a third fact one day added to one call site and not the other.
+    ///
+    /// **The CPlane is not one of these facts** — see
+    /// [`Session::from_document`] — so calling this again mid-run cannot
+    /// disturb the plane a `CPlane` command set, which is what makes it safe as
+    /// the per-event refresh the seat does: idempotent, cheap, and correct
+    /// after an undo, a load, `newDocument`, `Units` or `SiteLocation` without
+    /// a producer having to know that list.
+    pub fn set_document_facts(&mut self, document: &Document) {
+        self.set_display_unit(document.display_unit());
+        self.set_georef(document.georef().cloned());
     }
 
     /// The registry this session resolves against.
@@ -2198,6 +2282,115 @@ mod tests {
         ));
         assert_eq!(placing.mode(), Mode::AwaitingPoint);
         assert_eq!(placing.last_point(), None, "a refused input moved it");
+    }
+
+    // -- construction from a document (`TOOL-290`) ---------------------------
+
+    /// The `Line` half of [`session`]'s registry — enough to start a command
+    /// and be asked a question, which is all this section needs: what a
+    /// document wires is *resolution*, never the name table.
+    fn registry() -> Registry {
+        let mut registry = Registry::new();
+        registry
+            .insert(
+                CommandSpec::new("Line")
+                    .alias("l")
+                    .option("Height")
+                    .option("Hidden"),
+            )
+            .expect("Line");
+        registry
+    }
+
+    /// A millimetre, georeferenced document — both facts non-default, so a
+    /// constructor that wires neither is distinguishable from one that wires
+    /// both.
+    fn site_document() -> Document {
+        let mut document = Document::new();
+        document.set_display_unit(Unit::Millimetre);
+        document.set_georef(Some(georef()));
+        document
+    }
+
+    #[test]
+    fn from_document_wires_every_fact_input_resolution_reads() {
+        let document = site_document();
+        let wired = Session::from_document(registry(), &document);
+        assert_eq!(wired.display_unit(), document.display_unit());
+        assert_eq!(wired.georef(), document.georef());
+        // The hole this constructor closes, stated as the contrast: a session
+        // built bare over the same document reads metres and refuses survey
+        // coordinates, and nothing anywhere says so.
+        let bare = Session::new(registry());
+        assert_eq!(bare.display_unit(), Unit::Metre);
+        assert_eq!(bare.georef(), None);
+    }
+
+    /// The wiring is only worth anything if it reaches *resolution*, so this
+    /// asserts the answers rather than the accessors: the same two inputs the
+    /// `1.7` and `TOOL-127` families pin, over a session nobody pushed a fact
+    /// into after construction — which is exactly a headless driver's shape.
+    #[test]
+    fn a_session_wired_from_a_document_resolves_input_in_its_units_and_frame() {
+        let document = site_document();
+        let mut session = Session::from_document(registry(), &document);
+
+        awaiting_point(&mut session);
+        let point = answered_point(&mut session, "w3500,0,0");
+        assert!(close(point, DVec3::new(3.5, 0.0, 0.0)), "{point}");
+
+        assert!(session.ask(Prompt::number("Height")));
+        let height = answered_number(&mut session, "2400");
+        assert!(near(height, 2.4), "2400 mm answered {height} m");
+
+        assert!(session.ask(Prompt::point("Survey point")));
+        let survey = answered_point(&mut session, "m512400,6179900,45");
+        let expected = georef().model_from_map(DVec3::new(512_400.0, 6_179_900.0, 45.0));
+        assert!((survey - expected).length() <= 1e-9, "{survey}");
+    }
+
+    /// The CPlane is **not** one of the facts (D38: the active plane is session
+    /// state), so the refresh a per-event caller makes cannot walk over a plane
+    /// a `CPlane` command just set — the defect a `set_cplane(CPlane::world())`
+    /// inside this call would be.
+    #[test]
+    fn set_document_facts_follows_the_document_and_leaves_the_plane_alone() {
+        let mut document = Document::new();
+        let mut session = Session::from_document(registry(), &document);
+        session.set_cplane(rotated());
+
+        for unit in Unit::ALL {
+            document.set_display_unit(unit);
+            session.set_document_facts(&document);
+            assert_eq!(session.display_unit(), unit);
+            assert_eq!(
+                session.cplane().origin(),
+                rotated().origin(),
+                "{unit:?} moved the construction plane"
+            );
+        }
+        // And the georeference follows in both directions, including back to
+        // `None` — the honest state a document with no survey has.
+        document.set_georef(Some(georef()));
+        session.set_document_facts(&document);
+        assert_eq!(session.georef(), Some(&georef()));
+        document.set_georef(None);
+        session.set_document_facts(&document);
+        assert_eq!(session.georef(), None);
+    }
+
+    /// A default document states the defaults [`Session::new`] already had, so
+    /// wiring changes nothing for the metre, unsurveyed case — the property that
+    /// lets every existing caller move to this constructor without re-reading
+    /// its own tests.
+    #[test]
+    fn a_session_wired_from_a_default_document_is_a_bare_session() {
+        let bare = Session::new(registry());
+        let wired = Session::from_document(registry(), &Document::new());
+        assert_eq!(wired.display_unit(), bare.display_unit());
+        assert_eq!(wired.georef(), bare.georef());
+        assert_eq!(wired.cplane().origin(), bare.cplane().origin());
+        assert_eq!(wired.mode(), Mode::Idle);
     }
 
     // -- modality ----------------------------------------------------------
