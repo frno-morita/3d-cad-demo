@@ -30,7 +30,8 @@ Every existing test stays green; nothing in the kernel changes.
 NOT wire facts (a click arrives already resolved, with no text and no unit to
 read it in — the comment says so). Do not switch the seat to
 `Session::from_document`: the session is constructed once in
-`wasm_api/app.rs#fn create` and the document is replaced by undo and by loads,
+`crate-wasm/src/wasm_api/app.rs#fn create` and the document is replaced by undo
+and by loads,
 so per-event telling is the seat's correct shape. Do not touch the active
 CPlane here — it is session state (D38), not a document fact, and
 `set_document_facts` deliberately leaves it alone.
