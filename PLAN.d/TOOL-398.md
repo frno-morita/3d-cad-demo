@@ -1,4 +1,4 @@
-### TOOL-398 -- Selftest lint leg: every awk function in task.sh and task_selftest.sh declares its loop vars in the local list (the missing-local wedge shape, caught statically)
+### TOOL-398 -- Selftest lint leg: every awk function in task.sh and task_selftest.sh declares its loop vars in the local list (the missing-local wedge shape, caught statically) done 2026-08-17
 
 Filed by menu on 2026-08-17 via `task.sh file` (TOOL-98), from the
 evaluation pass's Selftest & Verification seat. Depends on TOOL-395 so the
@@ -34,3 +34,42 @@ measurably (one parse per function, text-level).
 
 **The extension it leaves room for (D12).** None named; a stricter awk
 dialect check is speculative. The simpler design wins.
+
+**What shipped (lapland.20260817-185845-940).** The SCANNER already existed:
+TOOL-389 landed `awk_locals_scan` in `scripts/task.sh` earlier the same day,
+and the suite asserted it against fixtures and against `task.sh` itself. The
+missing half was the leg over the SECOND file, and the reason it was missing
+is that scanned raw, `scripts/task_selftest.sh` is RED: the guard's own red
+fixtures are undeclared on purpose (`iskind`, `fkey_of`). So skipping the file
+was the only alternative, and it would have left every awk function anyone
+adds to the suite unguarded.
+
+Three parts, all in `scripts/task_selftest.sh`:
+
+1. **The leg, in the PRELUDE** -- `awk_locals_guard_load` (extract and source
+   the guard out of the script under test) plus `awk_locals_leg_scan`, run over
+   `$SCRIPT_UNDER_TEST` and the suite file itself before any chunk executes.
+   Placement is the finding, not tidiness: the bug class WEDGES and most chunks
+   call `status`, so a counted check inside a chunk is unreachable in exactly
+   the run it exists for. Measured cost ~15 ms for both files; a violation
+   refuses with the offending function named, before the suite's own banner.
+   A script under test with no guard in it prints one note and the leg stands
+   down -- a leg that cannot run has not passed.
+2. **A self-declaring marker** -- `# awk-locals: fixture` on the header line of
+   awk that is undeclared on purpose. The leg drops exactly those header lines
+   from the copy it scans, so the exemption is line-scoped. The marker is read
+   by the LEG, never by the scanner, which is what keeps the fixture `.awk`
+   files the chapter writes red.
+3. **The counted checks** (11 new): the raw scan of the suite file is red and
+   names exactly as many functions as the file marks (so no marker is idle),
+   the leg is green over both scripts once they are subtracted, and a planted
+   copy -- one line, `natkey`'s local list minus its loop index, in the file's
+   one unmarked awk function -- refuses BEFORE the banner prints. The extraction
+   range rule that both the leg and the chapter need now has one implementation
+   rather than two copies.
+
+Measured: 1513 checks passed, 2 skipped, identical under `--jobs 1` and the
+parallel dispatcher; the eight `done` legs green, 2211 tests pass, 2 ignored.
+Probed by hand in both directions -- a `task.sh` copy with `natkey`'s `i`
+removed refuses the suite in the prelude naming it, and a copy with the guard
+renamed away prints the stand-down note and runs on.

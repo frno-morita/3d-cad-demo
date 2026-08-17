@@ -1,0 +1,1 @@
+TOOL-404	TOOL-403	scripts/task_selftest.sh	Extend the awk local-list leg to check_citations.sh and agent_stats.sh: 24 awk functions, 16 of them carrying local lists, unguarded -- both pass the scanner today (measured), so the cost is the leg's file list plus a pin

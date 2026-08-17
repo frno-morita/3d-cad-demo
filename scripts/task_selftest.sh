@@ -1079,6 +1079,99 @@ if [[ -n "$_prelude_bad" ]]; then
 fi
 unset _prelude_boundary _prelude_bad
 
+# ---- the awk local-list leg (TOOL-398) ------------------------------------
+#
+# awk's ONLY scoping mechanism is the parameter list: a loop index or split
+# target a function does not declare there is a global it shares with its
+# caller. Measured 2026-08-17: `iskind()` in task.sh omitted its loop index
+# `i`, its inner `for (i = 1; ...)` reset the caller's END-loop counter, and
+# `status` printed one row forever -- 30,358 duplicate lines, ~443 MB, the
+# downstream `sort`/`cut` wedged on a pipe that never closed. Nothing warns:
+# the program is valid awk and simply does not stop.
+#
+# The SCANNER for that shape is task.sh's own `awk_locals_scan` (TOOL-389);
+# the chapter further down is where its behaviour is asserted, fixture by
+# fixture. This is the LEG (TOOL-398): that scanner run over BOTH coordination
+# scripts, here in the prelude, so the suite refuses before it runs a single
+# command.
+#
+# The placement is the whole point, not tidiness. The bug class WEDGES, and
+# most chunks of this suite call `status` -- so a counted check inside a chunk
+# would be unreachable in exactly the run it exists for, and what the reader
+# would get instead is AGENTS.md's own description of the incident: the turn
+# burned "to the harness timeout with nothing captured". A prelude refusal
+# costs ~15 ms (measured, both files) and names the function.
+#
+# Deliberately-undeclared awk text DOES live in this file: the guard's own red
+# fixtures, written into `.awk` files by heredoc. Each such function declares
+# itself with `# awk-locals: fixture` on its header line, and the leg drops
+# exactly those header lines from the copy it scans -- line-scoped, so the
+# exemption covers the one function it sits on. The fixture FILES are still
+# scanned raw by the chapter below, which is what keeps the guard's own red
+# cases red: the marker is read by this leg, never by the scanner.
+AWK_LEG_DIR="$SANDBOX/awk-leg"
+
+# task.sh's guard functions, extracted and sourced. ONE copy of the range rule
+# (the chapter below calls this too, against its own copy of the script): the
+# program text is a heredoc full of bare `}` lines, so a `,/^}/` sed range ends
+# mid-heredoc -- measured as a 67-line extraction that died `unexpected end of
+# file`. The range therefore runs from the `awk_locals_scan_program` header to
+# the line before the next top-level definition. Answers 1 -- never dies --
+# when the script under test is too old to carry the guard at all, because the
+# suite accepts any task.sh path.
+awk_locals_guard_load() { # awk_locals_guard_load <task.sh> <dest.sh>
+  local src="$1" dest="$2" range
+  [[ -f "$src" ]] || return 1
+  range="$(awk '/^awk_locals_scan_program\(\){?/{s=NR} /^deps_of\(\)/{print s","NR-1; exit}' "$src")"
+  [[ "$range" =~ ^[0-9]+,[0-9]+$ ]] || return 1
+  sed -n "${range}p" "$src" > "$dest" || return 1
+  bash -n "$dest" 2>/dev/null || return 1
+  # shellcheck disable=SC1090  # the file is written two lines up
+  source "$dest"
+  [[ "$(type -t awk_locals_scan)" == "function" ]] || return 1
+  return 0
+}
+
+# The leg's scan of one or more files: the guard, minus the functions that
+# declare themselves fixtures. Findings are the OUTPUT (one OFFENDER line
+# each), named against the REAL file rather than the stripped copy actually
+# read; empty output is clean. A status is deliberately not the signal -- the
+# scan runs per file through a pipe, and callers here test the text.
+awk_locals_leg_scan() { # awk_locals_leg_scan <file>...
+  local f staged
+  mkdir -p "$AWK_LEG_DIR" || return 0
+  for f in "$@"; do
+    [[ -f "$f" ]] || continue
+    staged="$AWK_LEG_DIR/$(basename "$f").scan"
+    sed '/^[[:space:]]*function[[:space:]].*#[[:space:]]*awk-locals:[[:space:]]*fixture/d' \
+      "$f" > "$staged" || continue
+    awk_locals_scan "$staged" 2>&1 | sed "s|^OFFENDER $staged:|OFFENDER $f:|"
+  done
+  return 0
+}
+
+if awk_locals_guard_load "$SCRIPT_UNDER_TEST" "$SANDBOX/awk-guard-fns.sh"; then
+  _awk_leg_bad="$(awk_locals_leg_scan "$SCRIPT_UNDER_TEST" "${BASH_SOURCE[0]}")"
+  if [[ -n "$_awk_leg_bad" ]]; then
+    printf 'FAIL  awk local-list discipline -- the 2026-08-17 wedge shape:\n' >&2
+    printf '%s\n' "$_awk_leg_bad" | sed 's/^/        /' >&2
+    printf '%s\n' \
+      "        awk has no local scope but the parameter list, so an undeclared" \
+      "        loop index or split target is SHARED with the caller -- which is" \
+      "        how \`status\` came to print one row forever (443 MB, wedged sort)." \
+      "        Add the name to that function's local list; or, for awk text that" \
+      "        is undeclared ON PURPOSE, put '# awk-locals: fixture' on its" \
+      "        header line, the way this file's own red fixtures do." >&2
+    exit 1
+  fi
+  unset _awk_leg_bad
+else
+  # A leg that cannot run has not passed. The suite takes any task.sh path
+  # (that is how it is verified against a broken copy), and one without the
+  # guard is not a failure -- it is a leg with nothing to run, said once.
+  echo "note: no awk_locals_scan in $SCRIPT_UNDER_TEST -- the awk local-list leg did not run" >&2
+fi
+
 # ----------------------------------------------------------------- commit box
 #
 # TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
@@ -5023,8 +5116,14 @@ chmod +x "$AWKBOX/scripts/task.sh"
 # The red fixture is the iskind shape VERBATIM, minus the `i` in the local
 # list -- the one-word omission whose effect was 30,358 duplicate lines and a
 # wedged downstream sort. The guard has to name the function and the variable.
+#
+# The header carries the `# awk-locals: fixture` marker for the PRELUDE LEG
+# (TOOL-398), which scans this whole file and would otherwise read this
+# deliberate defect as a real one. The marker is read by the leg only: the
+# scanner knows nothing of it, so the fixture written from this heredoc is
+# still flagged below -- which is what makes the marker safe to add here.
 cat > "$AWKBOX/iskind-undeclared.awk" <<'RED'
-function iskind(files_csv,   nf, f, k, p, one) {
+function iskind(files_csv,   nf, f, k, p, one) {  # awk-locals: fixture -- undeclared on purpose
   if (files_csv == "-" || files_csv == "") return 0
   nf = split(files_csv, f, ",")
   for (i = 1; i <= nf; i++) {
@@ -5044,14 +5143,14 @@ RED
 # awk_locals_scan_program's body is a heredoc whose awk text carries bare `}`
 # lines, and a ,/^}/ range ends the extraction mid-heredoc (measured: the
 # first cut of this case extracted 67 lines and died `unexpected end of
-# file`). The range spans from the awk_locals_scan_program header to the line
-# before deps_of, which is the next top-level definition after
-# awk_locals_scan.
-AWK_GUARD_RANGE="$(awk '/^awk_locals_scan_program\(\){?/{s=NR} /^deps_of\(\)/{print s","NR-1; exit}' "$AWKBOX/scripts/task.sh")"
-sed -n "${AWK_GUARD_RANGE}p" "$AWKBOX/scripts/task.sh" > "$AWKBOX/guard-fns.sh"
-bash -n "$AWKBOX/guard-fns.sh" || { fail "the extracted guard functions parse"; }
-# shellcheck disable=SC1090,SC1091 # the file is written by this case, two lines up
-source "$AWKBOX/guard-fns.sh"
+# file`). That rule has ONE implementation, awk_locals_guard_load in the
+# prelude, because the leg up there needs the same extraction and two copies
+# of a range would drift the day task.sh's layout moves.
+if awk_locals_guard_load "$AWKBOX/scripts/task.sh" "$AWKBOX/guard-fns.sh"; then
+  pass "the guard functions extract from the script under test, parse and load"
+else
+  fail "the guard functions extract from the script under test, parse and load"
+fi
 OUT="$(awk_locals_scan "$AWKBOX/iskind-undeclared.awk" 2>&1)"; STATUS=$?
 expect_status 1 "an undeclared loop index fails the guard"
 expect_out "OFFENDER" "the finding is tagged"
@@ -5082,7 +5181,7 @@ expect_status 0 "a function declaring every assigned variable passes"
 expect_no_out "OFFENDER" "and names nothing"
 
 cat > "$AWKBOX/split-undeclared.awk" <<'SPLITRED'
-function fkey_of(check, args,   a, b, n, m, t, s) {
+function fkey_of(check, args,   a, b, n, m, t, s) {  # awk-locals: fixture -- undeclared on purpose
   n = split(check, a, /[ \t]+/)
   for (i = 1; i <= n; i++) { s = s a[i] }
   return s
@@ -5101,7 +5200,75 @@ expect_out "undeclared i" "and is caught at the loop half too"
 OUT="$(awk_locals_scan "$AWKBOX/scripts/task.sh" 2>&1)"; STATUS=$?
 expect_status 0 "the guard passes scripts/task.sh itself"
 expect_no_out "OFFENDER" "no live function trips it (natkey/iskind keep the discipline)"
-unset AWKBOX AWK_GUARD_RANGE
+
+section "the awk local-list LEG (TOOL-398): the guard runs over BOTH"
+echo    "coordination scripts, in the PRELUDE -- and the awk this file is"
+echo    "deliberately broken in DECLARES itself rather than being skipped"
+
+# Why the prelude and not a case here: the bug class WEDGES, and most chunks of
+# this suite call `status`, so a counted check would be unreachable in exactly
+# the run it exists for. What is counted here is the leg's own arithmetic --
+# every marker earns its keep, the leg is green once they are subtracted, and
+# an UNMARKED omission planted in this very file still refuses the suite.
+#
+# This file was the second of the two scripts and the reason the leg is a task
+# of its own: scanned raw it is RED, because the fixtures above are undeclared
+# on purpose. Skipping the file was the alternative, and it would have left
+# every awk function anyone adds here unguarded forever.
+
+# (1) The markers are not idle. Each one names a function the RAW guard really
+# flags -- so a marker can never sit on a function that is fine and quietly
+# widen the exemption. The list comes out of the file, never a second copy, so
+# a fixture added or retired moves it.
+AWK_LEG_MARKED="$(sed -n 's/^[[:space:]]*function[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\).*#[[:space:]]*awk-locals:[[:space:]]*fixture.*/\1/p' "$SELF")"
+AWK_LEG_RAW="$(awk_locals_scan "$SELF" 2>&1)"; AWK_LEG_RAW_RC=$?
+OUT="$AWK_LEG_RAW"; STATUS="$AWK_LEG_RAW_RC"
+expect_status 1 "the RAW guard over this file is red -- its fixture awk is undeclared on purpose"
+expect_eq "$(printf '%s\n' "$AWK_LEG_MARKED" | grep -c '[A-Za-z]')" \
+  "$(printf '%s\n' "$AWK_LEG_RAW" | grep -c '^OFFENDER ')" \
+  "and it names exactly as many functions as this file marks as fixtures"
+AWK_LEG_IDLE=""
+while read -r _awk_m; do
+  [[ -n "$_awk_m" ]] || continue
+  # grep -c, never grep -q: the file's own SIGPIPE-under-pipefail rule.
+  if [[ "$(printf '%s\n' "$AWK_LEG_RAW" | grep -c "function $_awk_m ")" -eq 0 ]]; then
+    AWK_LEG_IDLE="$AWK_LEG_IDLE $_awk_m"
+  fi
+done <<< "$AWK_LEG_MARKED"
+expect_eq "$AWK_LEG_IDLE" "" "every '# awk-locals: fixture' marker names one of them"
+
+# (2) The leg itself: green over both scripts. The markers are the whole
+# difference between this and (1) -- nothing else about the file changed.
+OUT="$(awk_locals_leg_scan "$SELF")"; STATUS=0
+expect_eq "$OUT" "" "the LEG over this file is clean once the marked fixtures are subtracted"
+OUT="$(awk_locals_leg_scan "$AWKBOX/scripts/task.sh")"; STATUS=0
+expect_eq "$OUT" "" "and clean over the script under test, which marks nothing"
+
+# (3) The planted fixture, in the shape chunk 1 uses for the prelude-expect_
+# guard: plant the omission in a COPY of this file and run it. The target is
+# the GREEN natkey fixture -- this file's one awk function with a local list
+# and no marker -- because the property under test is that an UNMARKED
+# function anywhere in the file is checked. One line differs, so the red can
+# only come from the leg.
+AWK_LEG_PLANTED="$SANDBOX/planted-awk-locals.sh"
+sed 's/^function natkey(s,   out, i, c, num) {$/function natkey(s,   out, c, num) {/' \
+  "$SELF" > "$AWK_LEG_PLANTED"
+expect_eq "$(diff "$SELF" "$AWK_LEG_PLANTED" | grep -c '^[<>]')" "2" \
+  "the plant is one line: natkey's local list, minus its loop index"
+if bash "$AWK_LEG_PLANTED" "$SCRIPT_UNDER_TEST" >"$SANDBOX/planted-awk.out" 2>&1; then
+  fail "an undeclared loop index planted in THIS file refuses the suite (it ran GREEN)"
+else
+  pass "an undeclared loop index planted in THIS file refuses the suite"
+fi
+OUT="$(cat "$SANDBOX/planted-awk.out")"; STATUS=0
+expect_out "natkey" "the refusal names the function"
+expect_out "undeclared i" "and the variable its local list dropped"
+expect_out "awk-locals: fixture" "with the escape hatch for deliberate awk spelled out"
+# The refusal happened in the PRELUDE: the banner every mode prints on its way
+# into the suite is absent, which is what makes this leg reach a wedge before
+# the wedge reaches the harness timeout.
+expect_no_out "script under test:" "and it refused BEFORE the suite ran anything"
+unset AWKBOX AWK_LEG_MARKED AWK_LEG_RAW AWK_LEG_RAW_RC AWK_LEG_IDLE AWK_LEG_PLANTED
 
 # @chunk
 
