@@ -4687,6 +4687,106 @@ expect_no_out "README" "and the README is neither a brief nor a cross-reference"
 # (Wave 2.5's `####` briefs) keeps notes in PLAN.md, and an id may have both.
 expect_out "PLAN.md notes for 0.4" "the PLAN.md own-section block still prints beside the brief"
 
+section "the awk local-list guard (TOOL-389): a function whose loop index is"
+echo    "absent from its parameter local-list is NAMED -- the measured 2026-08-17"
+echo    "wedge was one such omission (iskind's i) resetting the caller's loop counter"
+
+# The guard lives in task.sh as awk_locals_scan: the program text is
+# awk_locals_scan_program(), run against a FILE holding awk source. What is
+# under test here is the GUARD's behaviour -- that the exact bug class that
+# hung `status` for 3m51s is flagged, and that the file's correct functions
+# pass. The fixtures are the two shapes the evidence names: the measured
+# offender (iskind without `i`) and the file's own model of the discipline
+# (natkey WITH `i`).
+
+AWKBOX="$SANDBOX/awkbox"
+mkdir -p "$AWKBOX/scripts"
+cp "$SCRIPT_UNDER_TEST" "$AWKBOX/scripts/task.sh"
+chmod +x "$AWKBOX/scripts/task.sh"
+
+# The red fixture is the iskind shape VERBATIM, minus the `i` in the local
+# list -- the one-word omission whose effect was 30,358 duplicate lines and a
+# wedged downstream sort. The guard has to name the function and the variable.
+cat > "$AWKBOX/iskind-undeclared.awk" <<'RED'
+function iskind(files_csv,   nf, f, k, p, one) {
+  if (files_csv == "-" || files_csv == "") return 0
+  nf = split(files_csv, f, ",")
+  for (i = 1; i <= nf; i++) {
+    one = 0
+    for (k = 1; k <= ncp; k++) {
+      p = cp[k]
+      if (p == "") continue
+      if (p == "PLAN.md") { if (f[i] == p) one = 1 }
+      else if (substr(f[i], 1, length(p)) == p) one = 1
+    }
+    if (!one) return 0
+  }
+  return 1
+}
+RED
+# The two guard functions are extracted by LINE RANGE, not a sed ,/^}/ range:
+# awk_locals_scan_program's body is a heredoc whose awk text carries bare `}`
+# lines, and a ,/^}/ range ends the extraction mid-heredoc (measured: the
+# first cut of this case extracted 67 lines and died `unexpected end of
+# file`). The range spans from the awk_locals_scan_program header to the line
+# before deps_of, which is the next top-level definition after
+# awk_locals_scan.
+AWK_GUARD_RANGE="$(awk '/^awk_locals_scan_program\(\){?/{s=NR} /^deps_of\(\)/{print s","NR-1; exit}' "$AWKBOX/scripts/task.sh")"
+sed -n "${AWK_GUARD_RANGE}p" "$AWKBOX/scripts/task.sh" > "$AWKBOX/guard-fns.sh"
+bash -n "$AWKBOX/guard-fns.sh" || { fail "the extracted guard functions parse"; }
+# shellcheck disable=SC1090,SC1091 # the file is written by this case, two lines up
+source "$AWKBOX/guard-fns.sh"
+OUT="$(awk_locals_scan "$AWKBOX/iskind-undeclared.awk" 2>&1)"; STATUS=$?
+expect_status 1 "an undeclared loop index fails the guard"
+expect_out "OFFENDER" "the finding is tagged"
+expect_out "iskind" "the finding names the function"
+expect_out "undeclared i" "and the variable the local-list omitted"
+
+# The green half is the file's own proof the discipline is writable: natkey
+# DECLARES `i` (natkey(s, out, i, c, num)), and a guard that reddened it
+# anyway would be a lint agents route around, not keep. A split-target
+# fixture stands beside the loop one: `split(x, arr, ...)` assigns `arr` the
+# same way `for (i ...` assigns `i`, and a guard blind to it misses half the
+# scratch-variable class.
+cat > "$AWKBOX/natkey-declared.awk" <<'GREEN'
+function natkey(s,   out, i, c, num) {
+  out = ""; num = ""
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c >= "0" && c <= "9") { num = num c; continue }
+    if (num != "") { out = out sprintf("%08d", num + 0); num = "" }
+    out = out c
+  }
+  if (num != "") out = out sprintf("%08d", num + 0)
+  return out
+}
+GREEN
+OUT="$(awk_locals_scan "$AWKBOX/natkey-declared.awk" 2>&1)"; STATUS=$?
+expect_status 0 "a function declaring every assigned variable passes"
+expect_no_out "OFFENDER" "and names nothing"
+
+cat > "$AWKBOX/split-undeclared.awk" <<'SPLITRED'
+function fkey_of(check, args,   a, b, n, m, t, s) {
+  n = split(check, a, /[ \t]+/)
+  for (i = 1; i <= n; i++) { s = s a[i] }
+  return s
+}
+SPLITRED
+OUT="$(awk_locals_scan "$AWKBOX/split-undeclared.awk" 2>&1)"; STATUS=$?
+expect_status 1 "a split-target omission is the same bug class"
+expect_out "undeclared i" "and is caught at the loop half too"
+
+# The load-bearing case: the guard run over the REAL scripts/task.sh is
+# green. A guard that cannot pass the file it guards is a false-positive
+# machine (the class TOOL-2's pass-only-test warning names), and this is
+# also the non-vacuity proof in the other direction -- combined with the
+# fixture reds above, green here means the file's own functions all keep the
+# discipline the guard enforces.
+OUT="$(awk_locals_scan "$AWKBOX/scripts/task.sh" 2>&1)"; STATUS=$?
+expect_status 0 "the guard passes scripts/task.sh itself"
+expect_no_out "OFFENDER" "no live function trips it (natkey/iskind keep the discipline)"
+unset AWKBOX AWK_GUARD_RANGE
+
 # @chunk
 
 # ------------------------------------------------------------------- mint box

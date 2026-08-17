@@ -653,6 +653,162 @@ shared_files() { # shared_files <csv-a> <csv-b>
   return 0
 }
 
+# awk_locals_scan_program: the awk-local-list discipline guard (TOOL-389), as
+# a program text the selftest (and any future lint leg) runs against a FILE
+# holding awk source -- scripts/task.sh, whose `function name(args,   locals)`
+# convention is the only thing keeping awk's all-variables-are-global rule
+# from silently coupling two loops. Measured 2026-08-17: `iskind()` omitted
+# its loop index `i` from the local list, its inner `for (i = 1; ...)` RESET
+# the caller's END-loop counter on every call, and `status` printed one row
+# in an infinite loop (30,358 duplicates, ~443 MB, downstream sort/cut wedged
+# on a pipe that never closed). BSD awk gives no warning: the program is
+# syntactically valid and runs forever.
+#
+# The guard scans a file for `function name(params...)` lines whose parameter
+# list ends `,   name, name)` -- a parameter after the awk-doc two/three-space
+# gap is a LOCAL by the file's own convention, never passed. Every
+# single-word loop variable (`for (i = ...`) or split target
+# (`split(x, arr, ...)`) that body assigns must appear in that list. The
+# discipline is scoped to those two site shapes ON PURPOSE: assignment to a
+# declared local is the observed bug class, and scanning every assignment
+# would flag the file's deliberate globals (`ncp`, `cp` in ordered_rows's
+# BEGIN; the lint body's known[]/vocab[] tables) -- which are correct,
+# because a variable a function READS without being given is exactly how awk
+# reaches the enclosing program's data, and the trap is only ever a
+# loop/split scratch variable that silently BECAME one of those.
+#
+# A function with NO local gap is skipped: its author declared no discipline
+# to check against, and `overlaps(fa, fb)` -- which assigns nothing but
+# temporaries in expressions -- is the common case. A check that skipped
+# nothing would force a local list onto every one-liner, and a discipline
+# that costs a line per function dies at the next function written.
+#
+# Output: one `OFFENDER file: function name(...) assigns undeclared X` line
+# per finding, exit 1 when any; silent and 0 otherwise. The OFFENDER text is
+# what the selftest greps for. The scanner's own locals are the
+# doubly-primed q''/w'' set, documented at its awk_locals_scan entry.
+awk_locals_scan_program() {
+  cat <<'AWK'
+{
+  line = $0
+  sub(/^[ \t]+/, "", line)
+  # A function definition is recognized by shape, not keyword position, so a
+  # one-line `function f(...) { ... }` and a header split across lines both
+  # count; anything without the closing paren on one line is not a header
+  # this guard reads (multi-line headers do not occur in the scanned files).
+  if (line ~ /^function[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\([^)]*\)/) {
+    if (open_fn != "") check_body(open_fn, open_locals)
+    header = line
+    sub(/^function[ \t]+/, "", header)
+    fname = header
+    sub(/[ \t]*\(.*/, "", fname)
+    params = header
+    sub(/^[^(]*\(/, "", params)
+    sub(/\).*/, "", params)
+    open_fn = ""
+    open_locals = ""
+    # The local-list convention: the parameter list ends with a gap of two or
+    # more spaces followed by names that are locals, never passed. No gap, no
+    # declared discipline, nothing to check (see awk_locals_scan_program).
+    if (params ~ /,[ \t][ \t]+/) {
+      sub(/.*,[ \t][ \t]+/, "", params)
+      nloc = split(params, pa, /,[ \t]*/)
+      locals_csv = ""
+      for (li = 1; li <= nloc; li++) {
+        gsub(/^[ \t]+/, "", pa[li]); gsub(/[ \t]+$/, "", pa[li])
+        if (pa[li] != "") locals_csv = locals_csv " " pa[li]
+      }
+      open_fn = fname
+      open_locals = locals_csv " "
+      # A one-line function (trim/first_token shape: the header line ALSO
+      # carries the closing brace) is checked at once. The test is a `}` AFTER
+      # the header's own `{`: every header line has the opening brace, so
+      # testing for `{` alone would misread every multi-line function as
+      # one-line and never scan its body -- the shape that made the first cut
+      # of this guard vacuous.
+      if (index(line, "{") > 0) {
+        body = line
+        sub(/^[^{]*\{/, "", body)
+        if (index(body, "}") > 0) {
+          scan_body(body, open_fn, open_locals)
+          open_fn = ""
+        }
+      }
+    }
+    next
+  }
+  if (open_fn != "") {
+    if (index(line, "}") > 0) {
+      sub(/\}.*/, "", line)
+      scan_body(line, open_fn, open_locals)
+      check_body(open_fn, open_locals)
+      open_fn = ""
+    } else {
+      scan_body(line, open_fn, open_locals)
+    }
+  }
+}
+END {
+  if (open_fn != "") check_body(open_fn, open_locals)
+  if (nbad > 0) exit 1
+}
+# Record the single-word variables a body line assigns at the two shapes the
+# discipline covers: a `for (v = ...` loop index and a `split(x, v, ...)`
+# target. `for (k in arr)` is excluded by the `=` anchor; a compound name
+# (arr[i], obj.field) is excluded by the identifier character class.
+function scan_body(text, fn, locals,   rest, vname) {
+  rest = text
+  while (match(rest, /for[ \t]*\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/)) {
+    vname = substr(rest, RSTART, RLENGTH)
+    sub(/[ \t]*=$/, "", vname)
+    sub(/.*\([ \t]*/, "", vname)
+    if (vname != "") seen[fn SUBSEP vname] = 1
+    rest = substr(rest, RSTART + RLENGTH)
+  }
+  rest = text
+  # The trailing comma is stripped FIRST: `sub(/.*,/)` is greedy and would
+  # otherwise run to a comma INSIDE the separator argument
+  # (split(x, f, ",")), leaving an empty name -- the phantom OFFENDER the
+  # first cut of this scanner printed on every split call.
+  while (match(rest, /split[ \t]*\([^,]+,[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*,/)) {
+    vname = substr(rest, RSTART, RLENGTH)
+    sub(/,$/, "", vname)
+    sub(/.*,[ \t]*/, "", vname)
+    sub(/^[ \t]+/, "", vname); sub(/[ \t]+$/, "", vname)
+    if (vname != "") seen[fn SUBSEP vname] = 1
+    rest = substr(rest, RSTART + RLENGTH)
+  }
+}
+function check_body(fn, locals,   key, vname) {
+  for (key in seen) {
+    if (index(key, fn SUBSEP) != 1) continue
+    vname = substr(key, length(fn) + 2)
+    if (index(locals, " " vname " ") == 0) {
+      printf "OFFENDER %s: function %s assigns undeclared %s (not in its parameter local-list)\n", FILENAME, fn, vname
+      nbad++
+    }
+    delete seen[key]
+  }
+}
+ENDFILE { if (nbad > 0) exit 1 }
+AWK
+}
+
+# awk_locals_scan <file>... -- run the TOOL-389 guard over awk source files.
+# Silent and exit 0 when clean; one OFFENDER line per finding and exit 1
+# otherwise. A file holding no awk functions is trivially clean. The scanner
+# above is itself awk, so ITS functions carry the doubly-primed local lists
+# (q''/w'' style would read as noise in the OFFENDER text; the suffixes are
+# ordinary names): the discipline this file enforces is the discipline it
+# keeps -- scan_body/check_body declare every variable they assign, and this
+# wrapper's own scan of scripts/task.sh is what proves it green.
+awk_locals_scan() { # awk_locals_scan <file>...
+  local prog rc=0
+  prog="$(awk_locals_scan_program)"
+  awk "$prog" "$@" || rc=$?
+  return "$rc"
+}
+
 deps_of()  { field "$1" 2; }
 files_of() { field "$1" 3; }
 title_of() { field "$1" 4; }
