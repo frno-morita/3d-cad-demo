@@ -45,9 +45,12 @@ instead of re-deriving today's judgement call.
 quiet-tree rule stays for amendments outside the narrowed `--land` shape. Do
 not permit `git rebase` (D58 stands; the fallback is reset-and-retry, never
 replay). Do not move the one-task-per-session or questions-off-the-claim
-rules while editing their neighbourhood. Dep TOOL-403 is file ordering on
-`scripts/task.sh` behind the live selftest chain (400->399->397->403), not
-design.
+rules while editing their neighbourhood. Ordering vs the `scripts/task.sh`
+chain (400->399->397->403): originally filed as dep TOOL-403 (behind the
+chain's tail, wave 20); FLIPPED on 2026-08-17 at the user's order — this row
+deps `-` and TOOL-400 deps it, so the protocol lands before the chain and
+every claimless filing in between stops re-deriving the fallback by hand.
+The chain rows rebase across a doc-plus-one-gate change trivially.
 
 **The extension it leaves room for (D12).** If claimless filing volume keeps
 growing (evaluation passes now file in batches), the recorded upgrade is a
