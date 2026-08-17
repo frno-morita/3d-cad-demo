@@ -202,6 +202,9 @@ Usage:
   scripts/task.sh status --full             # ...every done row listed too (TOOL-73)
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh next --full               # ...and on an idle board, the full table
+  scripts/task.sh roadmap                   # the graph dataset the show-roadmap skill
+                                            # renders (TOOL-386): counts, pins, critical
+                                            # path, per-row unblock closures -- read-only
   scripts/task.sh start <id> <who>          # session+claim+workspace in ONE call (TOOL-76)
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh workspace <id> [who]      # create/attach the task's worktree (D75)
@@ -1946,6 +1949,235 @@ cmd_next() {
     if [[ "$full" -eq 1 ]]; then cmd_status --full; else cmd_status; fi
     return 3
   fi
+  warn_if_behind
+  return 0
+}
+
+# -------------------------------------------------------------------- roadmap
+#
+# The structured roadmap dataset (TOOL-386): ONE emission of everything the
+# show-roadmap skill renders — the graph rows (id, wave, state, dependent
+# count, unblocking edges), the pins, the counts, and the critical path.
+# The derivation is the one this script already owns: the wave table is
+# derived_waves (the same Kahn walk status prints), the states are state_of,
+# and the dependents/unblocking edges come from the same dep fields
+# ordered_rows reads — no second graph computation lives anywhere else, which
+# is the whole TOOL-385 one-parser rule applied to a new surface. The skill
+# formats; it never re-derives.
+#
+# Blocks, in order, each introduced by a `## <name>` header so the renderer
+# splits on a stable anchor rather than on blank lines:
+#   ## counts      done/notdone/available/blocked/claimed totals
+#   ## pins        the pins file verbatim (minus comments), in its own order
+#   ## critical-path   the longest serial chain among NOT-done rows (below)
+#   ## unblock     each available row and the not-done rows doing it frees
+#   ## rows        every row, board order, with its live unblocking edges
+#
+# The critical path is the transitive chain bounding the schedule: the
+# longest dep chain through not-done rows, each link chosen as the dep with
+# the greatest downstream depth. Computed HERE, not in the skill, because it
+# is a pure function of the same graph the waves already walk. Cost is
+# O(rows × deps) against the primed wave table — the same number status
+# derives in one awk pass.
+cmd_roadmap() {
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      *) echo "usage: scripts/task.sh roadmap" >&2
+         echo "  Read-only: the graph dataset the show-roadmap skill renders." >&2
+         return 2 ;;
+    esac
+  done
+  # Same order as cmd_status: the board first so state_of's done union and the
+  # claim table are this command's snapshot, then the wave table primed in the
+  # PARENT shell (TOOL-329) rather than re-derived per row.
+  board_sync
+  derived_waves_prime
+  # The done union the awk pass classifies with is BOTH halves of is_done's
+  # union: BOARD_DONE_IDS (the board tip's markers, primed by board_sync)
+  # plus THIS tree's marker directory. status gets the union for free by
+  # asking is_done per row; the single awk pass needs it as data, and a
+  # board-only list would re-offer every locally-done row as available --
+  # the same split-brain D75 closed for completions, one surface over.
+  local done_list="$BOARD_DONE_IDS" f
+  for f in "$DONE"/*; do
+    [[ -e "$f" ]] || continue
+    done_list="$done_list${f##*/} "
+  done
+
+  # The WHOLE dataset in ONE awk pass over the cached `rows` emission (one
+  # graph read per process, by design): states counted, reachability closed
+  # once with the same Warshall pass ordered_rows sorts with, and the
+  # critical path walked by max-wave descent. Doing it in awk rather than a
+  # per-row bash loop is the TOOL-329 lesson verbatim: a $( ) subshell per
+  # row re-reads every fragment per row, and the 478-row board made that
+  # shape cost minutes where one pass costs nothing.
+  #
+  # Inputs handed to awk as -v so the shell never re-quotes row data:
+  #   done_list   the done union (board tip's markers + this tree's, above)
+  #   claim_ids   the CLAIM_IDS snapshot, so claimed beats blocked the way
+  #               state_of answers it
+  #   pins_list   the pins file verbatim minus comments, its own order
+  # The wave table is fed as a FILE, not a -v: a -v value cannot carry a
+  # literal newline (BSD awk refuses "newline in string"), and the table is
+  # one "<id> <depth>" line per row. /dev/stdin before the process
+  # substitution is the same pipe rows() feeds after it.
+  local waves pins_list=""
+  waves="$(derived_waves)"
+  if [[ -f "$PINS" ]]; then
+    pins_list="$(grep -v -e '^#' -e '^[[:space:]]*$' "$PINS" | tr '\n' ' ')" || pins_list=""
+  fi
+  printf '%s\n' "$waves" | awk -F'\t' \
+    -v done_list="$done_list" \
+    -v claim_ids="$CLAIM_IDS" \
+    -v pins_list="$pins_list" '
+    # Two inputs: FILENAME "-" is the wave table (space-separated
+    # "<id> <depth>"), the process substitution is the rows emission,
+    # tab-separated. FS is tab for rows() sake, so the wave lines are
+    # split on the space by hand.
+    FILENAME == "-" {
+      split($0, w, /[ \t]+/)
+      wave[w[1]] = w[2] + 0
+      next
+    }
+    BEGIN {
+      ndn = split(done_list, dl, /[ \t]+/)
+      for (i = 1; i <= ndn; i++) if (dl[i] != "") done[dl[i]] = 1
+      ncl = split(claim_ids, cl, /[ \t]+/)
+      for (i = 1; i <= ncl; i++) if (cl[i] != "") claimed[cl[i]] = 1
+      npl = split(pins_list, pl, /[ \t]+/)
+      np = 0
+      for (i = 1; i <= npl; i++) if (pl[i] != "") { np++; pinorder[np] = pl[i] }
+    }
+    {
+      id = $1; nid++; ids[nid] = id
+      deps[id] = $2; title[id] = $4
+      if (id in done) state[id] = "done"
+      else if (id in claimed) state[id] = "claimed"
+      else {
+        # state_of says available exactly when every dep is done. unmet_deps
+        # skips deps naming missing rows silently (a lint finding, not a
+        # blocker); this pass does the same so the two surfaces agree.
+        unmet = 0
+        if (deps[id] != "-" && deps[id] != "") {
+          n = split(deps[id], d, ",")
+          for (j = 1; j <= n; j++) {
+            dep = d[j]
+            gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+            if (dep == "" || dep == "-") continue
+            if (!(dep in done)) unmet = 1
+          }
+        }
+        state[id] = unmet ? "blocked" : "available"
+      }
+      cnt[state[id]]++
+    }
+    END {
+      # Reachability over the NOT-done subgraph: the ordered_rows Warshall
+      # pass verbatim, so "what claiming X frees" is the same closure the
+      # board order already counts with.
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) continue
+        if (deps[id] == "-" || deps[id] == "") continue
+        n = split(deps[id], d, ",")
+        for (j = 1; j <= n; j++) {
+          dep = d[j]
+          gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+          if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
+          if (dep == id) continue
+          reach[id, dep] = 1
+        }
+      }
+      for (k = 1; k <= nid; k++) {
+        kk = ids[k]; if (kk in done) continue
+        for (i = 1; i <= nid; i++) {
+          ii = ids[i]; if (ii in done) continue
+          if (!((ii, kk) in reach)) continue
+          for (j = 1; j <= nid; j++) {
+            jj = ids[j]; if (jj in done) continue
+            if ((kk, jj) in reach) reach[ii, jj] = 1
+          }
+        }
+      }
+      # dependents[x]: the not-done rows that transitively depend on x, in
+      # board order (the order ids[] arrived in -- rows() IS the board).
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) continue
+        for (j = 1; j <= nid; j++) {
+          o = ids[j]
+          if ((o in done) || o == id) continue
+          if ((o, id) in reach) {
+            dependents[id] = dependents[id] " " o
+            frees[id]++
+          }
+        }
+        sub(/^ /, "", dependents[id])
+      }
+
+      print "## counts"
+      printf "done\t%d\n", cnt["done"] + 0
+      printf "notdone\t%d\n", cnt["available"] + cnt["blocked"] + cnt["claimed"]
+      printf "available\t%d\n", cnt["available"] + 0
+      printf "blocked\t%d\n", cnt["blocked"] + 0
+      printf "claimed\t%d\n", cnt["claimed"] + 0
+      print ""
+
+      print "## pins"
+      for (i = 1; i <= np; i++) print pinorder[i]
+      print ""
+
+      # The critical path: the longest serial chain among NOT-done rows.
+      # The derived wave IS longest-path depth through the whole graph
+      # (TOOL-340), so the chain is read off by starting at the deepest
+      # not-done row and descending, each step the not-done dep with the
+      # greatest wave. No relaxation of its own -- the wave table already
+      # paid for the longest-path computation once.
+      print "## critical-path"
+      start = ""; maxw = -1
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) continue
+        if (wave[id] + 0 > maxw) { maxw = wave[id] + 0; start = id }
+      }
+      cur = start
+      while (cur != "") {
+        print cur
+        best = ""; bestw = -1
+        if (deps[cur] != "-" && deps[cur] != "") {
+          n = split(deps[cur], d, ",")
+          for (j = 1; j <= n; j++) {
+            dep = d[j]
+            gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+            if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
+            if (wave[dep] + 0 > bestw) { bestw = wave[dep] + 0; best = dep }
+          }
+        }
+        cur = best
+      }
+      print ""
+
+      print "## unblock"
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (state[id] == "available") printf "%s\t%s\n", id, dependents[id]
+      }
+      print ""
+
+      print "## rows"
+      print "id\twave\tstate\tfrees\tdependents\ttitle"
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        t = title[id]
+        # brief_of is a shell function; the brief rule duplicated here
+        # would be a second copy of one rule. Print the FULL title -- the
+        # skill truncates for display, and the dataset stays lossless.
+        gsub(/\t/, " ", t)
+        printf "%s\t%d\t%s\t%d\t%s\t%s\n", \
+          id, wave[id] + 0, state[id], frees[id] + 0, dependents[id], t
+      }
+    }
+  ' - <(rows)
   warn_if_behind
   return 0
 }
@@ -8728,6 +8960,7 @@ case "${1:-status}" in
   # abort before the board ever printed.
   status)  shift || true; cmd_status "$@" ;;
   next)    shift; cmd_next "$@" ;;
+  roadmap) shift || true; cmd_roadmap "$@" ;;
   start)   shift; cmd_start "$@" ;;
   claim)   shift; cmd_claim "$@" ;;
   workspace) shift; cmd_workspace "$@" ;;

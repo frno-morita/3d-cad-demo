@@ -440,6 +440,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
 | `./scripts/task.sh land <id> <who> --continue` | Finish a land whose replay stopped on a conflict you resolved (TOOL-67); `--abort` undoes it |
 | `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line; sweeps landed, claim-free workspaces (TOOL-66) |
+| `./scripts/task.sh roadmap` | Read-only graph dataset for the show-roadmap skill (TOOL-386): counts, pins, critical path, per-row unblock closures — one derivation, surfaced for rendering, never re-parsed elsewhere |
 | `cargo fmt --manifest-path Cargo.toml --all` | Reformat both members — workspace-wide is SAFE since D75: the tree is yours alone |
 
 `~/.cargo/bin` must be on `PATH`.

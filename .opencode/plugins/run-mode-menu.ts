@@ -3,7 +3,8 @@ import type { Plugin } from "@opencode-ai/plugin"
 // Aurora run-mode menu trigger (user-ordered, 2026-08-09).
 //
 // Purpose: `opencode .` alone must be enough to get the interactive run-mode
-// choice (Normal run / Recurring ideas pass / Evaluation pass) — the user
+// choice (Normal run / Recurring ideas pass / Evaluation pass / Show
+// roadmap — the claimless fourth row TOOL-386 added) — the user
 // should never have to type "go" first. The menu itself is specified in
 // .opencode/run-mode.md; this plugin only makes the first message exist.
 //

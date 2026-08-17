@@ -3996,6 +3996,93 @@ expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="X" {print $2}')" "0" \
 expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="Z" {print $2}')" "0" \
   "and the root beside the cycle still prints -- the sort's own derivation is cycle-safe too (TOOL-340)"
 
+section "task.sh roadmap: ONE read-only dataset, derived from the same walk"
+echo    "status prints (TOOL-386) -- the show-roadmap skill renders this and"
+echo    "never re-derives it, so the pin asserts the exact emission a fixture"
+echo    "graph yields: counts, critical path, unblock closures, row states"
+
+# The claimed-state rows need a seeded claim ref, which is a git act -- the
+# same readiness split the commit chapters run under. With no git the
+# section degrades to the fixture that needs no refs.
+if [[ "$GIT_READY" -eq 1 ]]; then
+
+# A diamond-plus-chain fixture with every state represented:
+#   A (available, root of the diamond) -> B, C (blocked on A) -> D (blocked
+#   on both, the diamond's close) -> E (the chain's tail, deepest row).
+#   F is a done root the diamond's history runs through, and G is claimed.
+# Waves: A=1 (through done F), B=C=2, D=3, E=4 -- so the critical path is
+# E -> D -> one of {B, C} -> A, and the max-wave tie between B and C breaks
+# by arrival order in the deps list (D lists B first).
+lint_graph \
+  'done: F' \
+  'F|-|crate/src/f.rs|Foxtrot, the done root the diamond history runs through' \
+  'A|F|crate/src/a.rs|Alpha, available root of the diamond' \
+  'B|A|crate/src/b.rs|Beta, left of the diamond' \
+  'C|A|crate/src/c.rs|Gamma, right of the diamond' \
+  'D|B,C|crate/src/d.rs|Delta, closing the diamond' \
+  'E|D|crate/src/e.rs|Echo, the chain tail' \
+  'G|-|crate/src/g.rs|Hotel, claimed'
+seed_ref "$LINTBOX" claims/G \
+  'task: G' 'owner: selftest.20260101-000000-00' 'started: 2026-01-01T00:00:00Z' \
+  'epoch: 1767225600' 'nonce: roadmap-pin'
+
+OUT="$("$LINTBOX/scripts/task.sh" roadmap 2>&1)"; STATUS=$?
+expect_status 0 "roadmap on the diamond/chain fixture"
+
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^done	//p')" "1" \
+  "counts: the one done row"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^available	//p')" "1" \
+  "counts: only A is available"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^blocked	//p')" "4" \
+  "counts: B, C, D, E are blocked"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^claimed	//p')" "1" \
+  "counts: G is claimed"
+
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## critical-path/,/^$/p' | grep -v '^##' | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')" \
+  "E D B A" \
+  "the critical path walks the diamond's longest chain, deepest first (B wins the 2/2 tie by dep order in D)"
+
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## unblock/,/^$/p' | grep -v '^##' | grep -v '^$')" \
+  "A	B C D E" \
+  "the unblock block: the one available row frees the whole diamond plus tail, transitively"
+
+# The rows block: states, waves and frees per row, asserted as whole lines.
+# Done F carries no dependents (a done row frees nothing still to do);
+# claimed G frees nothing and blocks nothing.
+expect_eq "$(printf '%s\n' "$OUT" | awk -F'\t' 'NF == 6 && $1=="A" && $3=="available" {print $2, $4}')" "1 4" \
+  "rows: A at derived wave 1 (through done F) frees 4"
+expect_eq "$(printf '%s\n' "$OUT" | awk -F'\t' 'NF == 6 && $1=="D" {print $2, $3, $4}')" "3 blocked 1" \
+  "rows: D is blocked at wave 3 and frees only E"
+expect_eq "$(printf '%s\n' "$OUT" | awk -F'\t' 'NF == 6 && $1=="E" {print $2, $3, $4}')" "4 blocked 0" \
+  "rows: the chain tail E is blocked at wave 4 and frees nothing"
+expect_eq "$(printf '%s\n' "$OUT" | awk -F'\t' 'NF == 6 && $1=="F" {print $3, $5}')" "done " \
+  "rows: the done row emits no dependents (history, not a roadmap item)"
+expect_eq "$(printf '%s\n' "$OUT" | awk -F'\t' 'NF == 6 && $1=="G" {print $3, $4}')" "claimed 0" \
+  "rows: a claimed row reports its state and frees nothing"
+
+# Read-only is the contract (D90): the command holds no claim and writes no
+# marker. The done directory it must not have touched is the assertion.
+expect_eq "$(find "$LINTBOX/.aurora/done" -type f | wc -l | tr -d ' ')" "1" \
+  "roadmap wrote no done marker -- the dataset is read-only"
+drop_ref "$LINTBOX" "claims/G"
+
+fi # GIT_READY: the claimed-state fixture above seeds a claim ref
+
+# A two-row fixture needs no refs at all: one blocked row and the available
+# row it waits on. Asserts the path/unblock blocks on the smallest graph
+# that still has both states, and (under no-git) is the whole section.
+lint_graph \
+  'P|Q|crate/src/p.rs|Blocked half' \
+  'Q|-|crate/src/q.rs|Available half'
+OUT="$("$LINTBOX/scripts/task.sh" roadmap 2>&1)"; STATUS=$?
+expect_status 0 "roadmap on a two-row fixture"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## critical-path/,/^$/p' | grep -v '^##' | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')" \
+  "P Q" \
+  "the critical path starts at the deepest row even when that row is blocked"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## unblock/,/^$/p' | grep -v '^##' | grep -v '^$')" \
+  "Q	P" \
+  "the lone available row's closure is its one dependent"
+
 # ------------------------------------------------------- lint: the idea queue
 #
 # TOOL-8. Everything above ran with NO .aurora/ideas.d/ in the lintbox, which is

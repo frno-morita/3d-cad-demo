@@ -48,6 +48,12 @@ Present with the question tool — these rows, this order, appending
    (TOOL-122): general, performance, architect usability, orchestration,
    innovation, board refinement / product roadmap, stats analysis,
    mathematical/algorithmic soundness
+4. Show roadmap — claimless, read-only (TOOL-386): loads the `show-roadmap`
+   skill, which renders the roadmap graph (phases, live board by wave and
+   dependency, states, pins) plus the blocking-chains summary — the
+   transitive critical path, what each available row unblocks, what the pins
+   gate — from `./scripts/task.sh roadmap`. The recommendation rule above
+   never picks this row; it is there for the user to pick
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -132,6 +138,17 @@ On the answer:
   4. present the end-of-evaluation menu (see "End-of-run menus" below).
   Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
   applies there too.
+- **Show roadmap** -> load the `show-roadmap` skill and follow it (TOOL-386).
+  It renders from `./scripts/task.sh roadmap`, claims nothing, edits nothing,
+  files nothing — the user reads the map with the board untouched (D90). When
+  the rendering is delivered, present this end question, rows in this order,
+  appending "(Recommended — <one short reason>)" to the first:
+  1. Order work — the user names what happens next (a Normal run on a named
+     task is the usual pick after seeing the map)
+  2. Exit — end the session per the Exit branch below
+  Exit here runs the same close as the evaluation Exit branch: D18 queue
+  block, sign-off when nothing is left waiting, then `opencode_exit` as the
+  very last action (same skip rule when the tool is absent).
 - **A typed custom answer** -> treat it as the session's instruction.
 
 The menu itself claims no task, edits no file, and never counts as the
