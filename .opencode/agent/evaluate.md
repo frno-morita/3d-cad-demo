@@ -415,5 +415,15 @@ not here. That filing is split by write class, and the split is enforced by
   edit — file it as a new row naming the file, and let its claimer make the
   edit under claim discipline.
 
+**Heal before you file (TOOL-341).** A pass that files N rows first amends
+the rows its own premises touched in-session — dep edges, evidence lines,
+files columns of rows this pass filed or re-judged — recording the amendment
+in the row itself, and may NOT file a new claimable row whose entire scope is
+amending such a row. The precedent is TOOL-305's in-row route (the freshest
+context does the amending; TOOL-327's file-a-row-to-amend-a-row is the
+anti-precedent — a full claim/gate/log cycle to delete one dep token). This
+binds evaluation filings only: TOOL-247's shared-file rule governs quiet-tree
+claimless edits, not a Do-now session healing its own output.
+
 The chair files nothing itself either way; this section exists so the session
 that convenes the panel knows which route each accepted proposal takes.

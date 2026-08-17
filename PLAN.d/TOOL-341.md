@@ -1,4 +1,4 @@
-### TOOL-341 -- Heal-before-you-file: the evaluation filing step amends what its own premises touched, never files a row to amend a row
+### TOOL-341 -- Heal-before-you-file: the evaluation filing step amends what its own premises touched, never files a row to amend a row ... done 2026-08-17
 
 Filed by saros.20260816-120114-5a1 on 2026-08-16 via `task.sh file` (TOOL-98),
 executing the 2026-08-16 board-refinement synthesis's delivery-seat habit

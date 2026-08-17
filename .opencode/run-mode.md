@@ -197,9 +197,16 @@ On the answer:
 - **Do now** -> the report's recommendations become the session's
   instruction. Plan them (todo list), then execute: board work through a
   task-coordination claim with the full AGENTS.md finishing duties, new work
-  as task-proposal rows, doc fixes directly. When finished, report and
-  present the normal-run end menu below. **Do not sign off here** — the
-  normal-run menu owns the eventual exit.
+  as task-proposal rows, doc fixes directly. Heal before you file
+  (TOOL-341): a pass filing N rows first amends the rows its own premises
+  touched in-session — dep edges, evidence lines, files columns of rows this
+  pass filed or re-judged — recording the amendment in the row (the TOOL-305
+  in-row route is the precedent, TOOL-327's file-a-row-to-amend-a-row the
+  anti-precedent), and may NOT file a new claimable row whose entire scope is
+  amending such a row. TOOL-247's shared-file rule governs quiet-tree
+  claimless edits, not a Do-now session healing its own output. When
+  finished, report and present the normal-run end menu below. **Do not sign
+  off here** — the normal-run menu owns the eventual exit.
 - **Run another evaluation pass** -> repeat the evaluation flow from its area
   question (step 2).
 - **Exit** -> close per "Ending a session" in AGENTS.md: the closing message
