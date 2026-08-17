@@ -1,0 +1,1 @@
+TOOL-425	TOOL-291	crate/src/persist/mod.rs,crate/src/persist/topo.rs	Export the name-keyed canonical re-encode from persist: one pub use in persist/mod.rs for canonical_bodies/CanonicalBodies/BodyDelta/CanonicalError, and drop TOOL-291's dead_code allows -- TOOL-296's driver is in crate-service and cannot reach a pub(crate) item

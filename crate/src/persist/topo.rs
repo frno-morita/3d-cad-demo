@@ -59,6 +59,76 @@
 //! yesterday. A bump costs a frozen fixture, a widened window and a migration
 //! arm, and P6 says to spend those when a *released* file's bytes change
 //! meaning — which is not this.
+//!
+//! ## The name-keyed canonical form (`TOOL-291`)
+//!
+//! [`canonical_bodies`] re-encodes each body of a topology into a **second**,
+//! handle-free byte form, keyed by the `Body` [`PersistentName`] that body was
+//! born with. It is the equality primitive a document comparison needs —
+//! `Document::diff`'s pairing (`TOOL-292`) says *which* two bodies to compare,
+//! this says whether their geometry is the same one — and §7.2's content
+//! addressing hashes the same bytes.
+//!
+//! **It is not the file format.** Nothing decodes these bytes: there is no
+//! `take_*` half, no chunk carries them, and no
+//! [`SchemaVersion`](super::SchemaVersion) governs them, so their layout is free
+//! to change without touching a released file. That is also the reason the form
+//! is built from the writers above rather than from a private copy of them —
+//! §7.1's rule is that one representation of the format exists, and a comparison
+//! form that re-derived `put_surface` would be a second one.
+//!
+//! **Why the file's own bytes will not do.** The codec stores handles:
+//! [`put_entity`] writes a slot index and a generation because §4.3.5 requires
+//! it, so a body's saved bytes depend on where its entities sit in the arenas.
+//! A **rebuild** re-seats them — `regen.rs` re-runs a feature and the entities
+//! it mints land on new slots, proved by
+//! `name_index.rs#fn a_rebuild_that_moves_every_arena_slot_resolves_to_the_same_entities`
+//! — so an unchanged wall would read byte-different on exactly the input a diff
+//! exists to serve.
+//!
+//! Note what does **not** re-seat anything, because this row was filed with that
+//! counterexample and it is unreachable (`IDEA-283`, and `PLAN.d/TOOL-292.md`'s
+//! own correction): a delete does not shift its neighbours.
+//! `store.rs#fn remove` tombstones the slot in place and pushes its index to a
+//! free list, and `wire.rs#fn put_arena` writes every slot — the empty ones
+//! included — plus that list. Two saves of one lineage therefore agree on every
+//! surviving entity's slot, and the rebuild above is the whole of the reachable
+//! case.
+//!
+//! **What replaces the handles: names.** A vertex, an edge and a face each get
+//! one table entry keyed by its own [`PersistentName`], and every *reference* to
+//! one is that name — a loop names the edges it walks, a shell names the faces it
+//! bounds. Identity is not lost by inlining, because a name is minted once at
+//! birth and preserved by every rebuild: two references to one name are two
+//! references to one entity, which is what a shared edge means.
+//!
+//! **What is a set and what is a sequence.** A shell's faces, a face's holes and
+//! a solid's voids are sets — `validate` reads each member against the others,
+//! never in stored order — so they are emitted sorted by their own canonical
+//! bytes. A loop's edge uses are a *cycle*: closure is checked from each use to
+//! `(index + 1) % len` (`validate.rs#fn check_face`), so the starting use is not
+//! data either, and the walk is rotated to its lexicographically least rotation.
+//! Direction is kept, since a reversed loop is a different loop.
+//!
+//! **The three readings.** Same name, same bytes: unchanged. Same name,
+//! different bytes: the geometry changed. Name on one side only: added or
+//! removed, with no fallback identity — see [`CanonicalBodies::compare`], and
+//! `PLAN.d/TOOL-292.md`'s lineage contract for the precondition that makes the
+//! last reading sound (both topologies descend from one lineage, which a caller
+//! establishes and the kernel cannot).
+//!
+//! **The one refusal.** A name carried by two entities of one kind in one body's
+//! closure is [`CanonicalError::AliasedName`], not a coin toss between them —
+//! the same answer [`NameIndex`](crate::kernel::topo::NameIndex) gives a lookup,
+//! for the same reason: a key that names two things is not a key. Nothing else
+//! about the topology is validated here; a caller comparing decoded files has
+//! `decode`'s own `validate_solid` pass behind it.
+//!
+//! **What this is not.** No tolerance is taken and none is wanted: this answers
+//! *identical*, not *equivalent*. Tolerance-based geometric comparison is the
+//! named extension (D12), and it consumes this form rather than replacing it.
+//! Element properties, levels and placements are not here either — they live in
+//! the `DOC ` chunk, and `Document::diff` owns them.
 
 use super::bytes::{put_dvec2, put_dvec3, put_f64, put_present, put_u32, put_u8, Reader};
 use super::error::{LoadError, Part, SaveError};
@@ -72,7 +142,8 @@ use crate::kernel::topo::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell,
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, VertexId};
 use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::store::Arena;
-use crate::kernel::topo::{Curve, Heightfield, PCurve, Surface, TopoHandle, Topology};
+use crate::kernel::topo::{Curve, EntityRef, Heightfield, PCurve, Surface, TopoHandle, Topology};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Fewest bytes one edge use can occupy: an edge handle, an orientation tag and
 /// a pcurve presence flag.
@@ -553,6 +624,381 @@ fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
     Ok(faces)
 }
 
+// -- the name-keyed canonical form (`TOOL-291`) --------------------------------
+//
+// Everything below is `pub(crate)` and has no in-crate caller yet, which is why
+// each item carries `#[allow(dead_code)]`: the consumers are `Document::diff`'s
+// geometry leg and `aurora-service diff` (`TOOL-296`), and the one line that
+// re-exports this from `persist/mod.rs` — a file this row does not own — is
+// filed as its own row. The `--all-targets` clippy leg sees the tests below and
+// would be satisfied; the wasm32 leg compiles the library alone and would not.
+
+/// Every body in a [`Topology`], keyed by the `Body` [`PersistentName`] it was
+/// born with, as canonical bytes.
+///
+/// A newtype rather than a bare map, for invariant 8's reason: §7.2 wants the
+/// *hash* of each body's bytes rather than the bytes, and a caller that asks
+/// [`CanonicalBodies::bytes`] does not change shape the day the map stores one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct CanonicalBodies {
+    bodies: BTreeMap<PersistentName, Vec<u8>>,
+}
+
+#[allow(dead_code)]
+impl CanonicalBodies {
+    /// The canonical bytes of the body called `name`, if this topology has one.
+    pub(crate) fn bytes(&self, name: PersistentName) -> Option<&[u8]> {
+        self.bodies.get(&name).map(Vec::as_slice)
+    }
+
+    /// Every body name, in [`PersistentName`] order — so two files' reports come
+    /// in one order whatever their arenas look like.
+    pub(crate) fn names(&self) -> impl Iterator<Item = PersistentName> + '_ {
+        self.bodies.keys().copied()
+    }
+
+    /// How many bodies this topology holds.
+    pub(crate) fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Whether the topology holds no body at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
+
+    /// What happened to every body between `self` and `later`, in name order.
+    ///
+    /// The report is **total**: one row per name on either side, unchanged ones
+    /// included, for the reason `PLAN.d/TOOL-292.md` states about its own — the
+    /// pair a caller still has a verdict to form about is the one this calls
+    /// unchanged.
+    ///
+    /// [`BodyDelta::Added`] and [`BodyDelta::Removed`] are sound only when both
+    /// topologies descend from one lineage, since that is what makes a
+    /// [`FeatureId`] mean one feature; a caller comparing two unrelated files
+    /// gets "every body added, every body removed" and is not being lied to
+    /// about anything except which question it asked.
+    pub(crate) fn compare(&self, later: &Self) -> Vec<(PersistentName, BodyDelta)> {
+        let mut names: Vec<PersistentName> = self
+            .bodies
+            .keys()
+            .chain(later.bodies.keys())
+            .copied()
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let delta = match (self.bytes(name), later.bytes(name)) {
+                    (Some(before), Some(after)) if before == after => BodyDelta::Unchanged,
+                    (Some(_), Some(_)) => BodyDelta::GeometryChanged,
+                    (Some(_), None) => BodyDelta::Removed,
+                    (None, Some(_)) => BodyDelta::Added,
+                    // Unreachable: the name came out of one of the two maps.
+                    (None, None) => return None,
+                };
+                Some((name, delta))
+            })
+            .collect()
+    }
+}
+
+/// What one body's canonical bytes say happened to it between two topologies.
+///
+/// Deliberately narrower than `ChangeKind` in `document.rs`: this is the
+/// geometry half only, and a name is all the identity it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum BodyDelta {
+    /// Both sides carry the name, with identical bytes.
+    Unchanged,
+    /// Both sides carry the name, with different bytes.
+    GeometryChanged,
+    /// Only the later side carries the name.
+    Added,
+    /// Only the earlier side carries the name.
+    Removed,
+}
+
+/// Why a topology has no canonical form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum CanonicalError {
+    /// Two entities of one kind in one body's closure carry one name, so a
+    /// name-keyed form cannot say which of them a reference means.
+    AliasedName {
+        /// The body being encoded — the whole map is refused, not this body
+        /// alone, because a partial map reads as an added or removed body.
+        body: PersistentName,
+        /// The name more than one entity carries.
+        name: PersistentName,
+    },
+    /// A handle in a body's closure resolves to nothing. `decode` cannot produce
+    /// one (`validate_solid` runs on the way in); a topology mid-edit can.
+    Dangling {
+        /// The body being encoded.
+        body: PersistentName,
+        /// What the dead handle pointed at.
+        target: EntityRef,
+    },
+    /// The codec refused a carrier — today only [`SaveError::ReservedCurve`],
+    /// and refused here for the same reason it is refused on the way to a file:
+    /// an arc that cannot round-trip cannot be compared either.
+    Refused(SaveError),
+}
+
+/// Re-encode every body in `topology` into its canonical form.
+///
+/// See the module header for what the form is and why the file's own bytes are
+/// not it. Linear in the size of the topology, plus the sorts: the bodies'
+/// closures partition the arenas in a valid topology, and each face, edge and
+/// vertex is written once per body that reaches it.
+#[allow(dead_code)]
+pub(crate) fn canonical_bodies(topology: &Topology) -> Result<CanonicalBodies, CanonicalError> {
+    let mut bodies = BTreeMap::new();
+    for (_, solid) in topology.solids().iter() {
+        let body = solid.name();
+        let bytes = canonical_body(topology, solid)?;
+        if bodies.insert(body, bytes).is_some() {
+            return Err(CanonicalError::AliasedName { body, name: body });
+        }
+    }
+    Ok(CanonicalBodies { bodies })
+}
+
+/// One body's canonical bytes: its name, then its closure's three name-keyed
+/// tables, then the shells that bound it.
+fn canonical_body(topology: &Topology, solid: &Solid) -> Result<Vec<u8>, CanonicalError> {
+    let body = solid.name();
+
+    // The closure by handle first, so an entity two faces share is written once.
+    // `BTreeSet` rather than a hash set for the module's usual reason: the walk
+    // order is part of the answer only until the tables sort themselves by name,
+    // and a deterministic order is cheaper to reason about than one that happens
+    // not to matter.
+    let mut faces = BTreeSet::new();
+    let mut edges = BTreeSet::new();
+    let mut vertices = BTreeSet::new();
+    for shell in solid.shells() {
+        let entity = topology
+            .shell(shell)
+            .ok_or_else(|| dangling(body, EntityRef::Shell(shell)))?;
+        for &face in entity.faces() {
+            faces.insert(face);
+            let entity = topology
+                .face(face)
+                .ok_or_else(|| dangling(body, EntityRef::Face(face)))?;
+            for cycle in entity.loops() {
+                let entity = topology
+                    .edge_loop(cycle)
+                    .ok_or_else(|| dangling(body, EntityRef::Loop(cycle)))?;
+                for edge_use in entity.uses() {
+                    let edge = edge_use.edge();
+                    edges.insert(edge);
+                    let entity = topology
+                        .edge(edge)
+                        .ok_or_else(|| dangling(body, EntityRef::Edge(edge)))?;
+                    vertices.insert(entity.start());
+                    vertices.insert(entity.end());
+                }
+            }
+        }
+    }
+
+    let mut vertex_table = BTreeMap::new();
+    for id in vertices {
+        let vertex = topology
+            .vertex(id)
+            .ok_or_else(|| dangling(body, EntityRef::Vertex(id)))?;
+        let mut block = Vec::new();
+        put_name(&mut block, vertex.name());
+        put_dvec3(&mut block, vertex.point());
+        insert_named(&mut vertex_table, body, vertex.name(), block)?;
+    }
+
+    let mut edge_table = BTreeMap::new();
+    for id in edges {
+        let edge = topology
+            .edge(id)
+            .ok_or_else(|| dangling(body, EntityRef::Edge(id)))?;
+        let mut block = Vec::new();
+        put_name(&mut block, edge.name());
+        // The bounding vertices by NAME, in the edge's own sense — so the block
+        // is the same whichever of the edge's two uses is being walked.
+        for end in [edge.start(), edge.end()] {
+            let vertex = topology
+                .vertex(end)
+                .ok_or_else(|| dangling(body, EntityRef::Vertex(end)))?;
+            put_name(&mut block, vertex.name());
+        }
+        put_curve(&mut block, edge.curve()).map_err(CanonicalError::Refused)?;
+        insert_named(&mut edge_table, body, edge.name(), block)?;
+    }
+
+    let mut face_table = BTreeMap::new();
+    for id in faces {
+        let face = topology
+            .face(id)
+            .ok_or_else(|| dangling(body, EntityRef::Face(id)))?;
+        let mut block = Vec::new();
+        put_name(&mut block, face.name());
+        put_surface(&mut block, face.surface());
+        put_u8(&mut block, orientation_tag(face.orientation()));
+        block.extend_from_slice(&canonical_loop(topology, body, face.outer())?);
+
+        let mut inners = Vec::with_capacity(face.inners().len());
+        for &inner in face.inners() {
+            inners.push(canonical_loop(topology, body, inner)?);
+        }
+        inners.sort_unstable();
+        put_count(&mut block, Part::Faces, inners.len()).map_err(CanonicalError::Refused)?;
+        for inner in inners {
+            block.extend_from_slice(&inner);
+        }
+        insert_named(&mut face_table, body, face.name(), block)?;
+    }
+
+    let mut out = Vec::new();
+    put_name(&mut out, body);
+    for (part, table) in [
+        (Part::Vertices, &vertex_table),
+        (Part::Edges, &edge_table),
+        (Part::Faces, &face_table),
+    ] {
+        put_count(&mut out, part, table.len()).map_err(CanonicalError::Refused)?;
+        for block in table.values() {
+            out.extend_from_slice(block);
+        }
+    }
+
+    out.extend_from_slice(&canonical_shell(topology, body, solid.outer())?);
+    let mut voids = Vec::with_capacity(solid.voids().len());
+    for &shell in solid.voids() {
+        voids.push(canonical_shell(topology, body, shell)?);
+    }
+    voids.sort_unstable();
+    put_count(&mut out, Part::Solids, voids.len()).map_err(CanonicalError::Refused)?;
+    for shell in voids {
+        out.extend_from_slice(&shell);
+    }
+    Ok(out)
+}
+
+/// One shell as the **set** of face names it bounds. The faces' contents are in
+/// the body's face table; a shell only says which of them are its own.
+fn canonical_shell(
+    topology: &Topology,
+    body: PersistentName,
+    shell: ShellId,
+) -> Result<Vec<u8>, CanonicalError> {
+    let entity = topology
+        .shell(shell)
+        .ok_or_else(|| dangling(body, EntityRef::Shell(shell)))?;
+    let mut names = Vec::with_capacity(entity.faces().len());
+    for &face in entity.faces() {
+        names.push(
+            topology
+                .face(face)
+                .ok_or_else(|| dangling(body, EntityRef::Face(face)))?
+                .name(),
+        );
+    }
+    names.sort_unstable();
+
+    let mut out = Vec::new();
+    put_count(&mut out, Part::Shells, names.len()).map_err(CanonicalError::Refused)?;
+    for name in names {
+        put_name(&mut out, name);
+    }
+    Ok(out)
+}
+
+/// One loop as a cycle: its uses in the least rotation, each naming its edge
+/// rather than holding a handle to it.
+fn canonical_loop(
+    topology: &Topology,
+    body: PersistentName,
+    cycle: LoopId,
+) -> Result<Vec<u8>, CanonicalError> {
+    let entity = topology
+        .edge_loop(cycle)
+        .ok_or_else(|| dangling(body, EntityRef::Loop(cycle)))?;
+    let mut uses = Vec::with_capacity(entity.uses().len());
+    for edge_use in entity.uses() {
+        let edge = topology
+            .edge(edge_use.edge())
+            .ok_or_else(|| dangling(body, EntityRef::Edge(edge_use.edge())))?;
+        let mut block = Vec::new();
+        put_name(&mut block, edge.name());
+        put_u8(&mut block, orientation_tag(edge_use.orientation()));
+        put_present(&mut block, edge_use.pcurve().is_some());
+        if let Some(pcurve) = edge_use.pcurve() {
+            put_pcurve(&mut block, pcurve);
+        }
+        uses.push(block);
+    }
+
+    let start = least_rotation(&uses);
+    let mut out = Vec::new();
+    put_count(&mut out, Part::Loops, uses.len()).map_err(CanonicalError::Refused)?;
+    for step in 0..uses.len() {
+        out.extend_from_slice(&uses[(start + step) % uses.len()]);
+    }
+    Ok(out)
+}
+
+/// Where a loop's canonical walk starts: the position whose rotation of `uses`
+/// sorts first.
+///
+/// Only the positions carrying the smallest block can start it, and in a
+/// topology whose names are what they claim to be exactly one does — so the
+/// rotation comparison below is the tie-break for a loop that walks one edge
+/// twice, not the common path.
+fn least_rotation(uses: &[Vec<u8>]) -> usize {
+    let Some(smallest) = uses.iter().min() else {
+        return 0;
+    };
+    let mut best: Option<usize> = None;
+    for (index, block) in uses.iter().enumerate() {
+        if block != smallest {
+            continue;
+        }
+        if best.is_none_or(|current| rotation_precedes(uses, index, current)) {
+            best = Some(index);
+        }
+    }
+    best.unwrap_or(0)
+}
+
+/// Whether the rotation of `uses` starting at `a` sorts before the one at `b`.
+fn rotation_precedes(uses: &[Vec<u8>], a: usize, b: usize) -> bool {
+    let count = uses.len();
+    let rotation = |from: usize| (0..count).map(move |step| &uses[(from + step) % count]);
+    rotation(a).lt(rotation(b))
+}
+
+/// Record one entry in a name-keyed table, refusing a name already in it.
+fn insert_named(
+    table: &mut BTreeMap<PersistentName, Vec<u8>>,
+    body: PersistentName,
+    name: PersistentName,
+    block: Vec<u8>,
+) -> Result<(), CanonicalError> {
+    if table.insert(name, block).is_some() {
+        return Err(CanonicalError::AliasedName { body, name });
+    }
+    Ok(())
+}
+
+/// A dead handle in `body`'s closure.
+const fn dangling(body: PersistentName, target: EntityRef) -> CanonicalError {
+    CanonicalError::Dangling { body, target }
+}
+
 #[cfg(test)]
 mod surface_tests {
     use super::*;
@@ -751,5 +1197,436 @@ mod face_role_tests {
                 tag: 3
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    use crate::kernel::geom::Arc;
+    use crate::kernel::topo::test_shapes::{add_prism, box_with_two_voids, prism, rectangle};
+    use crate::kernel::topo::SolidId;
+    use glam::{DVec2, DVec3};
+
+    fn body(feature: u32) -> PersistentName {
+        PersistentName::new(FeatureId::new(feature), NameRole::Body)
+    }
+
+    fn footprint() -> Vec<DVec2> {
+        rectangle(DVec2::ZERO, DVec2::new(3.0, 2.0))
+    }
+
+    /// One prism, assembled into a body named by `feature`.
+    fn add_body(topo: &mut Topology, profile: &[DVec2], height: f64, feature: u32) -> SolidId {
+        let parts = add_prism(topo, &[profile], 0.0, height, feature, false);
+        let shell = topo.add_shell(parts.faces).expect("live faces");
+        topo.add_solid(shell, vec![], body(feature))
+            .expect("live shell")
+    }
+
+    /// The prism a fresh document holds.
+    fn fresh_prism(profile: &[DVec2], height: f64) -> Topology {
+        let mut topo = Topology::new();
+        add_body(&mut topo, profile, height, 1);
+        topo
+    }
+
+    /// The same prism in a topology whose slots have all been issued and freed
+    /// once, so **no entity lands on the id a fresh build would give it** — the
+    /// shape `name_index.rs`'s own rebuild test uses, and the reachable form of
+    /// the re-seating this whole form exists to survive.
+    fn reseated_prism(profile: &[DVec2], height: f64) -> Topology {
+        let mut topo = Topology::new();
+        let scratch = add_body(&mut topo, profile, height, 99);
+        assert!(topo.remove_solid(scratch), "frees every slot it used");
+        add_body(&mut topo, profile, height, 1);
+        topo
+    }
+
+    /// **The reason the form exists.** A rebuild re-seats every arena slot, so
+    /// the *file's* bytes for an untouched body differ; keyed by name and
+    /// written without handles, they must not.
+    ///
+    /// The `assert_ne!` on the file bytes is what keeps this from passing
+    /// vacuously against two builds that happened to agree.
+    #[test]
+    fn a_rebuild_that_re_seats_every_slot_re_encodes_to_the_same_bytes() {
+        let profile = footprint();
+        let first = fresh_prism(&profile, 4.0);
+        let second = reseated_prism(&profile, 4.0);
+
+        let (before, after) = (
+            encode(&first).expect("a prism holds no arc"),
+            encode(&second).expect("a prism holds no arc"),
+        );
+        assert_ne!(before, after, "the file's own bytes moved with the slots");
+        assert_ne!(
+            first.solids().ids().next(),
+            second.solids().ids().next(),
+            "and the body's handle moved with them"
+        );
+
+        let before = canonical_bodies(&first).expect("a prism holds no arc");
+        let after = canonical_bodies(&second).expect("a prism holds no arc");
+        assert_eq!(before.len(), 1);
+        assert!(!before.is_empty());
+        assert_eq!(before.names().collect::<Vec<_>>(), vec![body(1)]);
+        assert_eq!(
+            before.bytes(body(1)),
+            after.bytes(body(1)),
+            "the same body, so the same canonical bytes"
+        );
+        assert_eq!(
+            before.compare(&after),
+            vec![(body(1), BodyDelta::Unchanged)]
+        );
+    }
+
+    /// Same name, different bytes: the geometry changed. And re-encoding one
+    /// topology twice is one answer — determinism is the property §4.3.1 states,
+    /// and equality of values only implies it.
+    #[test]
+    fn a_body_whose_geometry_moved_re_encodes_differently() {
+        let profile = footprint();
+        let before = canonical_bodies(&fresh_prism(&profile, 4.0)).expect("no arc");
+        let after = canonical_bodies(&fresh_prism(&profile, 4.5)).expect("no arc");
+
+        assert_ne!(before.bytes(body(1)), after.bytes(body(1)));
+        assert_eq!(
+            before.compare(&after),
+            vec![(body(1), BodyDelta::GeometryChanged)]
+        );
+        assert_eq!(
+            before,
+            canonical_bodies(&fresh_prism(&profile, 4.0)).expect("no arc"),
+            "one topology, one form"
+        );
+    }
+
+    /// The counterexample this row was filed with, put right in code: a delete
+    /// **does not shift its neighbours**, so the body that did not change keeps
+    /// its slot as well as its name, and the two keyings agree here (`IDEA-283`,
+    /// `PLAN.d/TOOL-292.md`'s correction). The re-seating test above is the
+    /// reachable form of the same worry, and the one the form is built for.
+    #[test]
+    fn deleting_one_body_re_seats_nothing_else() {
+        let profile = footprint();
+        let mut topo = fresh_prism(&profile, 4.0);
+        let kept = add_body(&mut topo, &profile, 4.0, 2);
+        let before = canonical_bodies(&topo).expect("no arc");
+        assert_eq!(before.len(), 2);
+
+        let gone = topo.solids().ids().next().expect("two bodies");
+        assert_ne!(gone, kept);
+        assert!(topo.remove_solid(gone), "and every slot it used");
+
+        let after = canonical_bodies(&topo).expect("no arc");
+        assert_eq!(after.len(), 1);
+        assert!(
+            topo.solid(kept).is_some(),
+            "the survivor's own handle is untouched"
+        );
+        assert_eq!(
+            before.bytes(body(2)),
+            after.bytes(body(2)),
+            "and so are its bytes"
+        );
+        assert_eq!(
+            before.compare(&after),
+            vec![
+                (body(1), BodyDelta::Removed),
+                (body(2), BodyDelta::Unchanged)
+            ]
+        );
+    }
+
+    /// **Identical, not equivalent.** A body a thousandth of a nanometre taller
+    /// — far inside every band in `Tolerance::default` — is reported changed,
+    /// because no tolerance is taken here and none is wanted: banding two bodies
+    /// as the same one is the named extension (D12), and it needs the
+    /// `&Tolerance` invariant 4 says an algorithm must be handed.
+    #[test]
+    fn a_difference_below_every_tolerance_is_still_a_difference() {
+        let profile = footprint();
+        // Expressed as a fraction of the band rather than as a literal, so the
+        // claim stays true if the band ever moves.
+        let nudge = Tolerance::DEFAULT_LINEAR / 100_000.0;
+        let before = canonical_bodies(&fresh_prism(&profile, 4.0)).expect("no arc");
+        let after = canonical_bodies(&fresh_prism(&profile, 4.0 + nudge)).expect("no arc");
+        assert_eq!(
+            before.compare(&after),
+            vec![(body(1), BodyDelta::GeometryChanged)]
+        );
+    }
+
+    /// A name on one side only is added or removed, with no fallback identity —
+    /// and the report is total, so the body both sides share still gets a row.
+    #[test]
+    fn a_body_on_one_side_only_is_added_or_removed() {
+        let profile = footprint();
+        let one = canonical_bodies(&fresh_prism(&profile, 4.0)).expect("no arc");
+        let none = canonical_bodies(&Topology::new()).expect("an empty topology");
+        assert!(none.is_empty());
+        assert_eq!(one.compare(&none), vec![(body(1), BodyDelta::Removed)]);
+        assert_eq!(none.compare(&one), vec![(body(1), BodyDelta::Added)]);
+
+        let mut two = fresh_prism(&profile, 4.0);
+        add_body(&mut two, &profile, 4.0, 2);
+        let two = canonical_bodies(&two).expect("no arc");
+        assert_eq!(two.len(), 2);
+        assert_eq!(
+            one.compare(&two),
+            vec![(body(1), BodyDelta::Unchanged), (body(2), BodyDelta::Added)],
+            "rows come in name order, whatever the arenas look like"
+        );
+
+        // Two bodies of identical shape under two features are two bodies: the
+        // name is in the bytes, so neither can be mistaken for the other.
+        assert_ne!(two.bytes(body(1)), two.bytes(body(2)));
+    }
+
+    /// A shell is a **set** of faces and a loop is a **cycle**, so a permuted
+    /// face list and a rotated walk are the same body — while the walk taken the
+    /// other way round is not, because a reversed loop bounds the other side.
+    #[test]
+    fn a_shell_is_a_set_and_a_loop_is_a_cycle() {
+        let profile = footprint();
+        let mut topo = fresh_prism(&profile, 4.0);
+        let solid = topo.solids().ids().next().expect("one body");
+        let shell = topo.solid(solid).expect("live").outer();
+        let faces = topo.shell(shell).expect("live").faces().to_vec();
+        assert!(faces.len() > 1, "a prism has walls and two caps");
+
+        let mut reversed = faces.clone();
+        reversed.reverse();
+        let permuted = topo.add_shell(reversed).expect("live faces");
+        assert_eq!(
+            canonical_shell(&topo, body(1), shell),
+            canonical_shell(&topo, body(1), permuted),
+        );
+
+        let boundary = topo.face(faces[0]).expect("live").outer();
+        let uses = topo.edge_loop(boundary).expect("live").uses().to_vec();
+        assert!(uses.len() > 2, "a wall is bounded by four edges");
+
+        let mut rotated = uses.clone();
+        rotated.rotate_left(1);
+        let rotated = topo.add_loop(rotated).expect("live edges");
+        assert_eq!(
+            canonical_loop(&topo, body(1), boundary),
+            canonical_loop(&topo, body(1), rotated),
+            "the starting use is not data"
+        );
+
+        let backwards: Vec<EdgeUse> = uses
+            .iter()
+            .rev()
+            .map(|edge_use| EdgeUse::new(edge_use.edge(), edge_use.orientation().reversed()))
+            .collect();
+        let backwards = topo.add_loop(backwards).expect("live edges");
+        assert_ne!(
+            canonical_loop(&topo, body(1), boundary),
+            canonical_loop(&topo, body(1), backwards),
+            "direction is not a symmetry"
+        );
+    }
+
+    /// A solid's voids are a set too: the same two cavities in the other order
+    /// are one body.
+    #[test]
+    fn a_solids_voids_are_a_set() {
+        let (topo, solid) = box_with_two_voids(DVec3::splat(0.5), DVec3::splat(1.6));
+        let held = topo.solid(solid).expect("live");
+        let voids = held.voids().to_vec();
+        assert_eq!(voids.len(), 2);
+        assert_ne!(
+            canonical_shell(&topo, body(1), voids[0]),
+            canonical_shell(&topo, body(1), voids[1]),
+            "two cavities, two shells"
+        );
+
+        let swapped = Solid::new(held.outer(), vec![voids[1], voids[0]], held.name());
+        assert_eq!(canonical_body(&topo, held), canonical_body(&topo, &swapped),);
+        assert_eq!(
+            canonical_bodies(&topo).expect("no arc").len(),
+            1,
+            "one body, cavities and all"
+        );
+    }
+
+    /// Two bodies under one name refuse the whole map rather than lose one of
+    /// them: a partial map would read as a body added or removed, which is the
+    /// false verdict this primitive exists to prevent.
+    #[test]
+    fn two_bodies_under_one_name_are_refused() {
+        let profile = rectangle(DVec2::ZERO, DVec2::splat(1.0));
+        let mut topo = Topology::new();
+        add_body(&mut topo, &profile, 2.0, 1);
+        add_body(&mut topo, &profile, 2.0, 1);
+        assert_eq!(
+            canonical_bodies(&topo),
+            Err(CanonicalError::AliasedName {
+                body: body(1),
+                name: body(1),
+            })
+        );
+    }
+
+    /// A name carried twice **inside** one closure is refused for the same
+    /// reason: a loop naming that edge, or an edge naming that vertex, would not
+    /// say which one it meant.
+    ///
+    /// The scrap below is not a valid solid, and nothing here validates it —
+    /// this form refuses only what makes it ambiguous, and a caller comparing
+    /// decoded files has `decode`'s own `validate_solid` pass behind it.
+    #[test]
+    fn one_name_on_two_entities_of_a_closure_is_refused() {
+        let mut topo = Topology::new();
+        let corner = PersistentName::new(
+            FeatureId::new(1),
+            NameRole::Face(FaceRole::Cap(CapEnd::Start)),
+        );
+        let start = topo.add_vertex(DVec3::ZERO, corner);
+        let end = topo.add_vertex(DVec3::X, corner);
+        let edge = topo
+            .add_edge(
+                start,
+                end,
+                Curve::Line(Line3::new(DVec3::ZERO, DVec3::X)),
+                body(2),
+            )
+            .expect("live vertices");
+        let cycle = topo
+            .add_loop(vec![EdgeUse::new(edge, Orientation::Forward)])
+            .expect("a live edge");
+        let plane = Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &Tolerance::default())
+            .expect("orthonormal axes");
+        let face = topo
+            .add_face(
+                Surface::Plane(plane),
+                Orientation::Forward,
+                cycle,
+                vec![],
+                body(3),
+            )
+            .expect("a live loop");
+        let shell = topo.add_shell(vec![face]).expect("a live face");
+        topo.add_solid(shell, vec![], body(4))
+            .expect("a live shell");
+
+        assert_eq!(
+            canonical_bodies(&topo),
+            Err(CanonicalError::AliasedName {
+                body: body(4),
+                name: corner,
+            })
+        );
+    }
+
+    /// A dead handle in a closure is named, not skipped and not panicked on: the
+    /// body it belongs to and the entity that went missing.
+    #[test]
+    fn a_dangling_handle_is_reported_with_the_body_it_broke() {
+        let profile = footprint();
+        let (mut topo, solid) = prism(&profile, &[], 4.0);
+        let (outer, name) = {
+            let held = topo.solid(solid).expect("live");
+            (held.outer(), held.name())
+        };
+        assert_eq!(name, body(1));
+
+        // `Solid::new` takes its handles as given — `add_solid` is what checks
+        // them — so a body still naming a shell the arena has moved on from is
+        // exactly the mid-edit state this refusal is for.
+        assert!(topo.remove_solid(solid), "frees the shell with it");
+        let orphan = Solid::new(outer, vec![], name);
+        assert_eq!(
+            canonical_body(&topo, &orphan),
+            Err(CanonicalError::Dangling {
+                body: name,
+                target: EntityRef::Shell(outer),
+            })
+        );
+    }
+
+    /// The arc the codec reserves is refused here too. A comparison form that
+    /// quietly dropped a carrier the file cannot store would answer "unchanged"
+    /// for two bodies that differ exactly in the part it dropped.
+    #[test]
+    fn a_reserved_arc_curve_is_refused_here_too() {
+        let mut topo = Topology::new();
+        let start = topo.add_vertex(DVec3::X, body(1));
+        let end = topo.add_vertex(DVec3::Y, body(2));
+        let arc = Arc::new(
+            DVec3::ZERO,
+            1.0,
+            DVec3::X,
+            DVec3::Z,
+            (0.0, std::f64::consts::FRAC_PI_2),
+            &Tolerance::default(),
+        )
+        .expect("a quarter circle");
+        let edge = topo
+            .add_edge(start, end, Curve::Arc(arc), body(3))
+            .expect("live vertices");
+        let cycle = topo
+            .add_loop(vec![EdgeUse::new(edge, Orientation::Forward)])
+            .expect("a live edge");
+        let plane = Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &Tolerance::default())
+            .expect("orthonormal axes");
+        let face = topo
+            .add_face(
+                Surface::Plane(plane),
+                Orientation::Forward,
+                cycle,
+                vec![],
+                body(4),
+            )
+            .expect("a live loop");
+        let shell = topo.add_shell(vec![face]).expect("a live face");
+        topo.add_solid(shell, vec![], body(5))
+            .expect("a live shell");
+
+        assert_eq!(
+            canonical_bodies(&topo),
+            Err(CanonicalError::Refused(SaveError::ReservedCurve)),
+        );
+        assert!(
+            encode(&topo).is_err(),
+            "and the file refuses it for the same reason"
+        );
+    }
+
+    /// The least rotation is a canonical representative of the rotation class,
+    /// so every rotation of one cycle picks the same starting block — including
+    /// a cycle that walks one block twice, where the tie-break runs.
+    #[test]
+    fn every_rotation_of_a_cycle_starts_at_one_block() {
+        let walk = |blocks: &[Vec<u8>]| -> Vec<Vec<u8>> {
+            let start = least_rotation(blocks);
+            (0..blocks.len())
+                .map(|step| blocks[(start + step) % blocks.len()].clone())
+                .collect()
+        };
+
+        for values in [
+            vec![3u8, 1, 2],
+            vec![1, 2, 3],
+            vec![2, 1, 3, 1],
+            vec![1, 1, 1],
+            vec![7],
+            vec![],
+        ] {
+            let mut blocks: Vec<Vec<u8>> = values.iter().map(|value| vec![*value]).collect();
+            let canonical = walk(&blocks);
+            for _ in 0..values.len() {
+                blocks.rotate_left(1);
+                assert_eq!(
+                    walk(&blocks),
+                    canonical,
+                    "{values:?} rotated to a second answer"
+                );
+            }
+        }
     }
 }
