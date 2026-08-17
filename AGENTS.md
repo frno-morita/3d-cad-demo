@@ -427,12 +427,12 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm build` | Build WASM (release) + production build |
 | `pnpm test:core` | `cargo test` — the primary test suite |
 | `pnpm test:core:quiet` | The same suite, per-binary totals only, plus one final `TOTAL: <n> tests pass, …` line (TOOL-385 — the one aggregated number; grep for `^TOTAL:` instead of re-running or hand-summing the per-binary lines) — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full. On a terminal stderr also carries a `binary k of M` counter (TOOL-392); piped it stays byte-identical |
-| `pnpm check:core` | All four Rust legs `done` runs, quiet: tests + host `clippy -D warnings` + `fmt --check` + the wasm32 clippy the host legs never read. **Run this before `done` — and any time you touch Rust** — a green `test:core:quiet` proves nothing about the clippy/fmt legs (TOOL-190's break escaped to the next session's `done`, 2026-08-14). Needs the wasm32 target installed; without it the fourth leg fails on any machine — that is `done`'s own hard refusal, not the alias being wrong |
+| `pnpm check:core` | The four **Rust** legs `done` runs, quiet: tests + host `clippy -D warnings` + `fmt --check` + the wasm32 clippy the host legs never read. Four of `done`'s legs, **not all of them** — see "The `done` gate" below for the other four, one of which refuses rows that never touch Rust. **Run this before `done` — and any time you touch Rust** — a green `test:core:quiet` proves nothing about the clippy/fmt legs (TOOL-190's break escaped to the next session's `done`, 2026-08-14). Needs the wasm32 target installed; without it the fourth leg fails on any machine — that is `done`'s own hard refusal, not the alias being wrong |
 | `pnpm typecheck` | `svelte-check` |
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
-| `./scripts/task.sh selftest` | Run `scripts/task_selftest.sh` (the task-graph suite). **Run it backgrounded with a log, never in the foreground of a tool call** — it is minutes long by design, and a wedged fixture otherwise burns the turn to the harness timeout with nothing captured: `nohup bash scripts/task_selftest.sh > /tmp/selftest.log 2>&1 &`, then poll `kill -0 <pid> 2>/dev/null && echo running || echo done` and read the log. On a terminal stderr carries a `chunk k/N` counter with the chunk's own first section name (TOOL-392) — the wedge names itself; piped, the log stays byte-identical. (Measured 2026-08-17: an awk function missing a loop variable from its local list clobbered the caller's loop counter and printed one row in an infinite loop, wedging the downstream `sort`/`cut` on a pipe that never closed.) |
+| `./scripts/task.sh selftest` | Run `scripts/task_selftest.sh` (the task-graph suite) — **the full suite is for the `done` gate and CI, not for iteration; debug ONE chunk at a time** (TOOL-393, recipe below). **Run it backgrounded with a log, never in the foreground of a tool call** — it is minutes long by design, and a wedged fixture otherwise burns the turn to the harness timeout with nothing captured: `setsid nohup env AURORA_PROGRESS=1 bash scripts/task_selftest.sh > /tmp/selftest.log 2>&1 < /dev/null &`, then poll `kill -0 <pid> 2>/dev/null && echo running || echo done` and read the log. **Both of those extra words are load-bearing, measured 2026-08-17.** `setsid`: a plain `nohup … &` is killed with the process group when the launching tool call hits its own timeout — a full run died that way at chunk 12 with no summary line, and only the log's mtime said so. `AURORA_PROGRESS=1`: the `chunk k/N` counter (TOOL-392) auto-detects a **terminal** on stderr, so redirecting into a log — i.e. doing what this row tells you — suppresses the one signal that distinguishes progress from a wedge; forcing it on puts all 14 `chunk k of 14 started: <section>` lines *into the log*, where a poll can read them. Piped output is otherwise byte-identical. (Measured 2026-08-17: an awk function missing a loop variable from its local list clobbered the caller's loop counter and printed one row in an infinite loop, wedging the downstream `sort`/`cut` on a pipe that never closed.) |
 | `./scripts/task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>` | File a follow-up row: mint + write row/brief + lint in one call (TOOL-98) |
 | `./scripts/task.sh start <id> <who>` | Open the session: mint + claim + workspace in one call (TOOL-76) |
 | `./scripts/task.sh finish <id> <who> -m "…"` | Close it: commit + land + the D18 queue block, in one call (TOOL-76) |
@@ -445,6 +445,98 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 
 `~/.cargo/bin` must be on `PATH`.
 
+### The `done` gate: every leg, and how to read a refusal (TOOL-393)
+
+**`done` runs eight legs, not four**, and the ones nobody expects are the ones
+that refuse. In order, stopping at the first red:
+
+| Leg | When it runs |
+| --- | --- |
+| `citations` | always — plus your own `PLAN.d/<id>.md` anchors |
+| `tests` | always (`cargo test`) |
+| `clippy` | always (host, `-D warnings`) |
+| `fmt` | always (`cargo fmt --check`) |
+| `wasm` | always (`clippy --target wasm32-unknown-unknown`); a missing target is a hard refusal, never a skip |
+| `shellcheck` | **when your row owns any `.sh`** — and it always includes `scripts/task_selftest.sh`, *even when your row does not declare it* |
+| `selftest` | same trigger: your row owns a shell script |
+| `web` (`typecheck`) | when your row owns `.svelte` / `.ts` / `tsconfig` — builds `pkg/` first, then `svelte-check` |
+
+The last three are why a row that touches no Rust at all still takes minutes,
+and the `shellcheck` leg is the one measured to surprise people: mid-TOOL-396 a
+session editing **only** the selftest was refused by a leg it did not know the
+gate had, because nothing outside `task.sh` named it.
+
+**On a refusal, log the run and read the file — do not grep the stream.**
+
+```sh
+./scripts/task.sh done <id> <who> > /tmp/done.log 2>&1; rc=$?
+```
+
+One run writes the whole verdict, and the failing leg reads in full. The
+measured anti-pattern (mid-TOOL-396) was re-running the multi-minute gate once
+per `grep FINDING|FAILED` guess: minutes per guess, for output that was already
+on the floor the first time. The user's words: "log it to a file so we can read
+all instead of guessing with grep."
+
+#### Debug the selftest CHUNK-FIRST, never the full suite
+
+The suite is 14 independent chunks. A chunk is seconds; the whole suite is
+minutes plus reassembly. So when a check is red, re-run **its chunk alone**
+until it is green, and only then pay for a full run:
+
+```sh
+SELFTEST_CHUNK=<n> SELFTEST_COUNTS=/tmp/selftest.counts bash scripts/task_selftest.sh
+```
+
+**You do not have to work out `<n>` yourself.** Every red check now names where
+it lives, and the tail of a red log names the chunk plus the exact command to
+type next:
+
+```
+  FAIL  <the check>
+        chunk 5 of 14 -- section "<the chapter it sits under>"
+        ---- last output (exit 1) ----
+...
+failing chunk(s): 5 (<label>), 9 (<label>)
+debug ONE chunk first (seconds, not the whole suite):
+  SELFTEST_CHUNK=5 SELFTEST_COUNTS=/tmp/selftest.counts bash scripts/task_selftest.sh
+```
+
+The full suite stays the gate: `done` and CI run all of it, `--jobs 1` is the
+sequential reference the parallel run must agree with check for check, and
+`--lint-chunks` asserts every chunk still parses alone. Iterating on it is what
+this rule forbids — measured mid-TOOL-386, a session ran the whole suite to
+observe one fixture defect and had started a second full run before the user
+stopped it.
+
+#### Coordination shell must be BSD-clean, and bash 3.2 is the floor
+
+`scripts/task.sh`, `scripts/task_selftest.sh` and `scripts/check_citations.sh`
+run on **macOS as well as Linux**, so a GNU-only construct is not a style
+problem — it reddens the gate for every script-owning row on a Mac, on a tree
+where nothing is actually wrong. `shellcheck` does **not** catch this class, so
+prose is the only guard:
+
+- **bash 3.2** is the floor (macOS ships it): no associative arrays, no
+  `wait -n`, no `${var^^}`, no `mapfile`.
+- **`sed`**: use the two-line `a\` append form, never GNU's one-line
+  `a TEXT`; no `sed -i` without an argument (BSD requires one).
+- **`awk`**: no `gensub`, no `length(array)`, no literal newline in a string;
+  pass values with `-v`.
+- **`sort`** has no `-V`; **`grep`** has no `-P`; **`mktemp -t`** differs
+  between the two — check the existing call sites before adding one.
+- **`date`**, **`stat`** and **`readlink -f`** all differ; the scripts already
+  carry portable spellings. Copy the neighbouring one rather than inventing a
+  new one.
+
+The price of not writing this down was four board rows on one defect class:
+TOOL-157 (six macOS base-tree reds — every script-owning row's `done` was red
+on a Mac until it landed), TOOL-172, TOOL-174 (needed a real Mac to reproduce,
+so it cost a round trip to hardware the agent did not have) and TOOL-387 (the
+BSD `sed` append form). If you cannot test on macOS, prefer the spelling
+already used in these files and say in your report that the portability leg is
+untested on your machine.
+
 ### Progress indication (TOOL-392)
 
 On a terminal, the long gates name their position on **stderr**: the selftest
@@ -456,6 +548,14 @@ byte-identical to before** — the selftest pins that — so CI logs and `OUT=`
 captures never change shape. `AURORA_PROGRESS=1` forces the lines on (the
 selftest's own seam, and the CI-wedge debugging tool: force it in a CI log
 and a stalled chunk names itself); `AURORA_PROGRESS=0` forces them off.
+
+**Set `AURORA_PROGRESS=1` on every backgrounded run you intend to poll.** The
+auto-detection is right about the pipe and wrong about your intent: an agent
+redirecting to a log is not a CI job that wants clean output, it is the reader
+who most needs to know which chunk is running. Measured 2026-08-17: four
+logged runs in one session emitted zero progress lines, and a run that died
+mid-suite was diagnosed from file mtime instead of from the `chunk 12 of 14
+started` line that would have named it.
 
 ### Formatting (crate-wide since D75; the D35 leaf-file rule is superseded)
 

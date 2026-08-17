@@ -734,6 +734,34 @@ SKIPPED=0
 OUT=""
 STATUS=0
 
+# ---- where a red check LIVES (TOOL-393) -----------------------------------
+#
+# A red full-suite log used to name the failing check and nothing else, so an
+# agent holding eleven FAIL lines could not tell which `SELFTEST_CHUNK=<n>` to
+# re-run without first reading the chunk-boundary machinery below (CHUNK_BOUNDS,
+# chunk_holding). Measured mid-TOOL-386: a session ran the WHOLE suite twice --
+# minutes each, 14-chunk reassembly -- to observe one fixture defect a
+# seconds-long chunk run isolates. So every red now says where it lives.
+#
+# Three variables, all of them cheap:
+#
+#   CURRENT_SECTION        the chapter heading a check sits under, recorded by
+#                          `section` -- one assignment per section, not per check.
+#   CHUNK_MANIFEST_READY   0 until CHUNK_BOUNDS exists. The prelude asserts
+#                          things ABOVE that point (the sandbox-rewrite pair at
+#                          ~line 951 calls expect_eq, hence fail), and under
+#                          `set -u` a locator that read the array before it was
+#                          built would die instead of reporting the failure it
+#                          was called for.
+#   FAILED_CHUNKS          the chunks a SEQUENTIAL run found red, in order, so
+#                          the `--jobs 1` report can name them too. The parallel
+#                          dispatcher does not use this (it reads each worker's
+#                          own counts file, which is authoritative even for a
+#                          worker that died mid-chunk).
+CURRENT_SECTION=""
+CHUNK_MANIFEST_READY=0
+FAILED_CHUNKS=""
+
 # Note the calls below spell it `run "done"`: unquoted, `done` reads as the
 # loop keyword and shellcheck flags it (SC1010). Quoting is the documented fix.
 run() { # run <args...>   -- captures merged output in OUT, exit code in STATUS
@@ -825,10 +853,58 @@ pass() {
   printf '  ok    %s\n' "$1"
 }
 
+# Which chunk the check now failing belongs to, 0 when it cannot be known.
+#
+# A worker is told its number; a sequential run derives it from the section
+# anchor, by ANCHOR rather than by number for TOOL-109's reason -- the same
+# reason `chunk_prologue` names its chapters that way. The derivation is one
+# awk pass over this file, paid ONLY on a red check and memoised on the section,
+# so a chapter going red in twenty checks scans once. A one-entry memo, not an
+# associative array: bash 3.2 (macOS) is the portability floor and has none.
+fail_chunk() { # fail_chunk  -> chunk number, or 0
+  if [[ -n "${SELFTEST_CHUNK:-}" ]]; then
+    printf '%s' "$SELFTEST_CHUNK"
+    return 0
+  fi
+  if [[ "${CHUNK_MANIFEST_READY:-0}" -ne 1 || -z "$CURRENT_SECTION" ]]; then
+    printf '0'
+    return 0
+  fi
+  if [[ "$CURRENT_SECTION" != "${FAIL_CHUNK_CACHE_KEY:-}" ]]; then
+    FAIL_CHUNK_CACHE_KEY="$CURRENT_SECTION"
+    FAIL_CHUNK_CACHE_N="$(chunk_holding "section \"$CURRENT_SECTION")"
+  fi
+  printf '%s' "$FAIL_CHUNK_CACHE_N"
+}
+
+# The locator line under a FAIL, printed only when it has something to say.
+# Above the manifest with no section recorded it prints NOTHING, which keeps the
+# prelude's own output exactly as it was.
+fail_locate() { # fail_locate
+  local n
+  n="$(fail_chunk)"
+  if [[ "$n" != "0" ]]; then
+    if [[ -n "$CURRENT_SECTION" ]]; then
+      printf '        chunk %s of %s -- section "%s"\n' \
+        "$n" "${CHUNK_COUNT:-?}" "$CURRENT_SECTION"
+    else
+      printf '        chunk %s of %s\n' "$n" "${CHUNK_COUNT:-?}"
+    fi
+    case " $FAILED_CHUNKS " in
+      *" $n "*) ;;
+      *) FAILED_CHUNKS="$FAILED_CHUNKS $n" ;;
+    esac
+  elif [[ -n "$CURRENT_SECTION" ]]; then
+    printf '        section "%s" (chunk not resolved from the anchor)\n' \
+      "$CURRENT_SECTION"
+  fi
+}
+
 fail() {
   CHECKS=$((CHECKS + 1))
   FAILURES=$((FAILURES + 1))
   printf '  FAIL  %s\n' "$1"
+  fail_locate
   printf '        ---- last output (exit %s) ----\n' "$STATUS"
   printf '%s\n' "$OUT" | sed 's/^/        /'
   printf '        ---- end ----\n'
@@ -930,7 +1006,12 @@ expect_no_claim() { # expect_no_claim <box> <id> <description>
   if board_has_ref "$1" "claims/$2"; then fail "$3 (refs/aurora/claims/$2 unexpectedly on the board)"; else pass "$3"; fi
 }
 
-section() { printf '\n%s\n' "$1"; }
+# The heading is RECORDED as well as printed (TOOL-393): it is what a red check
+# names itself by, and what the sequential run derives its chunk number from.
+# A section spanning two physical lines (`section "first` + `echo "second"`)
+# records its first line, which is the same text `chunk_label` reads and the
+# same one `chunk_holding` anchors on.
+section() { CURRENT_SECTION="$1"; printf '\n%s\n' "$1"; }
 
 # Deferred prelude assertions. The sandbox-rewrite checks above the board
 # section run BEFORE expect_eq exists (the prelude is straight-line code and
@@ -1390,6 +1471,10 @@ while read -r _cb; do CHUNK_BOUNDS+=("$_cb"); done < <(
   grep -nE '^# @(body-start|chunk|summary)$' "$SELF" | cut -d: -f1
 )
 CHUNK_COUNT=$(( ${#CHUNK_BOUNDS[@]} - 1 ))
+# From here down a red check can locate itself (TOOL-393): the manifest exists,
+# so `fail_chunk`'s sequential derivation has an array to read. Above this line
+# it deliberately answers 0 rather than dying under `set -u`.
+CHUNK_MANIFEST_READY=1
 if [[ "$JOBS" -eq 0 ]]; then
   JOBS="$(nproc 2>/dev/null || echo 4)"
   [[ "$JOBS" -gt "$CHUNK_COUNT" ]] && JOBS="$CHUNK_COUNT"
@@ -1426,6 +1511,28 @@ selftest_progress() { # selftest_progress  -> 0 when a progress byte may be emit
 # still names the suspect in a stall.
 chunk_label() { # chunk_label <n>
   chunk_text "$1" | grep -m1 '^section "' | cut -d'"' -f2
+}
+
+# The red chunks, named, for the TAIL of a failing log -- where an agent reading
+# a minutes-long transcript looks first (TOOL-393). Its own function for two
+# reasons: the dispatcher and the sequential report both need it, and a format
+# in a function can be pinned with synthetic numbers instead of by forcing a
+# real chunk red.
+chunk_fail_summary() { # chunk_fail_summary <n>...  -> "3 (lint ...), 9 (land ...)"
+  local n out=""
+  for n in "$@"; do
+    [[ "$n" == "0" ]] && continue
+    out="$out, $n ($(chunk_label "$n"))"
+  done
+  printf '%s' "${out#, }"
+}
+
+# The next command to type, printed beside that list. The whole point of the
+# row: an agent reading a red log should not have to derive this.
+chunk_rerun_hint() { # chunk_rerun_hint <n>
+  printf 'debug ONE chunk first (seconds, not the whole suite):\n'
+  printf '  SELFTEST_CHUNK=%s SELFTEST_COUNTS=/tmp/selftest.counts bash %s\n' \
+    "$1" "$SELF"
 }
 
 # Dispatcher-side status. The workers append one word per event to
@@ -1668,17 +1775,23 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   fi
 
   CHUNK_SECS=""
+  CHUNK_RED=""
   for _n in $(seq 1 "$CHUNK_COUNT"); do
     cat "$CHUNK_DIR/$_n.out"
     if [[ -r "$CHUNK_DIR/$_n.counts" ]]; then
       read -r _c _f _s _w < "$CHUNK_DIR/$_n.counts"
       CHECKS=$(( CHECKS + _c )); FAILURES=$(( FAILURES + _f )); SKIPPED=$(( SKIPPED + _s ))
       CHUNK_SECS="$CHUNK_SECS $_n:${_w}s"
+      # The counts file is authoritative for WHICH chunks are red -- the
+      # per-check locator lines are in the transcript, but the tail needs the
+      # list without re-parsing it (TOOL-393).
+      [[ "$_f" -gt 0 ]] && CHUNK_RED="$CHUNK_RED $_n"
     else
       # A chunk that died mid-way is a FAILURE, never a quiet shortfall: its
       # transcript is above, and the count it never wrote cannot be inferred.
       printf '\n  FAIL  chunk %d ended without writing its result\n' "$_n"
       CHECKS=$(( CHECKS + 1 )); FAILURES=$(( FAILURES + 1 ))
+      CHUNK_RED="$CHUNK_RED $_n"
     fi
   done
 
@@ -1692,6 +1805,16 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   fi
   printf 'task.sh selftest: %d of %d checks FAILED (%d skipped)\n' \
     "$FAILURES" "$CHECKS" "$SKIPPED"
+  # Where to go next, in the two lines a reader of a red log reaches last
+  # (TOOL-393). Without this the transcript names 11 red checks and no chunk,
+  # and the measured response was to re-run the WHOLE suite to find out.
+  if [[ -n "$CHUNK_RED" ]]; then
+    # shellcheck disable=SC2086  # deliberate word split: one argument per chunk
+    printf 'failing chunk(s): %s\n' "$(chunk_fail_summary $CHUNK_RED)"
+    # The FIRST red chunk, not the whole list: the recipe is a command to type,
+    # and `SELFTEST_CHUNK=3 9` is not one.
+    chunk_rerun_hint "$(printf '%s' "$CHUNK_RED" | awk '{ print $1 }')"
+  fi
   exit 1
 fi
 
@@ -7263,14 +7386,23 @@ section "file writes in the claim's tree (TOOL-255): a claimed filer in the"
 echo    "primary is refused BEFORE the mint and pointed at the workspace"
 echo    "resolved from the board -- the strand made loud at write time"
 
-# N is the box's one never-edited row, claimed here so the guard has a live
-# claim to key on. The workspace check itself reads the board, not the done
-# gate, so N's non-existent file is not in play -- and the filings below name
-# the box's REAL scripts/task.sh in files: so the column's existence check
-# passes in both trees.
-cbox claim N corona.20260809-000000-aaa
-expect_status 0 "N is claimed, so the filer's stem holds a live claim"
-wsp workspace N corona.20260809-000000-aaa
+# The chapter writes its OWN row rather than borrowing one from the box's
+# fixture set, and that is not fastidiousness: it used to claim `N`, which the
+# landing chapter above FINISHES and lands, so in a `--jobs 1` run this chapter
+# opened with `error: 'N' is already done` and took nine cascading checks with
+# it. A worker never saw it (its box is rebuilt by chunk_prologue), so the
+# suite's own sequential reference was red while the gate was green. One row
+# owned by one chapter cannot rot that way in either mode.
+#
+# The workspace check reads the board, not the done gate, so NG's non-existent
+# file is not in play -- and the filings below name the box's REAL
+# scripts/task.sh in files: so the column's existence check passes in both
+# trees.
+printf 'NG\t-\tcrate/src/ng.rs\tNu-guard: the TOOL-255 write-time guard fixture\n' \
+  > "$COMMITBOX/.aurora/tasks.d/NG.tsv"
+cbox claim NG corona.20260809-000000-aaa
+expect_status 0 "NG is claimed, so the filer's stem holds a live claim"
+wsp workspace NG corona.20260809-000000-aaa
 expect_status 0 "and its workspace exists to be pointed at"
 WS_N255="$WS_PATH"
 
@@ -7281,12 +7413,12 @@ OUT="$(cenv "$COMMITBOX/scripts/task.sh" file task corona.20260809-000000-aaa \
   --deps - --files scripts/task.sh -- "filed from the wrong tree" 2>&1)"
 STATUS=$?
 expect_status 1 "the claimed-shell-in-the-primary filing refuses"
-expect_out "live claim on 'N'" "naming the claim it keyed on"
+expect_out "live claim on 'NG'" "naming the claim it keyed on"
 expect_out "WORKSPACE" "and the tree it should have written in"
 # The needle is the CANONICAL spelling: the guard prints the path it compared
 # (git physicalizes every path it reports; macOS's /tmp -> /private/tmp makes
 # the logical $WORKBASE/N a different string for the same directory).
-expect_out "$(cd "$WORKBASE/N" && pwd -P)" "resolved from the board, not guessed from cwd"
+expect_out "$(cd "$WORKBASE/NG" && pwd -P)" "resolved from the board, not guessed from cwd"
 expect_out "NOTHING was minted" "and says the refusal preceded the mint"
 expect_eq "$(board_ls "$COMMITBOX" ids)" "$BEFORE_FILE" \
   "no reservation was taken: a refusal before the mint burns nothing"
@@ -7324,10 +7456,24 @@ expect_out "FILED $FI255" "as FILED <id>"
 expect_file "$COMMITBOX/.aurora/ideas.d/$FI255.tsv" \
   "the claimless row is in THIS tree -- no workspace is invented for it"
 
-# Clean up only what this chapter claimed; the workspaces stay for the
-# reclamation chapter's floor exactly as the workspace chapter left them.
-cbox release N corona.20260809-000000-aaa >/dev/null 2>&1 || true
+# Clean up EVERYTHING this chapter wrote, and nothing else: the workspaces from
+# the workspace chapter stay exactly as it left them, for the reclamation
+# chapter's floor.
+#
+# The rows matter as much as the claim. In a `--jobs 1` run the chapters below
+# inherit this working tree, and `sync` refuses a checkout with uncommitted
+# changes -- so a fixture row and a filed idea row left lying here reddened the
+# reclamation chapter three checks deep for a mess this chapter made. A worker's
+# box is thrown away instead, which is why nothing caught it.
+cbox release NG corona.20260809-000000-aaa >/dev/null 2>&1 || true
 cgit worktree remove --force "$WS_N255" >/dev/null 2>&1 || true
+rm -f "$COMMITBOX/.aurora/tasks.d/NG.tsv"
+[[ -n "${FI255:-}" ]] && rm -f "$COMMITBOX/.aurora/ideas.d/$FI255.tsv"
+# Whatever else the two filings above may have touched in the primary, the
+# chapters below need this tree CLEAN, not nearly clean -- and a stray file
+# nobody predicted is exactly what this guard is for.
+cgit checkout -- . >/dev/null 2>&1 || true
+cgit clean -fdq -e board.git -e .aurora/session >/dev/null 2>&1 || true
 
 fi  # git available
 
@@ -7901,9 +8047,20 @@ expect_eq "$(grep -c '^\[aurora\]' "$SANDBOX/pdone.out")" "0"   "and nothing of 
 
 # The piped half of the same leg: the identical green done WITHOUT the
 # override (this capture is a pipe) emits no counter at all.
+#
+# `AURORA_PROGRESS=auto` is passed EXPLICITLY rather than left to the ambient
+# environment, and that is the difference between pinning the gate and pinning
+# whoever launched the suite (TOOL-393). `auto` is the default branch —
+# `selftest_progress`/task.sh's gate fall through to `[[ -t 2 ]]` for any value
+# outside their two lists — so this asserts exactly the auto path. Measured
+# 2026-08-17: a full run under `AURORA_PROGRESS=1`, which AGENTS.md now
+# recommends for any backgrounded run you intend to poll, inherited the 1 into
+# these three subjects and reddened all three, because "a piped run emits
+# nothing" is false when the caller has forced it on. The property under test
+# is the TTY gate, so the subject's own setting belongs to the case.
 reset_state
 "$TASK" claim A corona >/dev/null 2>&1
-run "done" A corona
+AURORA_PROGRESS=auto run "done" A corona
 expect_status 0 "the piped green done also completes"
 expect_eq "$(printf '%s\n' "$OUT" | grep -c '^\[aurora\]')" "0"   "and emits not one [aurora] progress byte into the piped capture"
 reset_state
@@ -7914,6 +8071,12 @@ reset_state
 # those -- everything else must be identical, byte for byte.
 (
   cd "$SANDBOX/crate" || exit 1
+  # The subject's own gate setting, explicit for the reason above: byte
+  # identity against bare cargo is a claim about the AUTO path, and an
+  # ambient AURORA_PROGRESS=1 would put counter lines in one stream and not
+  # the other, failing a comparison that never asked about forcing.
+  AURORA_PROGRESS=auto
+  export AURORA_PROGRESS
   cargo test --manifest-path Cargo.toml 2>&1 \
     | grep -vE '^\s*(Finished|Running|Doc-tests)|finished in|/debug/deps/' \
       >"$SANDBOX/direct.out" || true
@@ -7978,6 +8141,115 @@ expect_eq "$EMIT_BODY" "1" "plus the chunk-1 entry point at @body-start"
 # construction: THIS run's capture is piped and its ~1,400 greps stayed
 # green, which is the byte-identity property measured where it matters.
 
+section "selftest: a red check names the CHUNK it lives in (TOOL-393)"
+echo    "so a red full-suite log yields the next command without reading"
+echo    "the chunk-boundary machinery"
+
+# The forced reds run in SUBSHELLS, which is the whole trick: `fail` increments
+# CHECKS and FAILURES, and a counted red here would make the suite report itself
+# broken. A subshell's assignments die with it, so each transcript is captured
+# while this run's counters never move.
+#
+# All four are captured BEFORE any assertion, and the counters are snapshotted
+# on both sides of the capture block: an `expect_*` in between would increment
+# CHECKS itself and the untouched-counters assertion would be comparing against
+# its own bookkeeping.
+LOC_BEFORE_C="$CHECKS"
+LOC_BEFORE_F="$FAILURES"
+
+# (1) A WORKER knows its own number from the environment: no derivation at all.
+LOC_W="$(
+  SELFTEST_CHUNK=7
+  CURRENT_SECTION="a scratch chapter that is not in the file"
+  OUT="the captured output"
+  STATUS=9
+  fail "a forced red, worker mode"
+)"
+
+# (2) A SEQUENTIAL run has no SELFTEST_CHUNK, so the number is DERIVED from the
+# section anchor. Asserted as a round trip through the manifest -- take chunk 2's
+# own first heading, hand it back as the current section, and require the
+# derivation to answer 2. The label is passed in a VARIABLE, never written here
+# as a `section "..."` literal: `chunk_holding` scans this file, and a literal
+# copy in this chapter would be found first and resolve to the wrong chunk.
+SEQ_N=2
+SEQ_LABEL="$(chunk_label "$SEQ_N")"
+LOC_S="$(
+  unset SELFTEST_CHUNK
+  CURRENT_SECTION="$SEQ_LABEL"
+  OUT=""
+  STATUS=1
+  fail "a forced red, sequential mode"
+)"
+
+# (3) An unresolvable anchor degrades to the section alone -- it never guesses a
+# number, and never dies in place of the failure it was called to report.
+LOC_U="$(
+  unset SELFTEST_CHUNK
+  CURRENT_SECTION="a heading that appears in no chunk of this file"
+  OUT=""
+  STATUS=1
+  fail "a forced red, unresolvable anchor"
+)"
+
+# (4) Above the manifest -- the prelude, where the sandbox-rewrite pair asserts
+# before CHUNK_BOUNDS exists -- the locator is SILENT. `set -u` plus an unbuilt
+# array is how a locator turns a red check into a dead shell.
+LOC_P="$(
+  unset SELFTEST_CHUNK
+  CHUNK_MANIFEST_READY=0
+  CURRENT_SECTION=""
+  OUT=""
+  STATUS=1
+  fail "a forced red, above the manifest"
+)"
+
+LOC_AFTER_C="$CHECKS"
+LOC_AFTER_F="$FAILURES"
+
+OUT="$LOC_W"; STATUS=0
+expect_out "FAIL  a forced red, worker mode" \
+  "the FAIL line itself is unchanged (every existing grep for it still matches)"
+expect_out "chunk 7 of $CHUNK_COUNT" \
+  "and a locator line under it names the chunk, against the manifest count"
+expect_out 'section "a scratch chapter that is not in the file"' \
+  "and the section the check sits under"
+expect_out "---- last output (exit 9) ----" \
+  "with the output dump still following, in its old shape"
+
+OUT="$LOC_S"; STATUS=0
+expect_out "chunk $SEQ_N of $CHUNK_COUNT" \
+  "a sequential red derives its chunk from the section anchor ($SEQ_LABEL)"
+
+OUT="$LOC_U"; STATUS=0
+expect_out "(chunk not resolved from the anchor)" \
+  "an unresolvable anchor says so instead of naming a wrong chunk"
+expect_no_out_re "chunk [0-9]+ of " \
+  "and prints no chunk number at all there"
+
+OUT="$LOC_P"; STATUS=0
+expect_out "FAIL  a forced red, above the manifest" "a prelude red still reports"
+expect_no_out "chunk" "and adds no locator line it cannot compute"
+
+expect_eq "$LOC_AFTER_C" "$LOC_BEFORE_C" \
+  "and four forced reds moved this run's check count by nothing"
+expect_eq "$LOC_AFTER_F" "$LOC_BEFORE_F" \
+  "nor its failure count -- the green suite is untouched"
+
+# The tail's own two lines, pinned on synthetic chunk numbers rather than by
+# forcing a chunk red: the summary names each chunk WITH its label, and the
+# recipe is a single command naming one chunk.
+OUT="$(chunk_fail_summary 2 "$CHUNK_COUNT")"; STATUS=0
+expect_out "2 ($SEQ_LABEL)" "the failing-chunk summary names each red chunk with its label"
+expect_out "$CHUNK_COUNT ($(chunk_label "$CHUNK_COUNT"))" "for every number it is given"
+OUT="$(chunk_fail_summary 0)"; STATUS=0
+expect_eq "$OUT" "" "and an unresolved 0 contributes no entry"
+OUT="$(chunk_rerun_hint 5)"; STATUS=0
+expect_out "SELFTEST_CHUNK=5 SELFTEST_COUNTS=" \
+  "the re-run hint is the command an agent should type next"
+expect_eq "$(printf '%s\n' "$OUT" | grep -cE 'SELFTEST_CHUNK=')" "1" \
+  "naming exactly one chunk, because a recipe with two is not a command"
+
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"
 
@@ -8002,4 +8274,12 @@ if [[ "$FAILURES" -eq 0 ]]; then
 fi
 printf 'task.sh selftest: %d of %d checks FAILED (%d skipped)\n' \
   "$FAILURES" "$CHECKS" "$SKIPPED"
+# The sequential run knows its red chunks from the locators `fail` recorded as
+# it went (TOOL-393), so `--jobs 1` ends with the same two lines the dispatcher
+# prints -- the two runs must agree, and that includes how they report.
+if [[ -n "$FAILED_CHUNKS" ]]; then
+  # shellcheck disable=SC2086  # deliberate word split: one argument per chunk
+  printf 'failing chunk(s): %s\n' "$(chunk_fail_summary $FAILED_CHUNKS)"
+  chunk_rerun_hint "$(printf '%s' "$FAILED_CHUNKS" | awk '{ print $1 }')"
+fi
 exit 1
