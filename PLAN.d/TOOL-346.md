@@ -42,6 +42,25 @@ edit, done in TOOL-306's commit for the TOOL-359 instance) or scope the
 anchor leg by live-claim ownership, which is a new design, not TOOL-299's
 reused one.
 
+*Hit a third way 2026-08-17 (`zephyr.20260817-080419-200`, TOOL-382):* moving
+the done-era prose verbatim out of `PLAN.md` into a frozen
+`PLAN.d/history-parallel-dev.md` (the D32/D68 freeze pattern) surfaced the
+same leg from the mover's side. The moved D9 narrative carried a backticked
+line-number citation (primitives.rs:103, whose file is gone). In `PLAN.md`'s
+frozen `## Decision log` it was exempt; in the new `PLAN.d/` file — which the
+gate scans as a live brief — the frozen leg fired on it, and the
+`cite:unchecked` marker could **not** silence it because that marker is read
+only by the source-comment half (`scan_source`), never by the plan/brief
+frozen half (`scan_line_citations`). The escape used was to un-backtick the
+citation to plain prose, which is a small falsification of a verbatim move.
+So the gap is wider than "anchor leg has no opt-out": the **frozen** leg has
+no per-paragraph opt-out in `PLAN.d/` either, and a freeze-not-delete move
+into `PLAN.d/` is exactly the workflow that produces a kept-as-written
+line-number citation. A fix that adds a per-paragraph opt-out honoured by
+both legs in `PLAN.d/` (the `cite:unchecked` marker, or a `history:` prefix
+on the file) would serve this case as well as the anchor one; the
+live-claim-ownership scoping would not (the history file is claim-free).
+
 **What done looks like.** The observable condition, not a vibe.
 
 **What it must not do.** Ownership boundaries, invariants in play, and any

@@ -1,0 +1,1 @@
+TOOL-383	0	-	AGENTS.md	Record the agent duty to remove its own /tmp and opencode-temp scratch files before reporting (one line in AGENTS.md's finishing ritual); opencode.json keeps no blanket allow so rm still prompts -- this is the duty, not a permission
