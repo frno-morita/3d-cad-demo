@@ -1,4 +1,4 @@
-### TOOL-383 -- Record the agent duty to remove its own /tmp and opencode-temp scratch files before reporting (one line in AGENTS.md's finishing ritual); opencode.json keeps no blanket allow so rm still prompts -- this is the duty, not a permission
+### TOOL-383 -- Record the agent duty to remove its own /tmp and opencode-temp scratch files before reporting (one line in AGENTS.md's finishing ritual); opencode.json keeps no blanket allow so rm still prompts -- this is the duty, not a permission … done 2026-08-17 (`zephyr.20260817-082328-ad4`)
 
 Filed by zephyr.20260817-080419-200 on 2026-08-17 via `task.sh file` (TOOL-98).
 Raised at the user's direction during TOOL-382.

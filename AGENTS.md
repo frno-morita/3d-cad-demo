@@ -266,6 +266,13 @@ two acts in this same order — publishing is a separate act from recording
   by name, `workspace sweep` retires all reclaimable ones; every path
   refuses while anything is uncommitted, unlanded or still claimed, so all
   three are safe to type.
+- **Remove your own scratch files outside the repo before you report.** `sync`
+  reclaims the workspace, but scratch written outside it — under `/tmp` or the
+  opencode temp dir (extraction staging, `sed`/`cp` scratch, probe outputs) —
+  is yours to delete, and nothing else sweeps it. Delete only what your own
+  session wrote. `opencode.json` deliberately grants no blanket `rm`/temp-dir
+  `allow`, so the deletion still prompts the user to accept; this line is the
+  duty, not a permission (TOOL-383).
 - **The primary checkout works too** (the user’s solo flow): `commit` is the
   same whole-tree commit with ONE guard kept from the shared-tree era — it
   REFUSES outright when a dirty path is inside a live foreign claim, because
