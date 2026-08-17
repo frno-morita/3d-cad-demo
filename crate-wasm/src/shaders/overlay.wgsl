@@ -29,11 +29,18 @@ struct Globals {
     // handle behind the cut must still drag, for the reason the overlay is
     // unlit (see the header).
     clip_plane: vec4<f32>,
+    // The terrain contour display (TOOL-410), declared unused for the same
+    // one-buffer reason: mesh.wgsl consumes it, overlay lines never ring.
+    contour: vec4<f32>,
 };
 
 struct ObjectData {
     model: mat4x4<f32>,
     color: vec4<f32>,
+    // Per-object display flags (TOOL-410), unused here -- overlays are UI,
+    // not terrain -- but compared field for field against the Rust
+    // `ObjectData` like every declaration of it (crate/tests/shaders.rs).
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;

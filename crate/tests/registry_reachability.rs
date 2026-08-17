@@ -981,7 +981,7 @@ const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
 /// chrome adds its export and a line here naming the row that will call it.
 /// The reason is not decoration — it is the whole value of the list, because a
 /// bare name here is indistinguishable from an oversight nobody dares delete.
-const KNOWN_DARK: [DarkExport; 10] = [
+const KNOWN_DARK: [DarkExport; 12] = [
     DarkExport {
         export: "clearSelection",
         reason: "`4.1`'s deselect. No panel click or button means \"start again\" yet; \
@@ -1036,6 +1036,17 @@ const KNOWN_DARK: [DarkExport; 10] = [
         export: "selection",
         reason: "`4.1`'s read half. Nothing in the object panel shows which row \
                  is current yet.",
+    },
+    DarkExport {
+        export: "setContourInterval",
+        reason: "`TOOL-410`'s display setter, landed core-first per its brief: \
+                 `TOOL-413`'s Display toolbox is the row that wires the \
+                 interval field.",
+    },
+    DarkExport {
+        export: "setContours",
+        reason: "`TOOL-410`'s on/off toggle, with `setContourInterval`: \
+                 `TOOL-413` wires the control.",
     },
 ];
 

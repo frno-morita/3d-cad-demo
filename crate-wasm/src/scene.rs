@@ -247,6 +247,18 @@ pub struct GpuMesh {
     pub index_count: u32,
     /// Local-space bounds, used for framing the camera.
     pub bounds: (Vec3, Vec3),
+    /// Whether this mesh is a terrain (heightfield display) upload
+    /// (`TOOL-410`): set by [`GpuMesh::upload_grid`] and by nothing else,
+    /// because "went through the grid path" and "is a heightfield display"
+    /// are the same fact (`TOOL-147`). The renderer copies it into
+    /// [`ObjectData::flags`](aurora::uniforms::ObjectData) so the mesh
+    /// shader draws contour rings on terrain and on nothing else.
+    ///
+    /// A field on the mesh rather than a question asked of the store
+    /// (`grid_pick_of`) so the draw walk reads it with no per-object lookup,
+    /// and because a re-upload replaces mesh and flag together — the same
+    /// replaces-both-at-once argument the pick copy above rests on.
+    pub terrain: bool,
     /// The same triangles, kept on the CPU so that picking has something to
     /// intersect (`2.2`) — **`None` for a heightfield display** (`TOOL-226`),
     /// which picks through its grid instead and retains no soup at all.
@@ -306,6 +318,7 @@ impl GpuMesh {
             index_buffer,
             index_count: mesh.indices.len() as u32,
             bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
+            terrain: false,
             pick,
         }
     }
@@ -374,6 +387,7 @@ impl GpuMesh {
                 index_buffer: index_buffer.clone(),
                 index_count: (mesh.triangle_count() * 3) as u32,
                 bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
+                terrain: true,
                 pick,
             };
         }
@@ -396,6 +410,7 @@ impl GpuMesh {
             index_buffer,
             index_count,
             bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
+            terrain: true,
             pick,
         }
     }

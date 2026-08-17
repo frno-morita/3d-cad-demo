@@ -34,6 +34,45 @@ const SPECULAR_STRENGTH: f32 = 0.15;
 // Linear scene exposure feeding the tone map.
 const EXPOSURE: f32 = 1.1;
 
+// --- Terrain contour rings (TOOL-410) ---
+//
+// Iso-elevation lines drawn per fragment on terrain-flagged objects
+// (object.flags.x), fwidth-anti-aliased exactly like grid.wgsl's
+// grid_coverage, one dimension down: distance to the nearest multiple of the
+// interval, in pixels. The interval and index period arrive in
+// globals.contour (x = metres, 0 = the off state -- a value, not a mode
+// flag, clip_plane's pattern; y = every Nth ring is an index contour).
+// Rings DARKEN the lit terrain multiplicatively rather than painting an ink
+// colour over it, so they shade with the surface -- draped, not decaled --
+// and they cannot go stale: the elevation is the mesh being drawn.
+//
+// Line widths in pixels: the index ring is the heavier of the two, the
+// grid's major/minor split one level up.
+const CONTOUR_MINOR_WIDTH: f32 = 1.0;
+const CONTOUR_INDEX_WIDTH: f32 = 1.7;
+// How far each ring class darkens the surface under it.
+const CONTOUR_MINOR_STRENGTH: f32 = 0.38;
+const CONTOUR_INDEX_STRENGTH: f32 = 0.62;
+// The crowding band, in lines per pixel (that is what fwidth of the scaled
+// elevation measures): rings start fading when they close to 4 px apart and
+// are gone by 2 px, which is the moire guard steep slopes need. Index rings
+// run the same rule at their own 5x-wider spacing, so they persist after
+// the minors fade -- the topo-map zoom-out behaviour.
+const CONTOUR_CROWD_START: f32 = 0.25;
+const CONTOUR_CROWD_END: f32 = 0.5;
+
+// Coverage of the nearest iso-elevation line at `spacing` metres, `width`
+// pixels wide, anti-aliased to ~1 px and faded out where lines crowd.
+// grid.wgsl#fn grid_coverage is the recipe this follows.
+fn contour_coverage(elevation: f32, spacing: f32, width: f32) -> f32 {
+    let c = elevation / spacing;
+    let deriv = max(fwidth(c), 1e-8);
+    // Distance to the nearest line, measured in line-widths.
+    let d = abs(fract(c - 0.5) - 0.5) / (deriv * width);
+    let crowd = 1.0 - smoothstep(CONTOUR_CROWD_START, CONTOUR_CROWD_END, deriv);
+    return (1.0 - min(d, 1.0)) * crowd;
+}
+
 // The ACES filmic fit (Narkowicz 2015): the canonical five constants of the
 // single-curve approximation `x(ax + b) / (x(cx + d) + e)`.
 const ACES_A: f32 = 2.51;
@@ -58,21 +97,29 @@ struct Globals {
     // x = minor spacing, y = major spacing, z = fade start, w = fade end.
     grid: vec4<f32>,
     // xyz = the render origin's offset: model = render + render_origin.xyz.
-    // Unused here -- this shader works entirely in render space -- but declared
-    // because one uniform buffer is bound to all three pipelines, and
-    // crate/tests/shaders.rs compares every declaration of this struct against
-    // the Rust `Globals` it is memcpy'd from, size included (0.7a).
+    // The contour rings read .z to recover model elevation (TOOL-410) --
+    // everything else in this shader stays render-space. The add-back is
+    // exact: the offset snaps to 1024 m, which f32 carries exactly at site
+    // scale (uniforms.rs, Globals::new).
     render_origin: vec4<f32>,
     // The live section cut (TOOL-204): xyz = unit normal toward the kept side,
     // w = signed distance from the render-space origin. A fragment on the
     // wrong side is discarded. [0,0,0,-MAX] when no section is active, which
     // keeps everything -- a value, not a mode, so there is no branch on one.
     clip_plane: vec4<f32>,
+    // Terrain contour rings (TOOL-410): x = interval in metres, 0 = off;
+    // y = every Nth ring is an index contour; z/w reserved. See the constants
+    // above for the look.
+    contour: vec4<f32>,
 };
 
 struct ObjectData {
     model: mat4x4<f32>,
     color: vec4<f32>,
+    // x = 1.0 marks a terrain object: the contour rings above apply to it
+    // and to nothing else. y (per-object interval override) and z
+    // (slope/aspect tint) are reserved lanes, uploaded zero today (TOOL-410).
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -128,7 +175,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Both the diffuse key and its highlight carry the key's warm tint; the
     // fill carries the sky's cool one. See the rig header.
-    let lit = in.color * (hemi + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
+    var lit = in.color * (hemi + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
+
+    // Terrain contour rings (TOOL-410): derived per fragment from the mesh
+    // being drawn, so they cannot go stale, and gated on data -- the object's
+    // terrain flag and a non-zero interval -- so every other solid takes the
+    // false branch and renders exactly as before. world_position is render
+    // space (renderer.rs header); adding the origin's z back recovers model
+    // elevation, the one model coordinate the rings are lines of.
+    if (object.flags.x > 0.5 && globals.contour.x > 0.0) {
+        let elevation = in.world_position.z + globals.render_origin.z;
+        let interval = globals.contour.x;
+        let index_every = max(globals.contour.y, 1.0);
+        let minor = contour_coverage(elevation, interval, CONTOUR_MINOR_WIDTH);
+        let index = contour_coverage(elevation, interval * index_every, CONTOUR_INDEX_WIDTH);
+        // The heavier index ring wins where they coincide (every index ring
+        // is also a minor ring); max, not sum, keeps the darkening bounded.
+        let darken = max(minor * CONTOUR_MINOR_STRENGTH, index * CONTOUR_INDEX_STRENGTH);
+        lit = lit * (1.0 - darken);
+    }
 
     // Filmic roll-off, then linear out: the transfer-function encode (gamma)
     // is still the sRGB surface format's job.

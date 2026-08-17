@@ -68,11 +68,18 @@ struct Globals {
     // plane the section is read against, and a cut that erases its own
     // reference reads as a broken view, not a section.
     clip_plane: vec4<f32>,
+    // The terrain contour display (TOOL-410), declared unused here for the
+    // same one-buffer reason. mesh.wgsl consumes it; the grid rings nothing.
+    contour: vec4<f32>,
 };
 
 struct ObjectData {
     model: mat4x4<f32>,
     color: vec4<f32>,
+    // Per-object display flags (TOOL-410), unused here: the ground quad is
+    // not terrain. Declared because this struct too is compared field for
+    // field against the Rust `ObjectData` (crate/tests/shaders.rs).
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;

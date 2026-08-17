@@ -105,18 +105,19 @@ pub struct Globals {
     /// `xyz` = [`RenderOrigin::offset`], so a shader recovers a **model**
     /// coordinate as `render_position + render_origin.xyz`; `w` padding.
     ///
-    /// **Read by no shader today** (`TOOL-117`): `grid.wgsl` derived model
-    /// coordinates from it until `5.3` moved the grid onto a plane-local
-    /// varying. The field stays — removing it moves every offset in this
-    /// block, which all three shaders declare and `crate/tests/shaders.rs`
-    /// compares against `offset_of!`, and it forecloses the next consumer
-    /// that wants model coordinates (a world-axis overlay, a model-space
-    /// texture).
+    /// **Read by one shader** (`TOOL-410`): `mesh.wgsl` adds `.z` back to the
+    /// interpolated render-space z to recover *model* elevation for the
+    /// terrain contour rings — the first consumer of exactly the kind this
+    /// field was kept for after `5.3` moved the grid onto a plane-local
+    /// varying (`TOOL-117`). The add-back is sound because the offset snaps
+    /// to 1024 m and is exact in f32 (see [`Globals::new`]); do NOT put it
+    /// back into `grid.wgsl`, whose lines are plane-local on purpose — that
+    /// silently breaks the grid on every non-world CPlane.
     ///
-    /// Last field rather than beside `camera_pos` so the offsets of everything
-    /// already in the block are unchanged — `crate/tests/shaders.rs` compares
-    /// every WGSL declaration against `offset_of!`, and three shaders declare
-    /// this struct.
+    /// Placed after `grid` rather than beside `camera_pos` so the offsets of
+    /// everything before it were unchanged when it landed — `crate/tests/shaders.rs`
+    /// compares every WGSL declaration against `offset_of!`, and three
+    /// shaders declare this struct.
     pub render_origin: [f32; 4],
     /// The live section cut (`TOOL-204`): `xyz` = unit plane normal pointing
     /// toward the **kept** side, `w` = signed distance from the render-space
@@ -127,11 +128,28 @@ pub struct Globals {
     /// clears it by the whole float range, so the same field serves both
     /// states and the shader has no branch on a mode flag.
     ///
-    /// Last field for `render_origin`'s reason: the offsets of everything
+    /// Placed after `render_origin` for its reason: the offsets of everything
     /// before it are unchanged, which is what lets the three WGSL
     /// declarations and `crate/tests/shaders.rs`'s size check move in one
     /// edit.
     pub clip_plane: [f32; 4],
+    /// The always-on terrain contour display (`TOOL-410`): `x` = iso-line
+    /// interval in **metres** (invariant 5), `0` when the display is off —
+    /// one value serves both states, `clip_plane`'s pattern, so the shader
+    /// has no mode branch; `y` = every Nth ring drawn heavier as an index
+    /// contour (`Document::contour_index`'s convention, default 5); `z`/`w`
+    /// reserved (slope/aspect tinting is the named sibling, D12).
+    ///
+    /// f32 is sound here because the shader compares it against
+    /// **render-relative** z plus the exact 1024 m-snapped origin — no model
+    /// coordinate is narrowed (invariant 3's whole point). Set by
+    /// [`Globals::with_contour`]; [`Globals::new`] leaves it all-zero (off),
+    /// which is what keeps the constructor's signature — and its callers in
+    /// `crate/tests/gate.rs` — unchanged.
+    ///
+    /// Last field for `clip_plane`'s reason: everything before it keeps its
+    /// offset, so the three WGSL declarations move in one mechanical edit.
+    pub contour: [f32; 4],
 }
 
 impl Globals {
@@ -213,7 +231,37 @@ impl Globals {
             grid,
             render_origin: [o.x, o.y, o.z, 0.0],
             clip_plane,
+            contour: [0.0; 4],
         }
+    }
+
+    /// Set the terrain contour display (`TOOL-410`): `interval_m` metres
+    /// between iso-lines — `0.0` is the off state, uploaded as-is — and every
+    /// `index_every`th ring drawn heavier as an index contour.
+    ///
+    /// A builder rather than two more parameters on [`Globals::new`], so the
+    /// constructor's existing callers (`crate/tests/gate.rs` among them) keep
+    /// compiling unchanged and a caller with no opinion gets the honest
+    /// default: no rings. The values are shader parameters like `grid`'s
+    /// spacings — metres, but compared only against render-relative z — so
+    /// they arrive already narrowed for `grid`'s reason.
+    ///
+    /// Non-finite or negative input collapses to the off state rather than
+    /// uploading a NaN the fragment stage divides by
+    /// (`normalize_or_zero`'s reason, one field over).
+    pub fn with_contour(mut self, interval_m: f32, index_every: f32) -> Self {
+        let interval = if interval_m.is_finite() && interval_m > 0.0 {
+            interval_m
+        } else {
+            0.0
+        };
+        let every = if index_every.is_finite() && index_every >= 1.0 {
+            index_every
+        } else {
+            1.0
+        };
+        self.contour = [interval, every, 0.0, 0.0];
+        self
     }
 }
 
@@ -223,16 +271,48 @@ impl Globals {
 pub struct ObjectData {
     pub model: [[f32; 4]; 4],
     pub color: [f32; 4],
+    /// Per-object display flags (`TOOL-410`): `x` = `1.0` for a terrain
+    /// (heightfield display) object, which is what lets `mesh.wgsl` draw its
+    /// contour rings while every other solid renders exactly as before —
+    /// data handed to the write, never a "terrain" special case in the
+    /// shader, so widening which objects ring is an upload-side change
+    /// (D12: the "contours on any solid" display mode). `y` reserved for a
+    /// per-object interval override (0 = the global interval; per-Site
+    /// overrides are the brief's named extension), `z` for slope/aspect
+    /// tinting, `w` padding.
+    ///
+    /// A `vec4` of floats rather than a packed `u32` because every field in
+    /// this block is f32 (invariant 2's boundary) and the comparisons the
+    /// shader makes are threshold tests, where f32 flags cost nothing.
+    ///
+    /// Last field: everything before it keeps its offset, so the three WGSL
+    /// declarations and `crate/tests/shaders.rs`'s assertions move in one
+    /// mechanical edit (`render_origin`'s rule).
+    pub flags: [f32; 4],
 }
 
 impl ObjectData {
     /// Narrow an object's placement for upload. The transform is a **model**
     /// coordinate and so is f64 upstream of here (invariant 2).
+    ///
+    /// Flags start all-zero — not terrain, no overrides — so every existing
+    /// caller uploads exactly the object it always did; see
+    /// [`ObjectData::with_terrain`].
     pub fn new(model: DMat4, color: [f32; 4]) -> Self {
         Self {
             model: model.as_mat4().to_cols_array_2d(),
             color,
+            flags: [0.0; 4],
         }
+    }
+
+    /// Mark this object as terrain (`TOOL-410`), which is what turns the
+    /// mesh shader's contour rings on for it when the global display is on.
+    /// A builder for [`Globals::with_contour`]'s reason: the plain
+    /// constructor keeps its signature and its meaning.
+    pub fn with_terrain(mut self, terrain: bool) -> Self {
+        self.flags[0] = if terrain { 1.0 } else { 0.0 };
+        self
     }
 }
 
@@ -602,10 +682,61 @@ mod tests {
 
     #[test]
     fn uniform_sizes_are_as_expected() {
-        // 4x4 matrix + 5 vec4 = 64 + 80 = 144 bytes.
-        assert_eq!(std::mem::size_of::<Globals>(), 144);
-        // 4x4 matrix + vec4 = 80 bytes.
-        assert_eq!(std::mem::size_of::<ObjectData>(), 80);
+        // 4x4 matrix + 6 vec4 = 64 + 96 = 160 bytes.
+        assert_eq!(std::mem::size_of::<Globals>(), 160);
+        // 4x4 matrix + 2 vec4 = 64 + 32 = 96 bytes.
+        assert_eq!(std::mem::size_of::<ObjectData>(), 96);
+    }
+
+    #[test]
+    fn the_contour_display_defaults_off_and_uploads_what_it_is_given() {
+        // `Globals::new` must leave the rings off: its callers include tests
+        // and paths that predate TOOL-410, and "no opinion" has to mean "no
+        // rings" or every non-terrain frame changes.
+        let base = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            None,
+        );
+        assert_eq!(base.contour, [0.0; 4], "the constructor's state is OFF");
+
+        // The builder uploads interval and index period as given: metres in
+        // x (0 = off is the same field, clip_plane's one-value pattern),
+        // count in y.
+        let on = base.with_contour(2.5, 5.0);
+        assert_eq!(on.contour, [2.5, 5.0, 0.0, 0.0]);
+
+        // Degenerate input collapses to the off state rather than uploading
+        // a value the fragment stage divides by: a NaN interval would smear
+        // every terrain fragment with no error anywhere.
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            let off = base.with_contour(bad, 5.0);
+            assert_eq!(off.contour[0], 0.0, "interval {bad} must read as off");
+            assert!(off.contour.iter().all(|v| v.is_finite()));
+        }
+        // A degenerate index period clamps to 1 (every ring an index ring)
+        // rather than reaching the shader's modulus as 0 or NaN.
+        let clamped = base.with_contour(1.0, f32::NAN);
+        assert_eq!(clamped.contour[1], 1.0);
+    }
+
+    #[test]
+    fn the_terrain_flag_is_data_and_defaults_to_not_terrain() {
+        // Non-terrain solids must upload byte-identically to before the
+        // field existed (the brief's gate): all-zero flags is that claim.
+        let plain = ObjectData::new(DMat4::IDENTITY, [1.0; 4]);
+        assert_eq!(plain.flags, [0.0; 4]);
+
+        // The builder writes lane x alone; y/z/w stay reserved-zero so the
+        // named extensions (per-object interval, slope tint) start from a
+        // known value.
+        let terrain = ObjectData::new(DMat4::IDENTITY, [1.0; 4]).with_terrain(true);
+        assert_eq!(terrain.flags, [1.0, 0.0, 0.0, 0.0]);
+        let off_again = terrain.with_terrain(false);
+        assert_eq!(off_again.flags, [0.0; 4], "the flag is not sticky");
     }
 
     #[test]
@@ -714,11 +845,13 @@ mod tests {
 
     #[test]
     fn the_uploaded_origin_recovers_the_model_point_exactly() {
-        // No shader reads this field today (`TOOL-117`), but the assertion is a
-        // fact about `Globals::new` regardless of consumer: the uploaded value
-        // is exactly `RenderOrigin::offset`, and `render + origin` recovers the
-        // model point. A negated field is the classic form of that bug, and
-        // only this test would catch the sign being flipped.
+        // `mesh.wgsl` now reads `.z` of this field to recover model elevation
+        // for the terrain contour rings (`TOOL-410`), so this stopped being a
+        // dormant-field fact (`TOOL-117`) and became the ring spacing's own
+        // correctness: the uploaded value is exactly `RenderOrigin::offset`,
+        // and `render + origin` recovers the model point. A negated field is
+        // the classic form of that bug, and only this test would catch the
+        // sign being flipped.
         let origin = site_origin();
         let globals = Globals::new(
             DMat4::IDENTITY,

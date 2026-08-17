@@ -71,6 +71,15 @@ const GROUND_HALF_EXTENT: f32 = 2_000.0;
 /// Grid line spacing: 1 m minor, 10 m major.
 const GRID_MINOR_M: f32 = 1.0;
 const GRID_MAJOR_M: f32 = 10.0;
+/// Terrain contour rings (`TOOL-410`): the default iso-line interval, in
+/// metres (invariant 5), and how many rings apart the heavier index contours
+/// sit. 1 m at every 5th matches `Document::contour_index`'s `(5, 1.0)`
+/// default, so the always-on display and the `Contour` command's minted
+/// curves agree out of the box — convention shared, state deliberately not:
+/// the document setting drives minted geometry, this drives display, and
+/// the brief keeps the two systems disjoint.
+const CONTOUR_INTERVAL_M: f64 = 1.0;
+const CONTOUR_INDEX_EVERY: f32 = 5.0;
 /// How many objects the per-object uniform buffer can hold before it grows.
 const INITIAL_OBJECT_CAPACITY: u64 = 256;
 /// Uniform slot of the ground quad. Its placement is
@@ -270,6 +279,26 @@ pub struct Renderer {
     /// carrying the offset itself, so invariant 3 stays the business of one
     /// constructor.
     pub ground_frame: DAffine3,
+
+    /// Whether terrain draws its always-on contour rings (`TOOL-410`).
+    /// Default **on**: the row exists because a user who never types
+    /// `Contour` saw no ring, ever.
+    ///
+    /// Public and written from outside for `active_clip`'s reason: the
+    /// setting is the session's (`wasm_api/view.rs` owns the setter, the
+    /// TOOL-413 toolbox wires the control), and this file must not reach
+    /// into a session to find it. Read every frame and folded into
+    /// `Globals` — which is rewritten every frame regardless — so a toggle
+    /// costs nothing and needs no cache key; the per-object terrain *flag*
+    /// rides the object slots, whose own key already covers it (a mesh
+    /// swap bumps `object_revision`).
+    pub contours_on: bool,
+
+    /// The contour interval, in **metres** (invariant 5), f64 because it is
+    /// session state arriving from an f64 boundary (D30) — narrowed once per
+    /// frame beside the grid fade radii, where shader parameters narrow.
+    /// Only read when [`Renderer::contours_on`]; the off state uploads 0.
+    pub contour_interval: f64,
 
     /// The live section cut (`TOOL-204`): a model-space point on the plane and
     /// the unit normal pointing toward the **kept** side, or `None` when no
@@ -600,6 +629,9 @@ impl Renderer {
             object_uniforms: FrameCache::new(),
             // The world plane until something sets one; see `ground_frame`.
             ground_frame: DAffine3::IDENTITY,
+            // Rings on at 1 m until the session says otherwise (TOOL-410).
+            contours_on: true,
+            contour_interval: CONTOUR_INTERVAL_M,
             // No cut until the document says otherwise; see `active_clip`.
             active_clip: None,
             ground,
@@ -798,6 +830,18 @@ impl Renderer {
             // the DXF drawing's plane are the one model-space derivation
             // (`TOOL-204`), narrowed in the one place invariant 2 allows.
             self.active_clip,
+        )
+        // The terrain contour display (`TOOL-410`): 0 is the off state, so
+        // one field serves both. The interval narrows here beside the fade
+        // radii — a shader parameter compared against render-relative z,
+        // never a model coordinate.
+        .with_contour(
+            if self.contours_on {
+                self.contour_interval as f32
+            } else {
+                0.0
+            },
+            CONTOUR_INDEX_EVERY,
         );
         // Fresh frame: the counters answer "what did THIS frame cost" from the
         // loop that drew it (`TOOL-134`). An early return below (transient
@@ -904,7 +948,7 @@ impl Renderer {
             // here, which is exactly what `PERF-1` bought; the slot each drawn
             // object lands on may shift, and the value it reads there is the
             // same one any earlier tenant with the same placement left.
-            for (position, (_, placement, color)) in drawn.iter().enumerate() {
+            for (position, (mesh, placement, color)) in drawn.iter().enumerate() {
                 // Already a render-space placement; see the module header. The
                 // colour rode along in `drawn` from the same object, so the
                 // two cannot come from different tenants of one slot.
@@ -913,13 +957,19 @@ impl Renderer {
                 self.queue.write_buffer(
                     &self.object_buffer,
                     slot,
-                    bytemuck::bytes_of(&ObjectData::new(
-                        placement.matrix(),
-                        // Already linear: `DisplayMirror` converted it from the
-                        // element's sRGB bytes (`2.3`, D51), so nothing here decodes
-                        // a colour space.
-                        *color,
-                    )),
+                    bytemuck::bytes_of(
+                        &ObjectData::new(
+                            placement.matrix(),
+                            // Already linear: `DisplayMirror` converted it from the
+                            // element's sRGB bytes (`2.3`, D51), so nothing here decodes
+                            // a colour space.
+                            *color,
+                        )
+                        // A terrain mesh draws contour rings (`TOOL-410`); the
+                        // flag rides the same walk as the placement and colour,
+                        // so it cannot come from a different tenant either.
+                        .with_terrain(mesh.terrain),
+                    ),
                 );
             }
             self.object_uniforms.done(uniform_key);

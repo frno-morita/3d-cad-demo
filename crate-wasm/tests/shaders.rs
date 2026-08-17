@@ -686,6 +686,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
                 ("grid", offset_of!(Globals, grid)),
                 ("render_origin", offset_of!(Globals, render_origin)),
                 ("clip_plane", offset_of!(Globals, clip_plane)),
+                ("contour", offset_of!(Globals, contour)),
             ],
         },
         UniformLayout {
@@ -694,6 +695,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
             fields: vec![
                 ("model", offset_of!(ObjectData, model)),
                 ("color", offset_of!(ObjectData, color)),
+                ("flags", offset_of!(ObjectData, flags)),
             ],
         },
     ];

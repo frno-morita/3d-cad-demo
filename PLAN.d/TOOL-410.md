@@ -1,4 +1,4 @@
-### TOOL-410 -- Always-on contour rings on terrain: fwidth-AA iso-lines in the mesh shader (grid.wgsl technique), interval + index weight -- visible without running Contour; minted curves stay for labels/export
+### TOOL-410 -- Always-on contour rings on terrain: fwidth-AA iso-lines in the mesh shader (grid.wgsl technique), interval + index weight -- visible without running Contour; minted curves stay for labels/export done 2026-08-17
 
 Filed by glacier.20260817-194528-0c0 on 2026-08-17 via `task.sh file` (TOOL-98).
 User-ordered: the user expected contour rings around imported heightfields

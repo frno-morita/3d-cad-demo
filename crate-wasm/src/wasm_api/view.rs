@@ -283,6 +283,36 @@ impl Aurora {
         self.inner.borrow().wireframe
     }
 
+    /// The always-on terrain contour rings (`TOOL-410`): on or off. **On by
+    /// default at 1 m** — the row exists because a user who never typed
+    /// `Contour` saw no ring on imported terrain, ever.
+    ///
+    /// A view mode like [`Aurora::set_wireframe`], so it is a setter and not
+    /// a per-frame argument (invariant 6): the next frame reads the flag.
+    /// Display only — the `Contour` command's minted curves (labels, DXF
+    /// export) are a separate system this toggle never touches.
+    #[wasm_bindgen(js_name = setContours)]
+    pub fn set_contours(&self, on: bool) {
+        self.inner.borrow_mut().renderer.contours_on = on;
+    }
+
+    /// The terrain contour interval, in **metres** (invariant 5, and f64 for
+    /// `D30`'s reason: a JavaScript number is one). Rings redraw at the new
+    /// spacing next frame; the heavier index contour stays every 5th ring,
+    /// `Document::contour_index`'s convention.
+    ///
+    /// A non-finite or non-positive interval is refused and the previous
+    /// value kept — the same door policy as the device pixel ratio: garbage
+    /// from the boundary must not become a division the shader runs per
+    /// fragment.
+    #[wasm_bindgen(js_name = setContourInterval)]
+    pub fn set_contour_interval(&self, interval_m: f64) {
+        if !interval_m.is_finite() || interval_m <= 0.0 {
+            return;
+        }
+        self.inner.borrow_mut().renderer.contour_interval = interval_m;
+    }
+
     /// Frame the whole document — meshes and drawn curves — or fall back to a
     /// sensible default when it is empty.
     ///
