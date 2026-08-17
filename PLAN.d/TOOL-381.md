@@ -37,3 +37,28 @@ this row is discovery plumbing only.
 **The extension it leaves room for (D12).** None — loader wiring. If
 opencode later auto-discovers, a `skills.paths` entry is harmless
 duplication, not a breaking change.
+
+---
+
+**Resolution (twilight.20260817-072816-6a8, done 2026-08-17): no config
+change needed.** Evidence, per the "close with the evidence" route above:
+
+1. The three pre-existing skills (`idea-capture`, `task-coordination`,
+   `task-proposal`) live at `.opencode/skill/<name>/SKILL.md` and WERE
+   discovered by this session's loader — with NO `skills.paths` in any
+   historical `opencode.json` (verified `git log -- opencode.json`: the key
+   has never existed). So `.opencode/skill/` (singular) is auto-scanned.
+2. The eight new `eval-*` skills sit at the IDENTICAL path pattern with the
+   IDENTICAL required-frontmatter shape (`name:` == folder, `description:`
+   present — verified for all eleven directories).
+3. They were absent from THIS session's available-skills list only because
+   the session started at 07:28 and TOOL-378 landed at 75745fe mid-session;
+   the loader is startup-cached (customize-opencode skill: "loaded once when
+   opencode starts and is not hot-reloaded"). The same caching is exactly
+   what TOOL-61's "verify with Read, never by re-loading" warning records.
+
+So the new skills are discoverable on the next opencode start, and adding
+`skills.paths` would be the unverified workaround this row forbids. The one
+thing this session cannot prove is the next start's live list — if a fresh
+session does NOT list the eval-* skills, THAT is a real discovery failure
+and this row should be re-opened with the fresh-session evidence.
