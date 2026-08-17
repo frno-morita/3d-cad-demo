@@ -3918,6 +3918,26 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       `edges_cross_strict` with the rerouting noted as history. Suite:
       2027 lib tests pass, 2 ignored; all four `check:core` legs green.
 
+- [x] `TOOL-321` — the heightfield-face known-gap test: a cross-fold
+      `shell_contains_point` probe is answered against the *seeded* cell's
+      local foot, never refused, pinned so a future global-nearest
+      `distance_to_point` flips it loudly. **Done 2026-08-17**
+      (`lumen.20260817-061255-94a`). TOOL-312's measured counterexample is
+      rebuilt as a two-face shell (a flat heightfield cell beside a 10:1
+      ramp cell, the fold a real topological edge) and the pin is on the
+      walk's own per-face inputs: the flat face answers its own
+      perpendicular foot (8 joins, `Some`, decided), the ramp — seeded out
+      of its grid by the same lateral position — refuses *laterally*
+      (`None`, `carrier.rs`'s out-of-grid contract, not the band's), and
+      the ramp's true surface is exhibited 0.8 joins from the probe, inside
+      the band both answers escaped. The fixture lesson for the next
+      heightfield pin: a single face over a fold fails edge-on-face for its
+      own boundary chords — the fold must be a topological edge, and the
+      shell need only be the faces the probe's band can reach. The pin
+      flips the day `carrier.rs`'s reserved global-nearest variant lands,
+      which is its purpose. Suite: 2026 lib tests pass, 2 ignored; all four
+      `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

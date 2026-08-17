@@ -5804,4 +5804,249 @@ mod tests {
             report(&defects)
         );
     }
+
+    /// The cliff shell the two known-gap pins below share: a flat
+    /// heightfield cell over `x ∈ [0, 0.5]` beside a 10:1 ramp cell over
+    /// `x ∈ [0.5, 1]`, meeting at a fold of `φ = atan(10) ≈ 84.3°` along
+    /// `x = 0.5` — TOOL-312's measured counterexample as a shell the
+    /// containment walk can be asked about. It is two faces and the fold
+    /// edge, nothing else: the questions these tests ask are face-band
+    /// questions, and a full solid's other faces would only stand between
+    /// the probe and the gap being pinned.
+    fn cliff_shell() -> (Topology, ShellId) {
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(1), role);
+        let flat = FaceRole::Cap(CapEnd::End);
+        let ramp = FaceRole::Boolean { operand_face: 1 };
+
+        // A(0,0,0) B(.5,0,0) C(1,0,1) D(0,1,0) E(.5,1,0) F(1,1,1).
+        let p = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.5, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 1.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.5, 1.0, 0.0),
+            DVec3::new(1.0, 1.0, 1.0),
+        ];
+        let (a, b, c, d, e, f) = (0, 1, 2, 3, 4, 5);
+        let mut topo = Topology::new();
+        let vertex = |topo: &mut Topology, q: DVec3, roles: [FaceRole; 3]| {
+            let role = NameRole::vertex(roles[0], roles[1], roles[2]).expect("distinct faces");
+            topo.add_vertex(q, name(role))
+        };
+        // A bare top has two faces meeting at most vertices; the third role
+        // stands in for the wall a closed solid would carry there, distinct
+        // per vertex and per side so every name is honest about its own
+        // adjacency.
+        let wall = |j: u32| FaceRole::Boolean {
+            operand_face: j + 2,
+        };
+        let v: Vec<VertexId> = [
+            vertex(&mut topo, p[a], [wall(0), wall(4), flat]),
+            vertex(&mut topo, p[b], [wall(0), flat, ramp]),
+            vertex(&mut topo, p[c], [wall(1), wall(5), ramp]),
+            vertex(&mut topo, p[d], [wall(2), wall(4), flat]),
+            vertex(&mut topo, p[e], [wall(2), flat, ramp]),
+            vertex(&mut topo, p[f], [wall(3), wall(5), ramp]),
+        ]
+        .to_vec();
+
+        // Boundary edges carry the wall roles the vertices above name; only
+        // the fold names the two faces that actually meet.
+        let straight = |topo: &Topology, x: VertexId, y: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(x).expect("live").point(),
+                topo.vertex(y).expect("live").point(),
+            ))
+        };
+        let edge = |topo: &mut Topology, x: usize, y: usize, roles: [FaceRole; 2]| {
+            let role = NameRole::edge(roles[0], roles[1]).expect("distinct faces");
+            let curve = straight(topo, v[x], v[y]);
+            topo.add_edge(v[x], v[y], curve, name(role))
+                .expect("live vertices")
+        };
+        let es0 = edge(&mut topo, a, b, [wall(0), flat]);
+        let es1 = edge(&mut topo, b, c, [wall(1), ramp]);
+        let en0 = edge(&mut topo, d, e, [wall(2), flat]);
+        let en1 = edge(&mut topo, e, f, [wall(3), ramp]);
+        let fold = edge(&mut topo, b, e, [flat, ramp]);
+        let ew = edge(&mut topo, a, d, [wall(4), flat]);
+        let ee = edge(&mut topo, c, f, [wall(5), ramp]);
+
+        let pcurve = |topo: &Topology, x: EdgeId, sense: Orientation| {
+            let (p, q) = topo.edge(x).expect("live").vertices(sense);
+            let pa = topo.vertex(p).expect("live").point();
+            let pb = topo.vertex(q).expect("live").point();
+            PCurve::Line(Line2::new(pa.truncate(), pb.truncate()))
+        };
+
+        // Each half is a 2x2 grid over its own extent; both loops wind
+        // anticlockwise about +Z, so the fold is walked opposite ways.
+        let flat_grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            1.0,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a flat cell");
+        let ramp_grid = crate::kernel::topo::Heightfield::new(
+            DVec3::new(0.5, 0.0, 0.0),
+            0.5,
+            1.0,
+            2,
+            2,
+            vec![0.0, 1.0, 0.0, 1.0],
+        )
+        .expect("a ramp cell");
+        let flat_loop = topo
+            .add_loop(vec![
+                EdgeUse::with_pcurve(
+                    es0,
+                    Orientation::Forward,
+                    pcurve(&topo, es0, Orientation::Forward),
+                ),
+                EdgeUse::with_pcurve(
+                    fold,
+                    Orientation::Forward,
+                    pcurve(&topo, fold, Orientation::Forward),
+                ),
+                EdgeUse::with_pcurve(
+                    en0,
+                    Orientation::Reversed,
+                    pcurve(&topo, en0, Orientation::Reversed),
+                ),
+                EdgeUse::with_pcurve(
+                    ew,
+                    Orientation::Reversed,
+                    pcurve(&topo, ew, Orientation::Reversed),
+                ),
+            ])
+            .expect("live edges");
+        let flat_face = topo
+            .add_face(
+                Surface::Heightfield(flat_grid),
+                Orientation::Forward,
+                flat_loop,
+                vec![],
+                name(NameRole::Face(flat)),
+            )
+            .expect("live loop");
+        let ramp_loop = topo
+            .add_loop(vec![
+                EdgeUse::with_pcurve(
+                    es1,
+                    Orientation::Forward,
+                    pcurve(&topo, es1, Orientation::Forward),
+                ),
+                EdgeUse::with_pcurve(
+                    ee,
+                    Orientation::Forward,
+                    pcurve(&topo, ee, Orientation::Forward),
+                ),
+                EdgeUse::with_pcurve(
+                    en1,
+                    Orientation::Reversed,
+                    pcurve(&topo, en1, Orientation::Reversed),
+                ),
+                EdgeUse::with_pcurve(
+                    fold,
+                    Orientation::Reversed,
+                    pcurve(&topo, fold, Orientation::Reversed),
+                ),
+            ])
+            .expect("live edges");
+        let ramp_face = topo
+            .add_face(
+                Surface::Heightfield(ramp_grid),
+                Orientation::Forward,
+                ramp_loop,
+                vec![],
+                name(NameRole::Face(ramp)),
+            )
+            .expect("live loop");
+
+        let shell = topo
+            .add_shell(vec![flat_face, ramp_face])
+            .expect("live faces");
+        (topo, shell)
+    }
+
+    /// **Known gap, pinned, not fixed** (TOOL-321): a probe displaced
+    /// laterally past a fold is measured against the *seeded* cell's local
+    /// foot — never the global nearest — so the distance the face-band check
+    /// reads is the seeded cell's own, `Some`, never a far cell's and never
+    /// a refusal the true surface would have given. The band is local to the
+    /// seed (`carrier.rs`'s `distance_to_point` contract, and
+    /// `face_covers_point`'s doc above).
+    ///
+    /// The geometry is TOOL-312's measured counterexample, asked the way
+    /// `shell_contains_point` asks it: the probe stands 8 joins above the
+    /// flat cell, 1e-7 m short of the fold, so the flat face's own answer is
+    /// 8 joins — outside the band by the band's arithmetic — while the
+    /// ramp's true surface is 0.8 joins from it (exhibited, not derived: the
+    /// ramp point `d/10` past the fold has risen exactly `d`). The queries
+    /// below are the exact calls `shell_contains_point` makes against this
+    /// shell, per face, so the pin is on the walk's own inputs rather than
+    /// on a reading of its winding sum.
+    ///
+    /// This is a defect nothing reaches yet — no producer places a probe
+    /// within a join of a cliff edge — so it is pinned as today's contract,
+    /// loudly: the day a global-nearest variant lands (the extension
+    /// `carrier.rs` reserves), the ramp stops refusing laterally and answers
+    /// its true 0.8 joins, THIS test flips, and flipping it is the
+    /// deliberate act that variant must take.
+    #[test]
+    fn a_cross_fold_probe_is_answered_against_the_seeded_cell_never_refused() {
+        let (topo, shell) = cliff_shell();
+        let t = tol();
+        let d = PROBE_JOINS * t.join();
+
+        // The same configuration carrier.rs's
+        // `a_normal_offset_clears_the_measured_band_and_not_always_the_surface`
+        // measures, read through the two faces the containment walk visits.
+        let probe = DVec3::new(0.5 - 1e-7, 0.25, d);
+        let faces = topo.shell(shell).expect("live").faces().to_vec();
+        let [flat_id, ramp_id] = faces[..] else {
+            panic!("the cliff shell is exactly its two top faces")
+        };
+        let (flat, ramp) = (
+            topo.face(flat_id).expect("live").surface(),
+            topo.face(ramp_id).expect("live").surface(),
+        );
+
+        // The seeded cell is the probe's own lateral cell — the flat one —
+        // and it answers its own perpendicular foot: 8 joins, Some, never
+        // refused. `shell_contains_point` skips the face and decides.
+        let flat_distance = flat
+            .distance_to_point(probe, &t)
+            .expect("a finite probe over a live grid");
+        assert!(
+            (flat_distance - d).abs() < 1e-12,
+            "the flat cell answers {flat_distance}, its own perpendicular distance"
+        );
+
+        // The ramp is asked the same lateral position, which is not its
+        // cell: the seeded-cell contract answers `None` rather than measure
+        // a foot outside its grid — a LATERAL refusal, not the band's, and
+        // it decides nothing (carrier.rs: outside the grid the nearest
+        // *surface* point is undetermined). So the ramp's true nearest
+        // point, 0.8 joins away, never reaches the walk: not measured, and
+        // not refused on either.
+        assert_eq!(
+            ramp.distance_to_point(probe, &t),
+            None,
+            "the ramp is seeded out of its grid and refuses laterally"
+        );
+
+        // Exhibited, not derived: the ramp cell has risen exactly d at d/10
+        // past the fold, 0.8 joins from the probe — inside the band the
+        // flat face's answer escaped and the ramp's lateral refusal hid.
+        let ramp_point = DVec3::new(0.5 + d / 10.0, 0.25, d);
+        let real = (probe - ramp_point).length();
+        assert!(
+            real < t.join(),
+            "the true surface is {real} away — inside the band the answers above ignored"
+        );
+    }
 }
