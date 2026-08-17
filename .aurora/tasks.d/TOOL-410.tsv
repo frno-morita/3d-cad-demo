@@ -1,0 +1,1 @@
+TOOL-410	TOOL-409	crate-wasm/src/renderer.rs,crate-wasm/src/shaders/mesh.wgsl,crate-wasm/src/scene.rs,crate/src/uniforms.rs,crate-wasm/tests/shaders.rs,crate-wasm/src/wasm_api/view.rs	Always-on contour rings on terrain: fwidth-AA iso-lines in the mesh shader (grid.wgsl technique), interval + index weight -- visible without running Contour; minted curves stay for labels/export

@@ -1,0 +1,1 @@
+TOOL-411	TOOL-410	crate-wasm/src/renderer.rs,crate-wasm/src/shaders,crate/src/uniforms.rs,crate-wasm/tests/shaders.rs	Viewport look 2: SSAO pass (depth+normal reconstruction, blur, composite into the main pass) -- contact shading so massing reads as volume; the largest single visual win at site scale

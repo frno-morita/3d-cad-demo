@@ -1,0 +1,1 @@
+TOOL-409	-	crate-wasm/src/renderer.rs,crate-wasm/src/shaders,crate-wasm/tests/shaders.rs,crate-wasm/src/wasm_api/view.rs,crate-wasm/src/wasm_api/app.rs	Viewport look 1: sky-gradient background pass, filmic tone map + light-rig rebalance in mesh.wgsl, shaded-with-edges on by default -- retire the dark-void dev look (user-ordered 2026-08-17)

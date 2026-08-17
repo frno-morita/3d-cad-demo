@@ -1,0 +1,1 @@
+TOOL-412	TOOL-411	crate-wasm/src/renderer.rs,crate-wasm/src/shaders,crate/src/uniforms.rs,crate-wasm/tests/shaders.rs	Viewport look 3: directional sun shadow map, single cascade with PCF, rendered and received in render space (mesh.wgsl) -- buildings cast real shadows from the existing light_dir sun
