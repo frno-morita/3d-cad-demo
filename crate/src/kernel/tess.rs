@@ -68,6 +68,69 @@
 //! be polylined within the budget at all (**D12**: refusing reserves the
 //! meaning of an accepted input, accepting later is additive).
 //!
+//! # Every carrier's extremum candidates carry their own proof (`TOOL-314`)
+//!
+//! There are two ways to make a chord hug a carrier, and this module is one of
+//! them. **A priori:** bound the deviation before sampling anything and spend
+//! the count that bound names — [`ChordBudget::segments_for`] through
+//! [`segment_count`], whose one standing precondition is the probe grid above.
+//! **Measure and refine:** `drape.rs#fn densify_span` reads a budget off the
+//! carrier's own geometry, measures the deviation at analytic extremum
+//! candidates, cuts at the peak it measured, and refuses when the budget runs
+//! out. The second *shape* is the transferable one, and `TOOL-307` asks a new
+//! carrier's tests for exactly it: a closed-form count, then a measurement at
+//! proved extrema, then refinement or a named refusal.
+//!
+//! **The candidate SET is not transferable.** It is a theorem about one carrier
+//! family measured one way, so copying it to the next carrier imports that
+//! theorem's premises silently — and a candidate set that does not contain the
+//! true extremum under-measures, which is the one error direction that ships as
+//! an accepted mesh rather than as a refusal. A carrier arriving by the second
+//! route therefore states two things at its own seam: **which distance it
+//! measures**, and **its candidate set with the proof for that family**. The
+//! measure is not a detail: `drape.rs` measures the *vertical* gap where a
+//! chord budget here measures the perpendicular sagitta, and the two are
+//! **ordered, not equal** — the vertical foot is itself a surface point, so the
+//! vertical gap is an upper bound on the perpendicular distance, and they part
+//! company by the surface's slope. Inheriting a candidate set proved for one
+//! measure and then reading the other inherits nothing. Two candidate sets are
+//! on record, and they share no candidate:
+//!
+//! - **Bilinear patch, straight chord, vertical measure**
+//!   (`drape.rs#fn worst_deviation`). Along a straight footprint a bilinear
+//!   patch's height is a quadratic in the span parameter, and the chord is the
+//!   linear interpolant agreeing with it at both ends, so the deviation is
+//!   `k·(t − ta)·(tb − t)` — symmetric about the span's midpoint, with its one
+//!   extremum exactly there. That proof covers a span lying **inside one cell**
+//!   and nothing wider: across a crossed grid line the deviation is piecewise
+//!   quadratic with each piece's own `k`, and a piece's extremum is at its own
+//!   stationary point, which coincides with the piece's midpoint only when the
+//!   deviation is equal at the piece's two ends. This is not hypothetical —
+//!   the two producers of that band have already diverged over it, the drape
+//!   reading midpoints where `terrain.rs#fn chord_deviation` fits each piece's
+//!   quadratic and evaluates its vertex in closed form. The bound, the
+//!   worst case that attains it and the repair are recorded at the set itself
+//!   (`TOOL-408`).
+//! - **Circular arc, its chord, perpendicular measure.** At angle `phi` from
+//!   the arc's angular midpoint the deviation of a sweep `theta` is
+//!   `r·(cos phi − cos(theta/2))`, strictly decreasing in `|phi|`: one
+//!   extremum, at the angular midpoint, of size `r·(1 − cos(theta/2))` — the
+//!   sagitta [`ChordBudget::segments_for`]'s bound is already conservative
+//!   against, since `1 − cos x` is at most `x²/2`. One candidate, closed form,
+//!   no search, and no dependence on any grid.
+//!
+//! The arc's theorem then decides the arc arm's own route. Its extremum sits
+//! *at* the parameter bisector, so measure-and-refine degenerates to uniform
+//! bisection there — which is what an equal-parameter count already performs,
+//! in one `sqrt` and with no sampling at all. So the arm takes the a-priori
+//! route above rather than a copy of the drape's machinery, and
+//! [`TessError::CurvedEdge`] stays its fail-closed entry until it lands
+//! (`intersect.rs`'s five preconditions are the traversal half of the same
+//! arming). The failure this section exists to prevent is the reverse move: a
+//! future carrier — NURBS, an ellipse, a rational patch — inheriting the
+//! drape's candidate set because it inherited the drape's shape, and measuring
+//! its deviation where that carrier has no extremum.
+//!
 //! # The render origin, and the half of it that is not here
 //!
 //! See the `0.5b` section of `PLAN.md` for the decision in full. In short: the

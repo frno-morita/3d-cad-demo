@@ -3545,6 +3545,51 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       corner, and a site-scale far point. Suite: 2220 tests pass, 2 ignored;
       all eight `done` legs green.
 
+- [x] `TOOL-314` — every carrier's deviation-extremum candidates carry their
+      own proof; the arc's is one closed-form candidate, and the drape's is
+      narrower than it claimed. **Done 2026-08-17**
+      (`senja.20260817-192344-9e3`). Doc-only, and it refutes two recorded
+      claims rather than restating them. (1) The new `tess.rs` header section
+      states the obligation: a carrier arriving by the *measure-and-refine*
+      route (`crate/src/kernel/ops/drape.rs#fn densify_span`, the shape
+      TOOL-307 asks a new
+      carrier's tests for) must name **which distance it measures** —
+      the drape's vertical gap and a chord budget's perpendicular sagitta are
+      ordered, not equal, and the safe direction is that the vertical foot is
+      itself a surface point — and **its candidate set with that family's
+      proof**, because an incomplete set under-measures, the one error
+      direction that ships as an accepted mesh instead of a refusal. (2) The
+      arc's theorem is written once: deviation `r·(cos phi − cos(theta/2))`
+      from the angular midpoint, strictly decreasing in `|phi|`, so **one**
+      candidate at `r·(1 − cos(theta/2))` — verified at 24 sweeps to TAU
+      under both readings (distance to the chord's carrier and to the chord
+      segment). Its consequence decides the arc arm's route: the extremum sits
+      *at* the parameter bisector, so measure-and-refine degenerates to the
+      uniform bisection `ChordBudget::segments_for` already performs in one
+      `sqrt`, and the arm takes the a-priori count rather than a copy of the
+      drape's machinery. (3) Two drape claims are corrected in place. The
+      `densify_span` note claimed a `z = c·xy` midpoint-cut **stall** at
+      `c·L²/32`: it does not reproduce and cannot — inside one cell the
+      deviation is `k·(t − ta)·(tb − t)`, symmetric, so bisecting quarters it
+      (real run: 257 corners = 2⁸ + 1, 0.25 m → 3.8e-6 m; a midpoint-cut
+      simulation of the same recursion emits the identical 257). And
+      `worst_deviation`'s set was documented as the one
+      `crate/src/kernel/ops/terrain.rs#fn chord_deviation` collects: terrain
+      collects **more** — it
+      fits each piece's quadratic and evaluates the vertex in closed form —
+      so the two producers of one band have diverged. On a span crossing grid
+      lines the drape's set under-measures by at most **5/4**, attained at
+      `B = −2A`, `C = −4A` (derived, then numerically confirmed as the
+      supremum), so an accepted chord can sit `1.25·join` off the surface
+      vertically; termination and the budget refusal are untouched, and 460
+      random and swept configurations produced no accepted chord past `join`
+      (worst 0.999×), which is why nobody had seen it. The repair is
+      terrain's eight lines, filed as **TOOL-408** — a code change this
+      doc-only row may not make. (4) `intersect.rs`'s arc-arm checklist gains
+      item 6: point-to-arc distance is unimodal in the sweep angle, so its
+      exact candidates are the radial foot plus the two sweep ends. Suite:
+      2041 lib tests pass, 2 ignored; all four `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

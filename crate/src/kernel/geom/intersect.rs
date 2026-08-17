@@ -90,6 +90,21 @@
 //!    loop's flattened corners, so the arc variant's planarity is established
 //!    once there rather than re-derived in each arm and each traversal.
 //!
+//! 6. **Every extremum this seam takes over an arc is stated with its
+//!    candidate set and that set's proof** (`TOOL-314`). Items 1, 2 and 4 each
+//!    reduce to "where on this arc is the quantity extremal", and for an arc
+//!    each answer is closed form and short, so the arm states it rather than
+//!    searching: the point-to-arc distance of item 2 is unimodal in the sweep
+//!    angle (it depends on the angle only through `cos(phi − phi_p)`), so its
+//!    candidates are the radial foot plus the two sweep ends — three, exact,
+//!    with the foot dropped when it falls outside the sweep; and the deviation
+//!    of an arc from its chord, which item 4's chord correction and any
+//!    refinement both need, peaks at the arc's **angular midpoint**, at
+//!    `r·(1 − cos(theta/2))`, monotonically in `|phi|`. The general obligation
+//!    — including why an arc arm must NOT inherit the sampled candidate set
+//!    the heightfield drape uses — is written once at
+//!    `tess.rs#Every carrier's extremum candidates carry their own proof`.
+//!
 //! # The convention every predicate here follows
 //!
 //! Answers are **three-valued and fail closed**. Two curves within `join` of one

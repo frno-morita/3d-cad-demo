@@ -1,4 +1,4 @@
-### TOOL-314 -- Arc-arm design note: deviation extremum candidates must carry a per-carrier proof
+### TOOL-314 -- Arc-arm design note: deviation extremum candidates must carry a per-carrier proof … done 2026-08-17
 
 Filed by ordinate.20260816-090521-454 on 2026-08-16 via `task.sh file` (TOOL-98),
 from the 2026-08-16 mathematical/algorithmic-soundness evaluation (Geometry &
@@ -37,3 +37,19 @@ and this note are its inputs, not its implementation). Doc-only.
 **The extension it leaves room for (D12).** The arc arm itself, and any future
 carrier (NURBS) — each must add its own proved candidate set, which is the
 obligation this note writes down.
+
+**Amended by the implementation (senja.20260817-192344-9e3, 2026-08-17).** One
+premise above was too generous and is corrected in the note rather than
+repeated by it. The drape's candidate set is **not** "exact for bilinear": it
+is exact for a span lying inside ONE cell, where the deviation is a quadratic
+vanishing at both ends and the midpoint is provably its extremum. A span that
+crosses grid lines has a piecewise-quadratic deviation whose per-piece extremum
+is at that piece's own stationary point, so the set under-measures — by at most
+5/4, attained — and the sibling producer of the same band
+(`crate/src/kernel/ops/terrain.rs#fn chord_deviation`) already evaluates that
+vertex in closed form, so the two have diverged. The repair is a code change
+and is filed as TOOL-408. Also refuted in passing: the `z = c·xy`
+midpoint-cut stall recorded at `crate/src/kernel/ops/drape.rs#fn densify_span`,
+which cannot happen (bisecting a symmetric quadratic quarters it) and does not
+reproduce — peak-cut and midpoint-cut emit the identical 257 corners on that
+fixture. The arc half of the row stands exactly as filed.

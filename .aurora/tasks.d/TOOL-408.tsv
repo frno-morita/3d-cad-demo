@@ -1,0 +1,1 @@
+TOOL-408	TOOL-314	crate/src/kernel/ops/drape.rs	drape.rs worst_deviation: add the per-piece closed-form vertex terrain.rs already computes, so the bilinear candidate set is exact -- today a crossing span under-measures by up to 5/4 (attained), so an accepted chord can sit 1.25*join off the surface

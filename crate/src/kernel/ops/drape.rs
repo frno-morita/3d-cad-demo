@@ -336,13 +336,30 @@ impl<'a> Projection<'a> {
         tol: &Tolerance,
         out: &mut Vec<DVec3>,
     ) -> Result<(), DrapeError> {
-        // Cut where the chord strays furthest, not blindly at the midpoint:
-        // a bilinear patch's deviation along the chord is a quadratic in the
-        // span parameter, so the cut belongs at its peak — which is what
-        // shrinks both halves where a midpoint cut leaves the saddle's
-        // diagonal deviation invariant (measured: `z = c·xy` halves to the
-        // same `c·L²/32` forever). `worst_deviation` answers `None` when the
-        // chord already hugs, and that is the recursion's base case.
+        // Cut where the chord strays furthest — which inside one cell *is* the
+        // midpoint, and across a crossed grid line is not (`TOOL-314`).
+        //
+        // Inside one cell the deviation is `k·(t − ta)·(tb − t)`: a bilinear
+        // patch's height along a straight footprint is a quadratic in the span
+        // parameter and the chord is the linear interpolant agreeing with it at
+        // both ends, so it is symmetric about the midpoint with its single
+        // extremum exactly there — and bisecting a symmetric quadratic quarters
+        // it, so this recursion converges geometrically whichever of the two
+        // rules is used. Measured on the saddle fixture below: peak-cut emits
+        // 257 corners (2⁸ + 1 — eight levels, 0.25 m down to 3.8e-6 m), and a
+        // midpoint-cut simulation of this same recursion emits the identical
+        // 257. An earlier note here claimed a `z = c·xy` midpoint-cut *stall*
+        // at `c·L²/32`; it does not reproduce and cannot, for the reason just
+        // given, so it is retired rather than repeated.
+        //
+        // What the peak cut is really for is the span that CROSSES grid lines:
+        // there the deviation is piecewise quadratic with its own `k` per
+        // piece, vanishing only at the two ends, so its extremum can sit
+        // anywhere and the midpoint has no claim on it. That is also the case
+        // whose candidate set is not yet exact — see `worst_deviation`.
+        //
+        // `worst_deviation` answers `None` when the chord already hugs, and
+        // that is the recursion's base case.
         let Some((tm, _)) = self.worst_deviation(a, b, za, zb, ta, tb, tol) else {
             return Ok(());
         };
@@ -370,13 +387,54 @@ impl<'a> Projection<'a> {
     /// furthest from the surface, and that deviation — `None` when the chord
     /// already hugs to `tol.join()`, which is the recursion's base case.
     ///
-    /// Measured at the candidate extrema [`super::terrain`]'s
-    /// `chord_deviation` collects: every grid line the chord crosses, plus
-    /// each crossed span's midpoint, where a bilinear patch's deviation from
-    /// a straight chord peaks. The deviation is the **vertical** one —
-    /// `(chord − surface)`'s z — which is `terrain.rs`'s own measure: the
-    /// validator's edge-on-face band and the drape read the same number, so
-    /// a result the drape accepts is one the validator's rule would accept.
+    /// Measured at every grid line the chord crosses, plus each crossed span's
+    /// midpoint — **a subset of what [`super::terrain`]'s `chord_deviation`
+    /// collects**, which is the divergence this doc exists to name.
+    ///
+    /// **The candidate set is exact for a span inside one cell, and only
+    /// there** (`TOOL-314`; the general obligation it is an instance of is at
+    /// `tess.rs#Every carrier's extremum candidates carry their own proof`).
+    /// Inside a cell the deviation is a quadratic vanishing at both ends, so
+    /// the midpoint is provably its extremum — one candidate, closed form. A
+    /// span that CROSSES grid lines has a *piecewise* quadratic deviation,
+    /// nonzero at the interior breakpoints, and a piece's extremum is at that
+    /// piece's own stationary point, which equals the piece's midpoint only
+    /// when the deviation is equal at the piece's two ends. So this set
+    /// **under-measures** a crossing span, by a factor that is bounded and
+    /// attained:
+    ///
+    /// - **At most 5/4, and exactly 5/4 in the worst case.** On one piece,
+    ///   write the deviation as `A + B·u + C·u²` over `u ∈ [−h/2, h/2]`. The
+    ///   candidates read `|A|` and the two ends; the true extremum, when it is
+    ///   interior (`|B| ≤ |C|·h`), is `|A − B²/(4C)|`. Maximising their ratio
+    ///   gives `5/4`, attained at `B = −2A`, `C = −4A` — a vertex a quarter of
+    ///   the piece off its midpoint (derived and checked numerically
+    ///   2026-08-17). So every chord this recursion accepts is within
+    ///   `1.25·join` of the surface vertically, not within `join`.
+    /// - Termination and the budget refusal are untouched: cutting anywhere
+    ///   shrinks the pieces, and a span short enough to sit inside one cell is
+    ///   measured exactly. Acceptance usually happens there — 460 random and
+    ///   swept configurations produced no accepted chord past `join` at all
+    ///   (worst 0.999×), which is why this has never been seen as a defect.
+    ///
+    /// **The repair is eight lines that already exist**, in the sibling
+    /// producer of the same band: `terrain.rs#fn chord_deviation` fits the
+    /// piece's quadratic through its three samples and evaluates the vertex in
+    /// closed form, `t* = tm + (t1 − t0)·(d0 − d1) / (4·(d0 − 2·dm + d1))`,
+    /// adding it only when it is interior. Doing the same here would make this
+    /// set exact for the bilinear carrier and delete the `5/4`. It is a code
+    /// change, so it is filed (`TOOL-408`) rather than smuggled into a
+    /// doc-only row.
+    ///
+    /// The deviation is the **vertical** one — `(chord − surface)`'s z — which
+    /// is `terrain.rs`'s own measure. It is *not* the number
+    /// `validate.rs#fn check_edge_on_face` reads: that band measures a
+    /// nearest-point distance (`carrier.rs#fn distance_to_point`), and the two
+    /// part company by the surface's slope. The inequality runs the safe way —
+    /// the vertical foot is itself a surface point, so the vertical gap is an
+    /// upper bound on the perpendicular distance — and that, not an equality,
+    /// is why a result the drape accepts is one the validator's rule would
+    /// accept.
     #[allow(clippy::too_many_arguments)]
     fn worst_deviation(
         &self,
