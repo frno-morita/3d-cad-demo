@@ -1,1 +1,1 @@
-TOOL-396	TOOL-389,TOOL-392,TOOL-393,TOOL-395	scripts/task_selftest.sh	Selftest: wired ~500-row chain+fan graph asserts reference order; poisoned-cycle graph asserts the closure cap FIRES; one coarse SECONDS wall-clock bound (never RSS)
+TOOL-396	TOOL-395	scripts/task_selftest.sh	Selftest: wired ~500-row chain+fan graph asserts reference order; poisoned-cycle graph asserts the closure cap FIRES; one coarse SECONDS wall-clock bound (never RSS)
