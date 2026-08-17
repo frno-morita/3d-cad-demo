@@ -1,1 +1,1 @@
-TOOL-398	TOOL-389,TOOL-392,TOOL-393,TOOL-395,TOOL-396	scripts/task_selftest.sh	Selftest lint leg: every awk function in task.sh and task_selftest.sh declares its loop vars in the local list (the missing-local wedge shape, caught statically)
+TOOL-398	TOOL-393,TOOL-396	scripts/task_selftest.sh	Selftest lint leg: every awk function in task.sh and task_selftest.sh declares its loop vars in the local list (the missing-local wedge shape, caught statically)

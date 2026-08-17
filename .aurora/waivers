@@ -28,14 +28,3 @@
 # lint-waive: idea-gap IDEA-224  -- burned 2026-08-13 by veidis.20260813-093246-e95: over-long first filing attempt (text past 500 chars), re-filed as IDEA-225 per that session's log; the board holds no reservation, so there is nothing to burn. Waived 2026-08-13 by polaris
 # lint-waive: idea-gap IDEA-228  -- never minted, never filed: no board reservation, no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13 by polaris
 # lint-waive: idea-gap IDEA-231  -- never minted, never filed: no board reservation, no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13 by polaris
-# lint-waive: overlap TOOL-395 TOOL-388  -- user-ordered 2026-08-17: the closure fix (395) jumps the temp-cleanup row; disjoint regions (mktemp sites vs graph awk), race accepted
-# lint-waive: overlap TOOL-395 TOOL-389  -- user-ordered 2026-08-17: 389's hygiene lint is the static twin of 395's algorithmic fix; both target the same wedge from two sides; 396's fixture is the backstop either order lands
-# lint-waive: overlap TOOL-395 TOOL-392  -- user-ordered 2026-08-17: progress indication vs closure fix; disjoint regions (TTY progress vs graph awk), race accepted
-# lint-waive: overlap TOOL-395 TOOL-393  -- user-ordered 2026-08-17: chunk-debug docs vs closure fix; 393 is doc+output-naming, race accepted
-# lint-waive: overlap TOOL-396 TOOL-388  -- both touch task_selftest.sh: 388 adds a temp-file pin, 396 adds graph fixtures; disjoint chapters, race accepted
-# lint-waive: overlap TOOL-396 TOOL-389  -- both touch task_selftest.sh: 389 adds the awk-locals lint leg, 396 adds graph fixtures; disjoint chapters, race accepted
-# lint-waive: overlap TOOL-396 TOOL-392  -- both touch task_selftest.sh: 392 adds TTY progress, 396 adds graph fixtures; 392's hard rule (piped output byte-identical) keeps them disjoint, race accepted
-# lint-waive: overlap TOOL-396 TOOL-393  -- both touch task_selftest.sh: 393 names chunks in FAIL output, 396 adds fixtures; disjoint, race accepted
-# lint-waive: overlap TOOL-400 TOOL-388  -- both touch scripts/task.sh: 388 mktemp cleanup vs 400 header printfs; disjoint, race accepted
-# lint-waive: overlap TOOL-400 TOOL-389  -- both touch scripts/task.sh: 389 awk-locals hygiene vs 400 header printfs; disjoint, race accepted
-# lint-waive: overlap TOOL-400 TOOL-392  -- both touch scripts/task.sh: 392 progress lines vs 400 header printfs -- the ONE genuinely adjacent pair (both touch output lines); 400 lands after 395 which 392's claimer should rebase onto; race accepted

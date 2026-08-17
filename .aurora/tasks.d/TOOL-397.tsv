@@ -1,1 +1,1 @@
-TOOL-397	TOOL-395,TOOL-399,TOOL-400	scripts/task.sh	Merge the closure copies into one guarded shared awk helper (awk_overlap_fns precedent at :629); adjudicate the roadmap copy's verbatim-on-purpose intent (:2075) in the brief
+TOOL-397	TOOL-399	scripts/task.sh	Merge the closure copies into one guarded shared awk helper (awk_overlap_fns precedent at :629); adjudicate the roadmap copy's verbatim-on-purpose intent (:2075) in the brief
