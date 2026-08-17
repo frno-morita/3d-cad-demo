@@ -7816,7 +7816,12 @@ file_target_tree() { # file_target_tree <who> -> echoes $ROOT, or refuses (exit 
     echo "  commit never see it (TOOL-255; measured on TOOL-69 and PERF-3, whose" >&2
     echo "  sessions hunted 'unknown task' for ids on screen)." >&2
     echo "  File from inside the workspace instead:" >&2
-    echo "    $ws/scripts/task.sh file <task|idea> $who --deps <csv> --files <csv> -- <title>" >&2
+    # $ws_canon, not $ws: the guard compared canonical spellings ($root_canon
+    # above) because git physicalizes every path it reports while the shell
+    # keeps the logical one (macOS's /tmp -> /private/tmp), and a refusal
+    # that prints the UNcanonical spelling sends the agent to a path string
+    # the board never computed (TOOL-387's second red, measured 2026-08-17).
+    echo "    $ws_canon/scripts/task.sh file <task|idea> $who --deps <csv> --files <csv> -- <title>" >&2
     echo "  (or 'task.sh workspace $cid $who' re-attaches it when it is missing)." >&2
     echo "  NOTHING was minted: this refusal happens before the mint, so no id" >&2
     echo "  burned for it. A claimless run -- an ideas pass, an evaluation" >&2

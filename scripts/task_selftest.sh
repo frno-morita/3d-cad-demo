@@ -1558,7 +1558,12 @@ PRELUDE_FIXTURE="$SANDBOX/planted-prelude.sh"
 # the red has to come from the guard, not from collateral the sed caused.
 # (An earlier form REPLACED the GATE_CACHE_REWRITE line, and the copy died of
 # the unbound variable at the deferred assertion before the guard ever ran.)
-sed '/^GATE_CACHE_HOME_COUNT=/a expect_eq "planted" "planted" "the guard must name this line"' \
+# The two-line `a\` form, not GNU's one-line `a TEXT`: BSD sed (macOS)
+# rejects the one-liner with "command a expects \ followed by text" (the
+# IDEA-225 class, TOOL-387), and both seds accept this one -- the shape
+# write_fixture_script already uses.
+sed '/^GATE_CACHE_HOME_COUNT=/a\
+  expect_eq "planted" "planted" "the guard must name this line"' \
   "${BASH_SOURCE[0]}" > "$PRELUDE_FIXTURE"
 # The same script-under-test argument this run was given: the fixture lives
 # in the sandbox, so its default REPO_ROOT resolves to /tmp and dies at the
@@ -6602,7 +6607,10 @@ STATUS=$?
 expect_status 1 "the claimed-shell-in-the-primary filing refuses"
 expect_out "live claim on 'N'" "naming the claim it keyed on"
 expect_out "WORKSPACE" "and the tree it should have written in"
-expect_out "$WORKBASE/N" "resolved from the board, not guessed from cwd"
+# The needle is the CANONICAL spelling: the guard prints the path it compared
+# (git physicalizes every path it reports; macOS's /tmp -> /private/tmp makes
+# the logical $WORKBASE/N a different string for the same directory).
+expect_out "$(cd "$WORKBASE/N" && pwd -P)" "resolved from the board, not guessed from cwd"
 expect_out "NOTHING was minted" "and says the refusal preceded the mint"
 expect_eq "$(board_ls "$COMMITBOX" ids)" "$BEFORE_FILE" \
   "no reservation was taken: a refusal before the mint burns nothing"

@@ -19,6 +19,21 @@
 #            makes the migration stick; without it the old form returns within a
 #            week and nothing notices.
 #
+# Both legs honour ONE per-paragraph escape in plan prose (TOOL-346): a
+# paragraph carrying the literal `cite:unchecked` is skipped by BOTH the anchor
+# scan and the frozen scan, and counted as `marked`. This is the same marker
+# the comment half (below) has honoured since TOOL-92, at the same paragraph
+# scope, and it exists for prose ABOUT citations: a brief quoting a since-
+# repaired broken anchor as evidence (TOOL-359's basename form, quoted in
+# PLAN.d/TOOL-346.md), or a freeze-not-delete history move keeping a line
+# number as written (PLAN.d/history-parallel-dev.md's D9 narrative). Without
+# it the prescribed evidence form -- "name the broken citation" -- is byte-
+# identical to a live finding, and the only escapes are never quoting the
+# defect (which blinds exactly the briefs that document it) or doctoring the
+# quote (which falsifies the record). The anchor leg stays tree-global: a
+# broken anchor in `## Session log` still FAILS, marker or not is the only
+# change -- a marked paragraph is skipped, an unmarked one is not.
+#
 # The frozen check matches a line SPEC, not a single number (TOOL-15). A spec is
 # `NNN` or `NNN-NNN`, and a citation may carry a comma-separated list of them,
 # with or without a space after each comma. That is not generality for its own
@@ -67,6 +82,11 @@
 # except by a rename, and checking every backticked filename would flag
 # `pkg/*.d.ts`, an external crate's path and every hypothetical file a design
 # section discusses. A citation that wants to be checked carries an anchor.
+#
+# SESSIONS.d/ is NOT scanned at all: the scan set is PLAN.md and PLAN.d/*.md
+# (D71). A session fragment is a dated record of one run, frozen the moment it
+# is written, so it already lives under D24's historical exemption in spirit;
+# adding it to the glob is a decision for the row that wants it, not this one.
 #
 # ---------------------------------------------------------------------------
 # Source comments are scanned too (TOOL-92), by a different rule
@@ -491,6 +511,59 @@ PLAN
 
   rm -rf "$tmp/PLAN.d"
 
+  # --------------------------------------------------------------- TOOL-346
+  #
+  # The plan-prose escape: a paragraph carrying `cite:unchecked` is skipped by
+  # BOTH plan legs, at paragraph scope, counted as plan-marked. The cases are
+  # the two measured instances from the row's own brief: an anchor quoted as
+  # evidence (TOOL-359's basename form, which no file carries) and a line
+  # number kept as written by a history move. Per TOOL-2, each marked case is
+  # paired with its unmarked twin so the gate proves it can still fail.
+
+  case_ "a QUOTED broken anchor marked cite:unchecked PASSES, and is counted" 0 "1 plan-marked" <<'PLAN'
+## Parallel development
+The broken form was `draw.rs#fn outline` (cite:unchecked -- quoted as evidence
+of the defect class; no file carries that basename).
+PLAN
+
+  case_ "the same quote UNMARKED still FAILS" 1 "no such file" <<'PLAN'
+## Parallel development
+The broken form was `draw.rs#fn outline`, quoted as evidence.
+PLAN
+
+  case_ "a kept-as-written line number marked cite:unchecked PASSES" 0 "1 plan-marked" <<'PLAN'
+## Parallel development
+It retires the tolerance at `primitives.rs:103` (cite:unchecked -- a line
+number kept as written in 2026-08; the file it numbered is gone).
+PLAN
+
+  case_ "the same line number UNMARKED still FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+It retires the tolerance at `primitives.rs:103`, kept as written.
+PLAN
+
+  # Paragraph scope, exactly as the comment leg's: the marker is an argument
+  # about ONE piece of prose, and the next paragraph stands on its own.
+  case_ "the plan marker does not leak into the next paragraph" 1 "no such file" <<'PLAN'
+## Parallel development
+Marked: `draw.rs#fn outline` (cite:unchecked -- the quote above).
+
+Unmarked: `draw.rs#fn outline` again, with no escape.
+PLAN
+
+  # In a frozen section a line number needs no marker (D24), but a BROKEN
+  # ANCHOR there is still a finding unmarked -- the marker is the escape, and
+  # the anchor leg's tree-global scope is unchanged otherwise.
+  case_ "a marked broken anchor in the session log PASSES" 0 "1 plan-marked" <<'PLAN'
+## Session log
+**2026-08-16** — `draw.rs#fn outline` was the broken form (cite:unchecked).
+PLAN
+
+  case_ "a frozen-section line number stays exempt WITHOUT the marker" 0 "0 plan-marked" <<'PLAN'
+## Session log
+**2026-08-05** — it was at `crate/src/kernel/tol.rs:141` that day.
+PLAN
+
   # ----------------------------------------------------------------- TOOL-92
   #
   # The source-comment scan. Every case above ran with no source roots beside
@@ -798,8 +871,10 @@ CITE_LINES="${CITE_SPAN}(, ?${CITE_SPAN})*"   # one spec, or a comma-separated l
 
 # ------------------------------------------------- source comments (TOOL-92)
 #
-# The roots, and the marker that opts a comment paragraph out. Both are read by
-# the awk pass below; the reasoning for each is in the header.
+# The roots, and the marker that opts a paragraph out. `SRC_MARKER` is read by
+# BOTH halves of the awk pass below since TOOL-346: the comment half has
+# honoured it since TOOL-92, and the plan half honours it in PLAN.md/PLAN.d
+# prose for the evidence-quote and history-move cases the header names.
 SRC_ROOTS=(crate/src crate-wasm/src crate/tests scripts)
 SRC_MARKER='cite:unchecked'
 
@@ -1069,6 +1144,13 @@ scan="$(
           # is -- the file boundary flushes before it reassigns either, so a
           # paragraph is always judged by the file it was written in.
           scan_source(buf)
+        } else if (index(buf, marker)) {
+          # TOOL-346: a plan-prose paragraph carrying `cite:unchecked` is
+          # skipped by BOTH plan legs, exactly as a marked comment paragraph is
+          # skipped by scan_source -- prose ABOUT a citation (an evidence
+          # quote, a history move kept as written) is not a citation. Counted,
+          # so the report says how much of the surface was silenced.
+          n_pmarked++
         } else {
           # ONLYFROZEN (TOOL-299): the at-filing hook wants the `frozen` class
           # alone. The anchor check stays with the full run -- a fresh stub
@@ -1234,7 +1316,7 @@ scan="$(
       buf_flush()
       printf "ANCHORS %d\n", n_anchors
       printf "SRCCITES %d\n", n_src
-      printf "SRCSKIP %d %d %d %d\n", n_marked, n_waived, n_gen, n_dot
+      printf "SRCSKIP %d %d %d %d %d\n", n_marked, n_waived, n_gen, n_dot, n_pmarked
       # A waiver whose site is gone is reported, not silently kept: the list is
       # transitional, and one that can rot is a second citation nobody checks.
       #
@@ -1268,17 +1350,22 @@ if [[ -n "$ONLY_FROZEN" ]]; then
 fi
 srccites="$(printf '%s\n' "$scan" | awk '$1 == "SRCCITES" { print $2 }')"
 srcskip="$(printf '%s\n' "$scan" | awk '$1 == "SRCSKIP" { printf "%s marked, %s waived, %s generated, %s bare extension", $2, $3, $4, $5 }')"
+pmarked="$(printf '%s\n' "$scan" | awk '$1 == "SRCSKIP" { print $6 }')"
 stale="$(printf '%s\n' "$scan" | grep '^STALEWAIVER' || true)"
 findings="$(printf '%s\n' "$scan" | grep '^FINDING' || true)"
 
 # The source half reports its own line, always, and says so when it did not run:
 # a scan that quietly checks nothing is this repo's recurring failure shape, and
 # the partial-tree skip is exactly the condition that would produce one.
+# The plan half's marked count rides the HEADLINE line, not this one: the
+# source report is replaced by the skip notice in a partial tree, and a marked
+# plan paragraph must stay visible exactly there (the selftest sandbox is one).
 if [[ -n "$SRC_SKIP" ]]; then
   src_report="source comments NOT scanned: no $SRC_SKIP/ under $PLAN_DIR (partial tree)"
 else
   src_report="${srccites:-0} source comment citation(s) in ${#SRC_FILES[@]} file(s) ($srcskip)"
 fi
+plan_report="${pmarked:-0} plan-marked"
 
 # A waiver matching nothing has outlived its site. It never fails the run -- the
 # person who fixed the comment is rarely the owner of this script -- but it is
@@ -1291,7 +1378,7 @@ if [[ -n "$findings" ]]; then
   printf '%s\n' "$findings"
   count="$(printf '%s\n' "$findings" | grep -c FINDING || true)"
   echo
-  echo "citation check: $anchors anchored citation(s), $count finding(s)"
+  echo "citation check: $anchors anchored citation(s), $count finding(s) ($plan_report)"
   echo "  $src_report"
   echo
   echo "Fix the CITATION, not the checker:" >&2
@@ -1300,12 +1387,16 @@ if [[ -n "$findings" ]]; then
   echo "           rename is a semantic change and should fail loudly. A citation" >&2
   echo "           that WRAPS is rejoined with one space before matching, so the" >&2
   echo "           line named is the one it OPENS on, and an anchor must be a" >&2
-  echo "           literal that sits on a single line of the cited file." >&2
+  echo "           literal that sits on a single line of the cited file. Prose" >&2
+  echo "           QUOTING a broken anchor as evidence escapes with \`$SRC_MARKER\`" >&2
+  echo "           in its paragraph (TOOL-346) -- the quote is not a citation." >&2
   echo "  frozen   a live section may not cite a line number, and a comma-separated" >&2
   echo "           LIST of them is the same finding. Cite the enclosing item" >&2
   echo "           (\`file.rs#fn thing\`), or the file alone when the target is a" >&2
   echo "           module header with nothing to name. Two locations want two" >&2
-  echo "           anchors, not one citation carrying two line numbers." >&2
+  echo "           anchors, not one citation carrying two line numbers. If the" >&2
+  echo "           prose is ABOUT a citation -- an evidence quote, a history move" >&2
+  echo "           kept as written -- put \`$SRC_MARKER\` in that paragraph (TOOL-346)." >&2
   echo "  comment  a doc comment named a file by a name nothing in the repo" >&2
   echo "           carries (TOOL-92). Point it at the file's current name -- the" >&2
   echo "           directory prefix is not checked, so only the name matters. If" >&2
@@ -1314,7 +1405,7 @@ if [[ -n "$findings" ]]; then
   exit 1
 fi
 
-echo "citation check: $anchors anchored citation(s), 0 findings"
+echo "citation check: $anchors anchored citation(s), 0 findings ($plan_report)"
 echo "  $src_report"
 echo "OK: every anchor resolves, no live section cites a line number, and every"
 echo "    file a comment names still exists under that name."

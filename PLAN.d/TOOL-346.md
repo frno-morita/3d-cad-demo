@@ -61,10 +61,40 @@ both legs in `PLAN.d/` (the `cite:unchecked` marker, or a `history:` prefix
 on the file) would serve this case as well as the anchor one; the
 live-claim-ownership scoping would not (the history file is claim-free).
 
-**What done looks like.** The observable condition, not a vibe.
+**What done looks like.** A paragraph in `PLAN.md`/`PLAN.d/*.md` prose
+carrying the literal `cite:unchecked` is skipped by BOTH plan legs of
+`scripts/check_citations.sh` — the anchor scan and the frozen (line-number)
+scan — at the same paragraph scope and with the same visibility (counted as
+`plan-marked` in the report) that the comment half has given the marker
+since TOOL-92. The checker's selftest pins both arms of every case: a
+marked quote passes and is counted, its unmarked twin still fails, and the
+marker does not leak into the next paragraph. The anchor leg's tree-global
+scope is unchanged — an unmarked broken anchor in `## Session log` still
+fails — and `task.sh done` passes its citations leg on the pristine tree
+with the 12 plan paragraphs that carry the marker today counted, not
+flagged. The title's other arm — scoping the leg by live-claim ownership —
+is rejected in the brief's own evidence: the zephyr history-move case is
+claim-free, so ownership scoping could never serve it, and TOOL-344's sweep
+already cleared the 42-finding outbreak the ownership arm was sized for.
 
-**What it must not do.** Ownership boundaries, invariants in play, and any
-design already ruled out, so the next agent does not re-derive it.
+**What it must not do.** Do not scope the anchor leg by live-claim
+ownership (the rejected arm above); do not exempt any file by name — the
+`history:` filename prefix the evidence mentions was considered and dropped
+in favour of the marker, which is greppable, paragraph-scoped, and works in
+every prose file rather than only ones named for it. Do not weaken the
+tree-global anchor scope the selftest pins ("a broken anchor in the session
+log still FAILS" — unmarked). Do not add SESSIONS.d/ to the scan set: it is
+a dated, frozen record by construction, and scanning it is a separate
+decision, stated in the checker's header. Do not touch the comment leg's
+existing marker semantics — this row extends the same marker to plan prose,
+it does not redefine it. Confined to `scripts/check_citations.sh`; no task.sh
+change was needed because the done leg and the at-filing hook both invoke
+the checker, and the marker lives one level down, in the grammar.
 
-**The extension it leaves room for (D12).** If D12 applies, named explicitly;
-if you cannot name one, the simpler design wins and this section says so.
+**The extension it leaves room for (D12).** None built. The
+one-marker-two-halves shape means a future half (SESSIONS.d scanning, an
+ideas.tsv scan — IDEA-80's seam) inherits the escape for free the day it
+joins the scan set, because the marker is checked at `buf_flush`, the one
+place every paragraph passes through. Nothing else is reserved: a wider
+opt-out (file-scoped, section-scoped) is the failure mode the paragraph
+scope exists to prevent, not an extension to leave room for.
