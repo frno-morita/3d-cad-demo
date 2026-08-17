@@ -1,0 +1,1 @@
+TOOL-401	-	PLAN.md	Record the task.sh-structure verdicts: BASH_SOURCE survives D75 (P3 premise corrected); one-file-spec is maintainer convenience not invariant; full split rejected on measured churn (2 same-line collisions in 30 commits)
