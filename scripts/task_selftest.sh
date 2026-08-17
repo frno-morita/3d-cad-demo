@@ -4900,10 +4900,12 @@ write_idea_rows "$MINTBOX/.aurora" \
 # TOOL-98: `file <task|idea>` mints, writes the row (and a task's brief), and
 # runs lint in ONE call -- the write-path half of TOOL-76's ritual fusion,
 # because filing cost four turns and the read-back between them burned ids.
-# The suite's three cases are the brief's: a clean filing, a filing whose
-# files: column collides with a live row (the finding is reported and the row
-# stays on disk), and a refusal BEFORE the write leaving no live reservation
-# (the mint burns in the same call).
+# The suite's cases are the brief's: a clean filing, a filing whose files:
+# column collides with a live row (the finding is reported and the row stays
+# on disk), the TOOL-350 filing-time overlap advisory in its three shapes
+# (undeclared -> advised, declared -> silent, disjoint -> silent), and a
+# refusal BEFORE the write leaving no live reservation (the mint burns in
+# the same call).
 #
 # Its own box, for the mint box's reason: the floor scan reads every
 # coordination file, so a fixture here must not shift meaning when a case
@@ -5047,6 +5049,47 @@ else
 fi
 expect_eq "$(board_blob_field "$FILEBOX" ids/"$FO" by)" "tester.20260813-000000-abc" \
   "the reservation stands -- discharged by the row, not un-minted"
+
+section "file task: the filing-time overlap advisory (TOOL-350) -- the owner"
+echo    "list the wave derivation computed, named in the session that can fix"
+echo    "it cheapest. Advisory, never a refusal, and a DECLARED dep silences it"
+
+# Board state this section runs against: X (scripts/x.sh) and the TOOL-299
+# case's row (scripts/y.sh, deps '-') are both live and undeclared against
+# the filings below, and the earlier overlap case's row (scripts/x.sh,
+# deps '-') is still on disk too -- so the first filing below is itself an
+# overlap FINDING (two x.sh owners, nothing ordering them). Expected: the
+# advisory does not change that -- it warns early, the leg still enforces.
+: > "$FILEBOX/scripts/z.sh"
+
+# No dep declared -> the advisory names the live owners of the shared file.
+file_run file task tester.20260813-000000-abc --deps - --files scripts/task.sh,scripts/x.sh -- advisory smoke, no dep
+FADV="$(file_minted_id)"
+expect_out "advisory: this row's files: overlap live row(s) it declares no dep on (TOOL-350):" \
+  "an undeclared overlap is advised at filing time"
+expect_out "    X shares: scripts/x.sh" "naming the live owner row and the shared path"
+expect_out "Advisory only: the filing proceeds either way." "and it says it never refuses"
+expect_out "FILED $FADV" "the filing itself proceeds"
+rm -f "$FILEBOX/.aurora/tasks.d/$FADV.tsv" "$FILEBOX/PLAN.d/$FADV.md"
+
+# The dep DECLARED -> lint orders the pair, so there is nothing to advise
+# ABOUT THAT PAIR. (The scripts/x.sh-only files: column keeps the walk off
+# FH, whose own brief names scripts/task.sh -- the line-absence assertion
+# below is exact where a header-absence one would drown in that neighbour.)
+file_run file task tester.20260813-000000-abc --deps X --files scripts/x.sh -- declared dep silences it
+FSIL="$(file_minted_id)"
+expect_no_out "    X shares: scripts/x.sh" \
+  "a declared dep silences the advisory for that pair"
+expect_out "FILED $FSIL" "and the filing still proceeds"
+rm -f "$FILEBOX/.aurora/tasks.d/$FSIL.tsv" "$FILEBOX/PLAN.d/$FSIL.md"
+
+# Disjoint files -> no walk hits, nothing prints.
+file_run file task tester.20260813-000000-abc --deps - --files scripts/z.sh -- disjoint files
+FCLN="$(file_minted_id)"
+expect_no_out "advisory: this row's files: overlap live row(s)" \
+  "a clean filing prints no advisory"
+expect_out "FILED $FCLN" "filed"
+rm -f "$FILEBOX/.aurora/tasks.d/$FCLN.tsv" "$FILEBOX/PLAN.d/$FCLN.md"
 
 section "file: a refusal BEFORE the write burns the mint in the same call"
 echo    "(brief point 4) -- no path leaves a reservation nothing will file"

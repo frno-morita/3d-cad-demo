@@ -8041,6 +8041,44 @@ cmd_file() {
     exit 1
   fi
 
+  # Filing-time overlap advisory (TOOL-350): when the new row's files:
+  # column overlaps another live (not-done) row with no dep edge declared
+  # against it, say so HERE -- the wave-derivation pass computed the owner
+  # list and discarded it, and the filer otherwise discovers the class
+  # seconds later in the lint dump, mixed with pre-existing findings
+  # (measured 2026-08-16: 19 standing overlaps, all filed through
+  # cmd_file). Advisory only -- never a refusal, and deliberately narrower
+  # than the lint leg: it walks the new row against each live row (one
+  # shared_desc per live row, the shape claim_file_conflicts already
+  # pays), not the leg's every-pair loop, and Floyd-Warshall stays the
+  # leg's -- a direct-edge report naming the missing edge is exactly the
+  # suggestion, and "implied through another dep" is the lint's
+  # redundant-edge advisory's job, not this line's. An IDEA row names no
+  # files and is never walked.
+  if [[ "$kind" == "task" && "$files" != "-" ]]; then
+    local _oa_id _oa_deps _oa_files _oa_title _oa_shared _oa_adv=""
+    while IFS=$'\t' read -r _oa_id _oa_deps _oa_files _oa_title; do
+      [[ -n "$_oa_id" ]] || continue
+      is_done "$_oa_id" && continue
+      _oa_shared="$(shared_files "$files" "$_oa_files")"
+      if [[ -n "$_oa_shared" ]]; then
+        if [[ "$deps" != "-" && ",$deps," == *",$_oa_id,"* ]]; then
+          continue # the dep is declared: lint orders the pair, nothing to advise
+        fi
+        _oa_adv="$_oa_adv    $_oa_id shares: $_oa_shared"$'\n'
+      fi
+    done < <(while IFS= read -r _oa_f; do
+        [[ -n "$_oa_f" ]] && cat "$_oa_f"
+      done < <(task_fragments))
+    if [[ -n "$_oa_adv" ]]; then
+      echo "advisory: this row's files: overlap live row(s) it declares no dep on (TOOL-350):"
+      printf '%s' "$_oa_adv"
+      echo "  add the dep in the direction the work must happen, or narrow one row's"
+      echo "  files: column -- unordered, lint's overlap leg prints the same pair as a"
+      echo "  finding below. Advisory only: the filing proceeds either way."
+    fi
+  fi
+
   # ------------------------------------------------------------------ mint
   # cmd_mint's body, minus its prose: the id must land in a variable here, not
   # inside a paragraph an agent then reads back off the screen (the shape that
