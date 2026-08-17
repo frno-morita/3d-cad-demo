@@ -1233,8 +1233,9 @@ pub(super) fn import_terrain_core(
 }
 
 /// Build one tile's terrain solid: the grid's surface at its own model
-/// origin, TOOL-137's builder over the grid's parameter box, and the
-/// `validate_solid` gate every minted solid passes.
+/// origin, TOOL-137's builder over the grid's perimeter ring
+/// ([`tile_boundary`]), and the `validate_solid` gate every minted solid
+/// passes.
 ///
 /// Free-standing out of [`import_terrain_core`]'s loop so the per-tile work
 /// reads as one numbered step of the single-window path it was factored
@@ -1255,19 +1256,7 @@ fn build_tile_solid(
     let surface = grid
         .into_heightfield(model_origin, fill)
         .map_err(|error: DemImportError| error.to_string())?;
-    // The boundary is the grid's own parameter box, so every corner sits on
-    // a measured sample and every chord runs along the interpolant's own
-    // rows — the single-window path's rule, per tile.
-    let (dx, dy) = surface.spacing();
-    let (cols, rows) = surface.dimensions();
-    let width = (cols - 1) as f64 * dx;
-    let depth = (rows - 1) as f64 * dy;
-    let boundary = [
-        glam::DVec2::new(0.0, 0.0),
-        glam::DVec2::new(width, 0.0),
-        glam::DVec2::new(width, depth),
-        glam::DVec2::new(0.0, depth),
-    ];
+    let boundary = tile_boundary(&surface);
     let feature = features.issue();
     let solid = build_terrain_solid(
         topology,
@@ -1287,6 +1276,95 @@ fn build_tile_solid(
         ));
     }
     Ok(solid)
+}
+
+/// The tile's import boundary: the kept grid's perimeter walked **one sample
+/// at a time**, anticlockwise about `+Z`, in the grid's own parameter space
+/// (`(0, 0)` at the south-west sample, `x` to `width`, `y` to `depth`). Left
+/// open — the builder closes it, corner `n - 1` to corner `0`.
+///
+/// # Why every sample, and not the four corners of the parameter box
+///
+/// `build_terrain_solid` checks every boundary chord against the
+/// piecewise-bilinear interpolant and refuses `ChordOffSurface` past
+/// `Tolerance::join()`, because the validator's edge-on-surface check would
+/// then fail the built solid. A chord spanning a whole edge is *linear*,
+/// while the surface along that edge is piecewise-linear through every
+/// sample on it, so **any** relief on an edge row is deviation. That is not
+/// an edge case: it is the shape of every real survey tile, and the
+/// four-corner ring this function replaced refused them all. Measured on a
+/// 5×4 tile with a rough south edge — `ChordOffSurface { corner: 0,
+/// deviation: 2.25 }`, 2.25 m off a 1 m grid (2026-08-16, re-measured
+/// 2026-08-17 against this ring). `ImportTerrain` and `importDem` therefore
+/// succeeded only on tiles whose edge rows were already within `join` of
+/// linear — tame fixtures — and the whole path is wasm-gated, so no host
+/// test could see it (D40).
+///
+/// Between **adjacent** samples the deviation is not small but exactly zero,
+/// which is why this ring cannot be refused: restricted to a grid line the
+/// bilinear patch is linear in the running coordinate, and the chord's two
+/// endpoints are the surface's own samples there, so chord and surface are
+/// the same function on the span. The exactness is arithmetic, not tolerance:
+/// each corner is `i as f64 * dx`, the identical expression `chord_deviation`
+/// solves its cell-boundary crossings against, so no epsilon separates them.
+///
+/// # Stride, and the far edge
+///
+/// [`Heightfield::dimensions`] and [`Heightfield::spacing`] are the **kept**
+/// grid's, decimation already applied, so the walk lands on kept samples
+/// whatever `Stride=` was — the row's requirement, met by construction rather
+/// than by arithmetic here. Each side runs `0..last` and stops one short: its
+/// end sample is the next side's first corner, so the far edge is included
+/// exactly once and no corner is duplicated (a duplicate is `DegenerateEdge`).
+///
+/// This mirrors `aurora::geometry::seed::terrain_boundary`, which resamples
+/// the showcase document's terrain ring the same four-run way for the same
+/// reason. It is a mirror rather than a shared call because that function
+/// carries the seed profile's own extent, and this module may not add a
+/// kernel export; the two must stay in step — a change to the rule belongs
+/// in both.
+///
+/// # Cost
+///
+/// The ring grows with the perimeter, `2·(cols−1) + 2·(rows−1)` corners, and
+/// the builder's ring checks are quadratic in it. Measured (release,
+/// 2026-08-17, whole `build_terrain_solid` call): 508 corners / 128² grid
+/// 4.4 ms, 2044 / 512² 84 ms, 4092 / 1024² 295 ms, 8188 / 2048² 1.16 s. A
+/// one-time import cost, not a frame cost, and the size warning already
+/// stands between the user and grids past that.
+///
+/// # The extension this leaves room for (D12)
+///
+/// A survey boundary — F9b's non-box import ring — arrives through the same
+/// resample-to-the-grid rule, so a per-sample walk is the general mechanism
+/// and not a special case for rectangles: the ring source changes, the rule
+/// this function encodes does not.
+fn tile_boundary(surface: &Heightfield) -> Vec<DVec2> {
+    let (dx, dy) = surface.spacing();
+    let (cols, rows) = surface.dimensions();
+    // `Heightfield` guarantees `cols >= 2` and `rows >= 2`, so both are >= 1.
+    let (last_col, last_row) = (cols - 1, rows - 1);
+    let width = last_col as f64 * dx;
+    let depth = last_row as f64 * dy;
+    let mut ring = Vec::with_capacity(2 * (last_col + last_row));
+    for i in 0..last_col {
+        ring.push(DVec2::new(i as f64 * dx, 0.0));
+    }
+    for j in 0..last_row {
+        ring.push(DVec2::new(width, j as f64 * dy));
+    }
+    // Back along the north and west sides by INDEX, `(last - i) as f64 * dx`
+    // rather than `width - i as f64 * dx`: the two agree for a power-of-two
+    // cell size and can differ in the last bit for any other (a 30 m or 2.7 m
+    // DEM), and only the index form is bit-identical to the sample coordinates
+    // the interpolant and `chord_deviation` are written against.
+    for i in 0..last_col {
+        ring.push(DVec2::new((last_col - i) as f64 * dx, depth));
+    }
+    for j in 0..last_row {
+        ring.push(DVec2::new(0.0, (last_row - j) as f64 * dy));
+    }
+    ring
 }
 
 /// `cols × rows` decimated by `n`, in `Vec<f64>` bytes — the number the size

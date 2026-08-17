@@ -1,0 +1,1 @@
+TOOL-424	-	crate/src/kernel/ops/terrain.rs	terrain.rs: export the grid-perimeter ring rule as a host-tested kernel function -- TOOL-368's fix sits in a wasm-gated caller (D40: no host test can reach it) and seed.rs#terrain_boundary mirrors it
