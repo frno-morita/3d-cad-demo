@@ -1,4 +1,4 @@
-### TOOL-339 -- typecheck script: staleness guard on pkg/ vs crate-wasm/src mtime printing the IDEA-203 one-liner -- cold pnpm typecheck still prints phantom errors against a stale pkg/ (measured 36 on 2026-08-16, 23 on 2026-08-12); AGENTS.md documents the habit, the script should self-defend
+### TOOL-339 -- typecheck script: staleness guard on pkg/ vs crate-wasm/src mtime printing the IDEA-203 one-liner -- cold pnpm typecheck still prints phantom errors against a stale pkg/ (measured 36 on 2026-08-16, 23 on 2026-08-12); AGENTS.md documents the habit, the script should self-defend ... done 2026-08-17
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the General evaluation chair (P5), 2026-08-16.
