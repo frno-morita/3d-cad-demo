@@ -2015,6 +2015,13 @@ BEGIN {
   known["idea-fragment"] = 1   # fragment file and its row disagree (D69)
   known["mint-stale"]    = 1   # a minted id abandoned without a row (TOOL-51's case)
 
+  # Burn-block display cap (TOOL-347). The records are permanent by design
+  # (TOOL-52/80) and ALL are still read -- the cap is on how many the queue
+  # block PRINTS, because the block rides the D18 report every session pastes.
+  # A named constant, not an inline literal: the queue's growth rate is the
+  # thing being tuned, so the next adjustment is a one-line edit (D12).
+  BURN_PRINT_MAX = 20
+
   vocab["open"]     = 1
   vocab["promoted"] = 1
   vocab["rejected"] = 1
@@ -2560,7 +2567,19 @@ END {
     # age, including the mint's own day, where the alternative reading --
     # "mid-flight, about to burn" -- is exactly the thing the record denies.
     if (gid in burnby) {
-      nburn++; burnlist[nburn] = gid
+      # Insertion-sorted by burnat, OLDEST FIRST (TOOL-347): burnat is the
+      # record's own ISO-8601 `burned-at`, whose zero-padded fixed-width fields
+      # sort lexicographically in chronological order, and the queue block
+      # below prints the TAIL of this list -- the most recent burns, which are
+      # the ones a reader can still act on -- then summarises the head.
+      burnat_g = burnat[gid]
+      j = nburn
+      while (j >= 1 && burnat[burnlist[j]] > burnat_g) {
+        burnlist[j + 1] = burnlist[j]
+        j--
+      }
+      burnlist[j + 1] = gid
+      nburn++
       # A lint-waive line naming a burned id now matches nothing. It was legal
       # when it was written -- it is the only mechanism that existed before
       # this one -- so it is kept legal rather than flipped to stale-waiver red
@@ -2760,13 +2779,33 @@ END {
       # owed a waiver -- but never silent either. The number stays taken for
       # good (TOOL-52), and a reader who cannot see the burn cannot tell it
       # from a reservation nobody has got to yet.
-      printf "  burned reservation(s), recorded on the board and never reused:\n"
-      for (i = 1; i <= nburn; i++) {
+      #
+      # Bounded (TOOL-347): the block rides the D18 report every session
+      # pastes, and print-all-forever scales linearly against it. burnlist is
+      # sorted oldest-first above, so the printed window is the TAIL -- the
+      # BURN_PRINT_MAX most recent burns, the ones a reader can still act
+      # on -- and a burn older than the window has already been seen by every
+      # session that will ever act on it. The records themselves are
+      # untouched, still all read above, and stay queryable on the board
+      # (git ls-remote <board> 'refs/aurora/burns/*'); only the PRINT is
+      # capped. The same-day unfiled-reservation block above is unaffected:
+      # it is the mid-flight signal, not the history.
+      nshow = (nburn <= BURN_PRINT_MAX) ? nburn : BURN_PRINT_MAX
+      if (nburn > nshow)
+        printf "  burned reservation(s), recorded on the board and never reused (%d total, most recent %d shown):\n",
+          nburn, nshow
+      else
+        printf "  burned reservation(s), recorded on the board and never reused:\n"
+      for (i = nburn - nshow + 1; i <= nburn; i++) {
         gid = burnlist[i]
         printf "    %-9s burned by %s at %s -- %s\n",
           gid, burnby[gid], burnat[gid], clip(burnwhy[gid], 60)
         if (fkey_of("mint-stale", gid) in waiver || fkey_of("idea-gap", gid) in waiver)
           printf "              a lint-waive line for it is redundant now (kept legal; delete it when convenient)\n"
+      }
+      if (nburn > nshow) {
+        printf "    +%d older burn(s) recorded on the board (refs/aurora/burns/*); the count is the record's,\n", nburn - nshow
+        printf "      the window is the display's -- query the whole set with: git ls-remote <board> 'refs/aurora/burns/*'\n"
       }
     }
 

@@ -1,4 +1,4 @@
-### TOOL-347 -- lint burn block: cap or age-out the printed list (e.g. 20 rows or 30 days) with a '+N older burns' summary line -- the record is permanent by design (TOOL-52/80) but print-all-forever scales linearly against a D18 block every session pastes; the burn's distinguishing purpose fades once an id is weeks old
+### TOOL-347 -- lint burn block: cap or age-out the printed list (e.g. 20 rows or 30 days) with a '+N older burns' summary line -- the record is permanent by design (TOOL-52/80) but print-all-forever scales linearly against a D18 block every session pastes; the burn's distinguishing purpose fades once an id is weeks old … done 2026-08-17
 
 Filed by verify.20260816-user-ordered on 2026-08-16 via `task.sh file` (TOOL-98).
 User-ordered: "the burned list bothers me."
