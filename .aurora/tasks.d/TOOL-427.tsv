@@ -1,0 +1,1 @@
+TOOL-427	TOOL-426,TOOL-421	crate/src/kernel/ops/transform.rs,crate/src/command/tools/transform.rs	transform_solid on heightfield solids: verbatim pcurve copy is wrong under quarter turns and move_element never re-validates -- a horizontal Move of terrain corrupts the document silently (measured)

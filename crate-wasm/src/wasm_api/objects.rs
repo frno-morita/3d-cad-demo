@@ -934,12 +934,27 @@ pub(super) type TerrainRefusal = String;
 /// before the document is written, and a solid that fails the gate is removed
 /// from the topology it never joined the document through.
 ///
-/// The z placement follows the horizontal one TOOL-140 settled: map metres
-/// are model metres. A georeferenced document's terrain lands at
+/// The horizontal placement is **origin-anchored** (`TOOL-369`): a
+/// topology-resident heightfield's parameter space *is* model `(x, y)` — the
+/// projection machinery, the terrain builder's vertices and the tessellator
+/// agree only when the grid's origin x/y is exactly `(0, 0)` (measured: a
+/// flat grid at origin `(100, 50)` reports `UndeterminedProjection` on every
+/// heightfield edge, and a solid built at zero then translated there reports
+/// `LoopOffSurface` at the translation's own length). So every imported grid
+/// re-anchors to its own south-west corner before it reaches the topology,
+/// and any tile whose surveyed position sits more than `join` off the shared
+/// anchor — the georef's base point, or the ungeoreferenced import's own
+/// south-west corner — refuses loudly *before* anything is built, naming the
+/// convention and the fix. Off-origin placement is the named extension
+/// (D12): the day the kernel holds a nonzero-origin grid, the refusal lifts
+/// and the re-anchor becomes the no-op it already is for the working paths.
+///
+/// The z placement still follows F9c: map heights are model heights. A
+/// georeferenced document's terrain lands at
 /// `source + datum offset − orthogonal height`, so a site surveyed at 43 m
 /// over a document origin at 42.5 m lands at z 0.5; an ungeoreferenced one
-/// re-anchors to the window and keeps the source heights verbatim — they are
-/// the only heights the document has.
+/// keeps the source heights verbatim — they are the only heights the
+/// document has.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import_terrain_core(
     document: &mut Document,
@@ -984,19 +999,27 @@ pub(super) fn import_terrain_core(
         }
     };
 
-    // 2. TOOL-140's origin policy, per tile: the georef's position when
-    //    there is one, each tile re-anchored to its own corner when there is
-    //    not, and a typed refusal when any placed tile leaves the D8 band.
-    //    One policy over the tiles, exactly as the type's own D12 note
-    //    states: a county of tiles refuses only at the band's edge.
+    // 2. TOOL-140's origin policy, with ONE anchor over the whole import
+    //    (TOOL-369): the georef's position when there is one, the import
+    //    window's own south-west corner when there is not. The old per-tile
+    //    self-anchor re-anchored each ungeoreferenced tile to its own
+    //    corner, which stacked a tiled import into one superimposed pile at
+    //    the model origin; the shared anchor keeps the tiles' surveyed
+    //    layout. Each tile still takes the D8 band check against the
+    //    anchor — the typed `OutsideModelDomain` refusal — so a county of
+    //    tiles refuses only at the band's edge.
     let georef = document.georef();
     let document_origin = georef.map(|map| glam::DVec2::new(map.eastings(), map.northings()));
-    let mut model_origins = Vec::with_capacity(grids.len());
+    let anchor = document_origin.unwrap_or_else(|| {
+        grids
+            .iter()
+            .map(|grid| grid.header().origin())
+            .reduce(glam::DVec2::min)
+            .expect("the DEM readers never return zero grids (`grids[0]` below relies on it)")
+    });
     for grid in &grids {
-        model_origins.push(
-            grid.resolve_model_origin(document_origin)
-                .map_err(|error: DemImportError| error.to_string())?,
-        );
+        grid.resolve_model_origin(Some(anchor))
+            .map_err(|error: DemImportError| error.to_string())?;
     }
 
     // 3. TOOL-143's CRS rule, F9c's twin in the horizontal: the file's
@@ -1020,6 +1043,45 @@ pub(super) fn import_terrain_core(
         }
         None => crs_hint.clone(),
     };
+
+    // 3b. The origin-zero topology convention (TOOL-369), checked after the
+    //    CRS rule so a wrong-system grid refuses as a CRS mismatch and not
+    //    as a placement it never had. A tile within `join` of the anchor is
+    //    the same place in this repo's meaning of "same" (invariant 4) and
+    //    re-anchors to its own corner without comment — refusing over a
+    //    sub-tolerance discrepancy would be theatre, and TOOL-140's
+    //    never-recenter rule is about *moving* terrain, which a move the
+    //    validator cannot measure is not. Everything past `join` refuses
+    //    with the convention and the fix named, before any solid or element
+    //    exists.
+    for grid in &grids {
+        let offset = grid.header().origin() - anchor;
+        if offset.x.abs() <= tol.join() && offset.y.abs() <= tol.join() {
+            continue;
+        }
+        let sw = grid.header().origin();
+        return Err(match georef {
+            Some(_) => format!(
+                "this terrain sits {:.3} m east and {:.3} m north of the document \
+                 base point, and terrain topology is anchored at the model origin \
+                 today: an imported grid lands with its south-west corner AT the \
+                 base point, exactly. Set the georeference's base point at the \
+                 terrain's south-west corner (E {:.3}, N {:.3}) and re-import, or \
+                 import into an ungeoreferenced document, which anchors there \
+                 itself; placing terrain away from the origin is not supported yet",
+                offset.x, offset.y, sw.x, sw.y,
+            ),
+            None => format!(
+                "a tiled import lays each tile at its surveyed offset — this one \
+                 {:.3} m east and {:.3} m north of the window's south-west \
+                 corner — and terrain topology is anchored at the model origin \
+                 today, so only the south-west tile can land. Import the window \
+                 whole (drop `Tile=`); laying tiles out side by side is not \
+                 supported yet",
+                offset.x, offset.y,
+            ),
+        });
+    }
 
     // 4. F9c's datum rule, against the document's declaration and the one
     //    the user gave for this file. No georef is no authority at all, so
@@ -1175,21 +1237,22 @@ pub(super) fn import_terrain_core(
     let level = level_below(document, base);
     let placement = placement_on(document, level);
     let mut solids = Vec::with_capacity(tiles);
-    for (grid, model_origin) in grids.into_iter().zip(model_origins) {
-        let solid = match build_tile_solid(
-            topology,
-            features,
-            &tol,
-            grid,
-            model_origin,
-            fill,
-            z_shift,
-            base,
-        ) {
+    let mut elements = Vec::with_capacity(tiles);
+    for grid in grids {
+        let solid = match build_tile_solid(topology, features, &tol, grid, fill, z_shift, base) {
             Ok(solid) => solid,
             Err(refusal) => {
+                // A complete import or none of it: the solids already built
+                // go, and so do the `Site` elements already minted for them
+                // (TOOL-369) — the history push happens only after this
+                // function succeeds, so an element left behind here would
+                // sit in the panel as a ghost naming a removed solid, with
+                // no undo record to take it back out.
                 for &built in &solids {
                     topology.remove_solid(built);
+                }
+                for &minted in &elements {
+                    document.remove_element(minted);
                 }
                 return Err(refusal);
             }
@@ -1198,6 +1261,7 @@ pub(super) fn import_terrain_core(
         // The element: `Site`, one per tile, so LOD (TOOL-146) and culling
         // (TOOL-148) act per tile and an undo snapshot prices one tile.
         let element = document.add_element(ElementClass::Site);
+        elements.push(element);
         document.assign_level(element, level);
         let wired = document.element_mut(element).is_some_and(|element| {
             element.set_placement(placement);
@@ -1232,8 +1296,9 @@ pub(super) fn import_terrain_core(
     })
 }
 
-/// Build one tile's terrain solid: the grid's surface at its own model
-/// origin, TOOL-137's builder over the grid's perimeter ring
+/// Build one tile's terrain solid: the grid re-anchored to its own
+/// south-west corner (`TOOL-369` — the caller has already refused any
+/// placement this drops), TOOL-137's builder over the grid's perimeter ring
 /// ([`tile_boundary`]), and the `validate_solid` gate every minted solid
 /// passes.
 ///
@@ -1242,19 +1307,23 @@ pub(super) fn import_terrain_core(
 /// from — the two doors cannot drift because there is one function. A solid
 /// that fails the gate is removed here, before the caller's loop learns of
 /// it, which is `add_solid`'s own rule.
-#[allow(clippy::too_many_arguments)]
 fn build_tile_solid(
     topology: &mut Topology,
     features: &mut FeatureSeq,
     tol: &Tolerance,
     grid: DemGrid,
-    model_origin: glam::DVec2,
     fill: NodataFill,
     z_shift: f64,
     base: f64,
 ) -> Result<SolidId, TerrainRefusal> {
+    // Passing the grid's own origin zeroes the heightfield's x/y anchor —
+    // `into_heightfield` subtracts it — which is the convention the seed
+    // (`Aurora::seed_site`), the validator's projection and the tessellator
+    // all share. See `import_terrain_core`'s header for why this is the only
+    // placement the topology can hold today.
+    let own_origin = grid.header().origin();
     let surface = grid
-        .into_heightfield(model_origin, fill)
+        .into_heightfield(own_origin, fill)
         .map_err(|error: DemImportError| error.to_string())?;
     let boundary = tile_boundary(&surface);
     let feature = features.issue();

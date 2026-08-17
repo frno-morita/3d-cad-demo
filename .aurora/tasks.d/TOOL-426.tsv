@@ -1,0 +1,1 @@
+TOOL-426	-	crate/src/kernel/topo/carrier.rs	refine_cell seeds u,v in model coords but evaluates height() in parameters, so projection on a nonzero-origin heightfield lands |origin| off (measured 111.8 m at origin (100,50)) -- unify the frame

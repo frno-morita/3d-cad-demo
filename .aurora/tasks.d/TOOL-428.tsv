@@ -1,0 +1,1 @@
+TOOL-428	TOOL-427,TOOL-414,TOOL-343	crate-wasm/src/wasm_api/objects.rs	Off-origin terrain placement: lift TOOL-369's refusal once the kernel holds nonzero-origin heightfields, so georef and tiled DEM imports land at their surveyed offsets
