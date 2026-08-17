@@ -20,7 +20,6 @@ use super::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::PersistentName;
 use super::store::Arena;
-use crate::kernel::geom::intersect::segment_distance;
 use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tol::Tolerance;
 use glam::DVec3;
@@ -1032,41 +1031,32 @@ fn heightfield_loop_fan_volume(
     total
 }
 
-/// Is `p` inside the 2D ring? A private signed-angle-sum test in the style of
-/// `validate.rs`'s `polygon_contains_point`, kept here rather than imported:
-/// that one is the topological validator's private helper, and the day two
-/// modules share it is the day it moves to `geom` — this row uses it for one
-/// predicate and does not widen a fifth file for it.
+/// Is `p` inside the 2D ring? This module's seam onto the one shared
+/// signed-angle-sum predicate,
+/// [`geom::contain::ring_contains`](crate::kernel::geom::contain::ring_contains),
+/// which four private copies — this one among them — were merged into by
+/// `TOOL-322`. The
+/// day two modules shared that body was the day it moved to `geom`, exactly as
+/// the note here said it would.
 ///
-/// `None` when `p` lies within `join` of the ring — the boundary case this
+/// `None` when `p` lies within `join` of the ring — the boundary case the
 /// predicate must not decide, which the cell test above reads as *kept*
 /// (conservative: the volume then holds the whole cell rather than gap the
 /// boundary), exactly as [`tess`](crate::kernel::tess)'s own use reads it.
+/// [`Containment::inside`](crate::kernel::geom::contain::Containment::inside) is
+/// that mapping, and the refusal reaches `unwrap_or(true)` above as `None`
+/// rather than as `Some(false)`.
 ///
-/// The band is the one `validate.rs`'s `polygon_contains_point` arms, ported
-/// here bodily: measured by [`segment_distance`] against the default
-/// [`Tolerance::join`], and armed *before* the per-edge `atan2`, whose
-/// `p == vertex` singularity it keeps every remaining term away from. This
-/// private predicate has no tolerance plumbing of its own — its one caller is
-/// a volume query, not a validator — so it reads the document default rather
-/// than take a parameter nothing passes through.
+/// **The tolerance is the document default, and that is the whole content of
+/// this wrapper.** This predicate has no tolerance plumbing of its own — its
+/// one caller is a volume query, not a validator — so it reads the default
+/// rather than take a parameter nothing passes through. The band itself, and
+/// the reason it is armed before any `atan2`, live with the shared body.
 fn ring_contains(ring: &[glam::DVec2], p: glam::DVec2) -> Option<bool> {
-    if ring.len() < 3 || !p.is_finite() {
-        return None;
-    }
-    let join = Tolerance::default().join();
-    let mut turned = 0.0;
-    for (index, &from) in ring.iter().enumerate() {
-        let to = ring[(index + 1) % ring.len()];
-        if segment_distance(from, to, p) <= join {
-            return None;
-        }
-        let (a, b) = (from - p, to - p);
-        turned += a.perp_dot(b).atan2(a.dot(b));
-    }
-    turned
-        .is_finite()
-        .then_some(turned.abs() > std::f64::consts::PI)
+    // Spelled in full rather than imported: the shared predicate and this seam
+    // share a name, and `geom::contain::ring_contains` says at the call site
+    // which of the two a reader is looking at.
+    crate::kernel::geom::contain::ring_contains(ring, p, &Tolerance::default()).inside()
 }
 
 #[cfg(test)]

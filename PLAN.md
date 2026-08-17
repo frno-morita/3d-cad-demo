@@ -3511,8 +3511,39 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       own boundary chords — the fold must be a topological edge, and the
       shell need only be the faces the probe's band can reach. The pin
       flips the day `carrier.rs`'s reserved global-nearest variant lands,
-      which is its purpose. Suite: 2026 lib tests pass, 2 ignored; all four
-      `check:core` legs green.
+       which is its purpose. Suite: 2026 lib tests pass, 2 ignored; all four
+       `check:core` legs green.
+
+- [x] `TOOL-322` — the 2D ring-containment predicate has one body, in
+      `kernel/geom/contain.rs`. **Done 2026-08-17**
+      (`zenith.20260817-192517-ffe`). Four private signed-angle-sum copies
+      had drifted: `topology.rs`'s promised a boundary refusal its body did
+      not implement until TOOL-319 armed it, `extrude.rs`'s had no
+      degenerate-ring guard, and `subtract.rs`/`extrude.rs` carried one
+      `Containment` enum each, identical field for field. The merged body
+      takes the strictest arm of each — `validate.rs`'s
+      `segment_distance <= tol.join()` band, `extrude`/`subtract`'s two-pass
+      order (the band walk completes before any `atan2`, which makes the
+      singularity guard structural rather than incidental), both non-finite
+      arms, and `subtract`'s `len < 3 || !p.is_finite()` refusal. One
+      tightening, in the strict direction: a ring of fewer than three corners
+      used to answer `Outside` — the permissive reply — for every point in
+      the plane through `extrude`'s copy, and now refuses. The four names
+      stay as one-line seams, each carrying the adaptation its own call site
+      wants (the document default for a volume query with no tolerance
+      plumbing; the `Option<bool>` shape `shell_contains_point`'s callers
+      read, via one `Containment::inside`; the name `section.rs` imports from
+      `subtract`), which is also what keeps six briefs' citation anchors
+      resolving — TOOL-375 is on the board for the alternative. `contain.rs`
+      is a new module rather than an addition to `intersect.rs` because
+      containment is a third question under a third convention, and because
+      `intersect.rs` was under a live claim with two more rows naming it. New
+      pins (9): the band is the **caller's** `join` rather than a constant,
+      the degenerate ring refuses instead of answering outside, a refusal
+      maps to `None` and never `Some(false)`, plus winding independence, the
+      reflex corner, band width and symmetry, non-finite point, non-finite
+      corner, and a site-scale far point. Suite: 2220 tests pass, 2 ignored;
+      all eight `done` legs green.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

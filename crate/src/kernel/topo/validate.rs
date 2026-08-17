@@ -150,6 +150,7 @@ use super::carrier::Surface;
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::{FaceRole, FaceSet, NameRole};
 use super::topology::Topology;
+use crate::kernel::geom::contain::ring_contains;
 use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
 use crate::kernel::geom::Line2;
 use crate::kernel::geotrait::{ParametricCurve, ParametricSurface, SearchNearestParameter};
@@ -2144,27 +2145,17 @@ fn tangent_frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
 /// count needs at a vertex exactly level with `p` — and the band above already
 /// keeps every term well away from the `atan2` singularity.
 ///
-/// The band itself is measured by
-/// [`segment_distance`](crate::kernel::geom::intersect::segment_distance), which
-/// this module carried a private copy of until `0.4k` had to import the module
-/// it lives in anyway. Two identical bodies, one of which nothing would have
-/// updated.
+/// The sum, the band and every guard around them live in
+/// [`geom::contain::ring_contains`](crate::kernel::geom::contain::ring_contains)
+/// since `TOOL-322`, which merged this module's copy with three others. This
+/// function is what stays behind: the validator's **name** for that predicate
+/// and the conversion to the `Option<bool>` shape [`shell_contains_point`] and
+/// its callers read, where the refusal is `None` and never `Some(false)`. The
+/// same move `0.4k` made with the band's own
+/// [`segment_distance`](crate::kernel::geom::intersect::segment_distance) — two
+/// identical bodies, one of which nothing would have updated.
 fn polygon_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
-    if ring.len() < 3 || !p.is_finite() {
-        return None;
-    }
-    let mut turned = 0.0;
-    for (index, &from) in ring.iter().enumerate() {
-        let to = ring[(index + 1) % ring.len()];
-        if segment_distance(from, to, p) <= tol.join() {
-            return None;
-        }
-        let (a, b) = (from - p, to - p);
-        turned += a.perp_dot(b).atan2(a.dot(b));
-    }
-    turned
-        .is_finite()
-        .then_some(turned.abs() > std::f64::consts::PI)
+    ring_contains(ring, p, tol).inside()
 }
 
 /// A face's outer loop runs anticlockwise about its **surface's** normal and

@@ -10,20 +10,23 @@
 //! | [`arc`] | [`Arc`], circular, angle-parameterised, exact |
 //! | [`plane`] | [`Plane`], the only surface Phase 0 needs |
 //! | [`intersect`] | Do two in-plane curves cross, and how far apart are they? |
+//! | `contain` | Where does a point sit relative to a bounded 2D ring? (`pub(crate)`) |
 //! | [`ray`] | Where a ray meets a surface, in 3D |
 //!
-//! [`intersect`] and [`ray`] are the two modules here that are not a *type*:
-//! each is the shared home for a predicate the layers above want — `0.2b` moved
-//! the first out of `kernel/ops/extrude.rs`, `0.2c` the second out of
-//! `gumball.rs` and `command/acquire.rs` — and they are here because
+//! [`intersect`], `contain` and [`ray`] are the three modules here that are not
+//! a *type*: each is the shared home for a predicate the layers above want —
+//! `0.2b` moved the first out of `kernel/ops/extrude.rs`, `0.2c` the second out
+//! of `gumball.rs` and `command/acquire.rs`, `TOOL-322` the third out of four
+//! private copies in `kernel/topo` and `kernel/ops` — and they are here because
 //! `kernel/geom` sits below every one of those callers. They are separate
 //! because they answer different questions under different conventions:
 //! [`intersect`] is 2D, three-valued and about two bounded curves in one plane,
-//! [`ray`] is 3D, two-valued and about a half-line meeting a surface. Neither
-//! re-exports anything into this module, deliberately — a caller writes
-//! `geom::intersect::segments_cross` or `geom::ray::ray_plane`, which says where
-//! the one copy of that tolerance band lives, and the names below stay the
-//! geometry types they have always been.
+//! `contain` is 2D, three-valued and about a point against a closed ring,
+//! [`ray`] is 3D, two-valued and about a half-line meeting a surface. None of
+//! them re-exports anything into this module, deliberately — a caller writes
+//! `geom::intersect::segments_cross`, `geom::contain::ring_contains` or
+//! `geom::ray::ray_plane`, which says where the one copy of that tolerance band
+//! lives, and the names below stay the geometry types they have always been.
 //!
 //! Three conventions hold across all three types, so they are stated once here:
 //!
@@ -46,6 +49,7 @@
 //!    `NaN` coordinate. Following `tol.rs`, where a zero vector has no direction.
 
 pub mod arc;
+pub(crate) mod contain;
 pub mod coord;
 pub mod intersect;
 pub mod line;

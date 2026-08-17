@@ -128,6 +128,7 @@
 //! guaranteed-distinct name for a refusal in exactly the nested case Phase 6
 //! exists to serve.
 
+use crate::kernel::geom::contain;
 use crate::kernel::geom::intersect::{
     edges_cross, segment_distance, segments_cross, side_distance, Crossing, FlatEdge,
 };
@@ -143,6 +144,18 @@ use crate::kernel::topo::Topology;
 use glam::{DVec2, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+/// The three-valued containment answer, re-exported at the name `section`
+/// already imports it under (`super::subtract::Containment`, beside [`frame`],
+/// [`Body`] and [`ring_contains`]).
+///
+/// The type moved to [`geom::contain`](crate::kernel::geom::contain) with the
+/// predicate that returns it (`TOOL-322`): this module and `extrude` had one
+/// enum each, identical field for field, so the two could have drifted the way
+/// their four predicates did. Re-exported rather than re-imported at the caller
+/// because the answer and the predicate travel together — a reader of
+/// [`Body::covers`] should not have to know which crate module minted the enum.
+pub(crate) use crate::kernel::geom::contain::Containment;
 
 /// Why a subtraction cannot be performed.
 ///
@@ -744,25 +757,6 @@ impl Body {
         }
         Containment::Inside
     }
-}
-
-/// Where a point sits relative to a ring or a face.
-///
-/// Three-valued for `extrude`'s reason, restated because it is the whole of
-/// this module's fail-closed posture: a point within `join` of a boundary has no
-/// answer, and a two-valued predicate would have to invent one — in the
-/// permissive direction.
-///
-/// `pub(crate)` with `ring_contains`, which returns it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Containment {
-    Inside,
-    Outside,
-    /// Within `join` of the boundary, so neither.
-    Indeterminate {
-        /// Distance to the boundary, or `NaN` if the arithmetic failed.
-        distance: f64,
-    },
 }
 
 /// A point where one edge of the tool crosses one face of the host.
@@ -2091,34 +2085,19 @@ pub(crate) fn flatten(ring: &[DVec3], flat: impl Fn(DVec3) -> DVec2) -> Vec<DVec
     ring.iter().map(|&p| flat(p)).collect()
 }
 
-/// Where `p` sits relative to the 2D ring, by the signed angle sum — the same
-/// predicate `extrude` uses, with the same band check first so that no `atan2`
-/// term is evaluated near its singularity.
+/// Where `p` sits relative to the 2D ring: this module's name for the one shared
+/// signed-angle-sum predicate,
+/// [`geom::contain::ring_contains`](crate::kernel::geom::contain::ring_contains),
+/// which `TOOL-322` merged this copy into. The band, the two-pass order that
+/// keeps every `atan2` term clear of its singularity, and the degenerate-ring
+/// guard this copy contributed to the merge all live there.
 ///
-/// `pub(crate)` for `section`, whose grazing check is exactly the band check.
+/// `pub(crate)` for `section`, whose grazing check is exactly the band check —
+/// and it imports this name, beside [`frame`] and [`Body`], rather than reaching
+/// into `geom` itself, because what `section` wants is *the predicate this
+/// module's [`Body::covers`] uses*, not a second opinion about a ring.
 pub(crate) fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
-    if ring.len() < 3 || !p.is_finite() {
-        return Containment::Indeterminate { distance: f64::NAN };
-    }
-    for (index, &from) in ring.iter().enumerate() {
-        let distance = segment_distance(from, ring[(index + 1) % ring.len()], p);
-        if !distance.is_finite() || distance <= tol.join() {
-            return Containment::Indeterminate { distance };
-        }
-    }
-    let mut turned = 0.0;
-    for (index, &from) in ring.iter().enumerate() {
-        let (a, b) = (from - p, ring[(index + 1) % ring.len()] - p);
-        turned += a.perp_dot(b).atan2(a.dot(b));
-    }
-    if !turned.is_finite() {
-        return Containment::Indeterminate { distance: f64::NAN };
-    }
-    if turned.abs() > std::f64::consts::PI {
-        Containment::Inside
-    } else {
-        Containment::Outside
-    }
+    contain::ring_contains(ring, p, tol)
 }
 
 /// No face of one solid may lie in the plane of an overlapping face of the

@@ -62,7 +62,8 @@
 //!
 //! [`Solid`]: crate::kernel::topo::Solid
 
-use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
+use crate::kernel::geom::contain::{ring_contains, Containment};
+use crate::kernel::geom::intersect::{edges_cross, Crossing, FlatEdge};
 use crate::kernel::geom::{Line2, Line3, Plane};
 use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::carrier::{Curve, Surface};
@@ -937,26 +938,6 @@ fn check_coincident_corners(rings: &[Ring], tol: &Tolerance) -> Result<(), Extru
     Ok(())
 }
 
-/// Where a point sits relative to a ring.
-///
-/// Three-valued, not `bool`: the whole point of the check below is that a point
-/// within `join` of the ring has no answer, and a two-valued predicate would
-/// have to invent one. Same contract as
-/// [`shell_contains_point`](crate::kernel::topo::validate::shell_contains_point)
-/// and its planar sibling in `validate.rs`, which return `Option<bool>` for the
-/// same reason; this carries the measured distance as well, because
-/// [`ExtrudeError`] has to tell the user *how close*.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Containment {
-    Inside,
-    Outside,
-    /// Within `join` of the ring, so neither.
-    Indeterminate {
-        /// Distance to the ring, or `NaN` if the arithmetic failed.
-        distance: f64,
-    },
-}
-
 /// Every ring's corners in one orthonormal 2D frame taken from the profile
 /// itself.
 ///
@@ -1092,37 +1073,23 @@ fn check_hole_containment(
     Ok(())
 }
 
-/// Where `p` sits relative to the 2D ring, by the **signed angle sum**.
+/// Where `p` sits relative to the 2D ring: the profile check's name for the one
+/// shared signed-angle-sum predicate,
+/// [`geom::contain::ring_contains`](crate::kernel::geom::contain::ring_contains).
 ///
-/// The turn accumulated walking the ring as seen from `p` is `±2π` when `p` is
-/// enclosed and `0` when it is not, whatever the ring's winding and whether or
-/// not it is convex — so the test is `|turn| > π`, comfortably clear of both.
-/// The band check runs first and returns early, which is what keeps every
-/// `atan2` term away from its singularity at `p` on the ring.
+/// The sum, the `join` band that must run before any `atan2`, and the three
+/// guards around them were this module's until `TOOL-322` merged four private
+/// copies into that one body — the same move `0.2b` made with the crossing
+/// predicates this file used to own. Nothing about the contract changed except
+/// its strictness: a ring of fewer than three corners now refuses instead of
+/// answering [`Containment::Outside`], the reply that would let a degenerate
+/// hole ring past [`check_hole_containment`].
+///
+/// [`Containment`] carries the measured distance because [`ExtrudeError`] has to
+/// tell the user *how close*, which is why this call site reads the three-valued
+/// enum rather than `Option<bool>`.
 fn ring_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
-    for (index, &from) in ring.iter().enumerate() {
-        let distance = segment_distance(from, ring[(index + 1) % ring.len()], p);
-        if !distance.is_finite() || distance <= tol.join() {
-            return Containment::Indeterminate { distance };
-        }
-    }
-    let mut turned = 0.0;
-    for (index, &from) in ring.iter().enumerate() {
-        let (a, b) = (from - p, ring[(index + 1) % ring.len()] - p);
-        turned += a.perp_dot(b).atan2(a.dot(b));
-    }
-    if !turned.is_finite() {
-        // Unreachable: every term is finite once the band check above has
-        // passed. Kept because `NaN > PI` is false, which would report an
-        // escaped hole as safely outside — the failure this whole function
-        // exists to prevent.
-        return Containment::Indeterminate { distance: f64::NAN };
-    }
-    if turned.abs() > std::f64::consts::PI {
-        Containment::Inside
-    } else {
-        Containment::Outside
-    }
+    ring_contains(ring, p, tol)
 }
 
 /// No two profile edges may cross.
