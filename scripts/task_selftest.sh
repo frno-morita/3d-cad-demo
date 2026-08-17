@@ -1615,6 +1615,7 @@ expect_out "5  \`done\` refused red in NOBODY'S files" "usage documents exit 5 (
 expect_out "scripts/task.sh done <id> --wait [secs]" "usage lists the wait flag"
 expect_out "scripts/task.sh start <id> <who>" "usage lists the fused start (TOOL-76)"
 expect_out "scripts/task.sh finish <id> [who] -m" "usage lists the fused finish (TOOL-76)"
+expect_out "scripts/task.sh test-total <logfile>" "usage lists test-total (TOOL-385)"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
 expect_no_out "set -euo pipefail" "usage does not bleed source lines"
 
@@ -1712,6 +1713,44 @@ expect_out "C " "mine lists the second claim"
 run mine nobody-by-that-name
 expect_status 0 "mine for an owner with nothing"
 expect_out "no active claims" "mine filters by owner"
+
+# test-total (TOOL-385): the ONE parser, reachable mid-session. The fixture is
+# a hand-written cargo log with several binaries and a label mix (lib, one
+# integration binary, doc) -- the shape a short `tail` mangles and the awk
+# one-liner summed the wrong column of (2211 vs the real 2041, measured).
+TTLOG="$SANDBOX/cargo-fixture.log"
+cat > "$TTLOG" <<'EOF'
+     Running unittests src/lib.rs (target/debug/deps/aurora_kernel-abc123)
+
+running 100 tests
+test result: ok. 98 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.23s
+
+     Running tests/gate.rs (target/debug/deps/gate-def456)
+
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests aurora-kernel
+
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+EOF
+run test-total "$TTLOG"
+expect_status 0 "test-total on a fixture log"
+expect_out "113 tests pass, 2 ignored (98 lib, 10 gate, 5 doc)" \
+  "the exact TOTAL sentence over several binaries and a label mix"
+
+: > "$TTLOG"
+run test-total "$TTLOG"
+expect_status 0 "a log with no 'test result:' line is not an error"
+expect_no_out "0 test" "but prints NOTHING -- it must not answer '0' for a log that never ran tests"
+
+run test-total "$SANDBOX/no-such.log"
+expect_status 2 "a missing logfile is a usage-class error"
+
+run test-total
+expect_status 2 "test-total with no logfile"
+expect_out "usage: task.sh test-total <logfile>" "and says what it wanted"
 
 run release C
 expect_status 0 "release a held claim"

@@ -426,7 +426,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm dev` | Build WASM (dev) + Vite dev server |
 | `pnpm build` | Build WASM (release) + production build |
 | `pnpm test:core` | `cargo test` — the primary test suite |
-| `pnpm test:core:quiet` | The same suite, per-binary totals only — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full |
+| `pnpm test:core:quiet` | The same suite, per-binary totals only, plus one final `TOTAL: <n> tests pass, …` line (TOOL-385 — the one aggregated number; grep for `^TOTAL:` instead of re-running or hand-summing the per-binary lines) — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full |
 | `pnpm check:core` | All four Rust legs `done` runs, quiet: tests + host `clippy -D warnings` + `fmt --check` + the wasm32 clippy the host legs never read. **Run this before `done` — and any time you touch Rust** — a green `test:core:quiet` proves nothing about the clippy/fmt legs (TOOL-190's break escaped to the next session's `done`, 2026-08-14). Needs the wasm32 target installed; without it the fourth leg fails on any machine — that is `done`'s own hard refusal, not the alias being wrong |
 | `pnpm typecheck` | `svelte-check` |
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |

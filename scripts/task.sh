@@ -225,6 +225,9 @@ Usage:
   scripts/task.sh stats --backfill|--report # regenerate/summarize .aurora/stats.d/
   scripts/task.sh report                    # attention/wall report over stats.d (TOOL-163)
   scripts/task.sh show <id>                 # deps, files, title, state
+  scripts/task.sh test-total <logfile>      # the ONE parser's total for a saved
+                                            # cargo test log (TOOL-385; done's
+                                            # own sentence, reachable mid-session)
   scripts/task.sh mine [who]                # claims held + today's sessions (D74)
   scripts/task.sh claims                    # every live claim on the board
   scripts/task.sh events [done|land]        # gate/land telemetry rows + summary (D77)
@@ -6649,6 +6652,25 @@ cmd_show() {
   return 0
 }
 
+# The ONE parser, made reachable mid-session (TOOL-385). `done` already reads
+# test_totals off its own $log; until this subcommand existed an agent that
+# hand-ran the suite had no way to ask for the same total and re-derived it,
+# badly -- measured: an awk summed $4 and printed 2211 where the true total
+# was 2041, because `test result:` line shapes differ across binaries.
+# Read-only by construction: it never writes, never touches board state.
+cmd_test_total() {
+  local log="${1:-}"
+  [[ -n "$log" ]] || { echo "usage: task.sh test-total <logfile>" >&2; exit 2; }
+  if [[ ! -f "$log" ]]; then
+    echo "error: $log: no such file" >&2
+    exit 2
+  fi
+  # test_totals exits 0 with NO output when the log holds no 'test result:'
+  # line; the subcommand prints nothing then either -- it must not answer "0"
+  # for a log that never ran tests (the brief's own refusal).
+  test_totals "$log"
+}
+
 # Filters on the STEM, prints the SESSION (D33). An agent that died and came back
 # under a fresh session id is the case this exists for: it must still be able to
 # find -- and then `release` or `done` -- the claim its previous session made.
@@ -8723,6 +8745,7 @@ case "${1:-status}" in
   # live claim on the selftest chapter (it tests agent_stats.sh, not this).
   report)  shift; exec "$ROOT/scripts/agent_report.sh" "$@" ;;
   show)    shift; cmd_show "$@" ;;
+  test-total) shift; cmd_test_total "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   claims)  shift; cmd_claims "$@" ;;
   events)  shift; cmd_events "$@" ;;

@@ -12,7 +12,7 @@
     "preview": "vite preview",
     "verify:supply-chain": "./scripts/check_supply_chain.sh",
     "test:core": "cargo test --manifest-path Cargo.toml --workspace",
-    "test:core:quiet": "cargo test -q --manifest-path Cargo.toml --workspace",
+    "test:core:quiet": "tmp=$(mktemp \"${TMPDIR:-/tmp}/aurora-test.XXXXXX\") && (cargo test -q --manifest-path Cargo.toml --workspace 2>&1; echo $? >\"$tmp.rc\") | tee \"$tmp\"; st=$(cat \"$tmp.rc\"); t=$(./scripts/task.sh test-total \"$tmp\"); rm -f \"$tmp\" \"$tmp.rc\"; if [ -n \"$t\" ]; then echo \"TOTAL: $t\"; fi; exit \"$st\"",
     "check:core": "cargo test -q --manifest-path Cargo.toml --workspace && cargo clippy -q --manifest-path Cargo.toml --workspace --all-targets -- -D warnings && cargo fmt --manifest-path Cargo.toml --all --check && cargo clippy -q --manifest-path Cargo.toml --workspace --target wasm32-unknown-unknown -- -D warnings",
     "perf:core": "cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-heightfield && cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-solid && cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-codec",
     "perf:core:check": "cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-baseline -- --check",

@@ -1,4 +1,4 @@
-### TOOL-385 -- Make the aggregated cargo test total reachable mid-session: expose task.sh's test_totals as a read-only subcommand and have pnpm test:core:quiet append its one TOTAL line, so agents stop re-running the suite and mis-grepping per-binary output (measured: 13 'test result:' lines, a short tail cuts them, one awk summed the wrong column to 2211 vs real 2041)
+### TOOL-385 -- Make the aggregated cargo test total reachable mid-session: expose task.sh's test_totals as a read-only subcommand and have pnpm test:core:quiet append its one TOTAL line, so agents stop re-running the suite and mis-grepping per-binary output (measured: 13 'test result:' lines, a short tail cuts them, one awk summed the wrong column to 2211 vs real 2041) ... done 2026-08-17
 
 Filed by zephyr.20260817-082328-ad4 on 2026-08-17 via `task.sh file` (TOOL-98).
 Raised at the user's direction: "every agent has troubles running pnpm
