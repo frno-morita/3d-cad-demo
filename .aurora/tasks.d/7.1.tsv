@@ -1,1 +1,1 @@
-7.1	9	7.0,5.2,F1b	crate/src/model/document.rs	The door 7.0 could not open: nothing can put a Provenance::Derived element INTO a Document, so model::regen is unreachable from any command -- add_derived_element plus a Document-level regenerate
+7.1	7.0,5.2,F1b	crate/src/model/document.rs	The door 7.0 could not open: nothing can put a Provenance::Derived element INTO a Document, so model::regen is unreachable from any command -- add_derived_element plus a Document-level regenerate

@@ -1,1 +1,1 @@
-TOOL-108	9	6.1	crate/src/kernel/topo/id.rs,crate/src/kernel/ops/subtract.rs,crate/src/persist/topo.rs	FaceRole has no boolean variant, so subtract borrows Sweep ordinals for cut faces (D84): add the variant id.rs already reserves by name and migrate Cut::cut_roles onto it
+TOOL-108	6.1	crate/src/kernel/topo/id.rs,crate/src/kernel/ops/subtract.rs,crate/src/persist/topo.rs	FaceRole has no boolean variant, so subtract borrows Sweep ordinals for cut faces (D84): add the variant id.rs already reserves by name and migrate Cut::cut_roles onto it

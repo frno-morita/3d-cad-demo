@@ -1,1 +1,1 @@
-4.6	9	4.5,2.9,TOOL-45,3.11	crate/src/command/tools,crate/src/wasm_api/commands.rs	Move and Copy as typed commands against 3.2's tool contract -- base point, second point or typed distance, sharing 4.5's clone step: the registry holds no transform verb at all -- brief in PLAN.md
+4.6	4.5,2.9,TOOL-45,3.11	crate/src/command/tools,crate/src/wasm_api/commands.rs	Move and Copy as typed commands against 3.2's tool contract -- base point, second point or typed distance, sharing 4.5's clone step: the registry holds no transform verb at all -- brief in PLAN.md

@@ -1,1 +1,1 @@
-TOOL-102	9	TOOL-98	scripts/task.sh,scripts/task_selftest.sh	Cache the selftest and shellcheck legs on a content hash of the scripts they read: done re-runs and land regates re-pay 129s for an unchanged input -- 149s median regate on script-owning rows
+TOOL-102	TOOL-98	scripts/task.sh,scripts/task_selftest.sh	Cache the selftest and shellcheck legs on a content hash of the scripts they read: done re-runs and land regates re-pay 129s for an unchanged input -- 149s median regate on script-owning rows

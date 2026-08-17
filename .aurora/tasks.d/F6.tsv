@@ -1,1 +1,1 @@
-F6	7	F5	crate/src/persist	IFC4 RV export, the flagship (P7): SPF writer, Project/Site/Building/Storey from Levels, IfcPolygonalFaceSet in f64, psets, IfcMapConversion, GlobalIds stable from the doc UUID, volumes match the kernel (PERSISTENCE.md §6.3) — brief in PLAN.md
+F6	F5	crate/src/persist	IFC4 RV export, the flagship (P7): SPF writer, Project/Site/Building/Storey from Levels, IfcPolygonalFaceSet in f64, psets, IfcMapConversion, GlobalIds stable from the doc UUID, volumes match the kernel (PERSISTENCE.md §6.3) — brief in PLAN.md

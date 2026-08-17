@@ -1,1 +1,1 @@
-5.5	9	5.1,TOOL-106	crate/src/command/tools/cplane.rs	The verb that CREATES a stored named frame: TOOL-106 built the map and the codec, and nothing in the UI can put a frame into it -- CPlane Save Name=, over the tool that already resolves Named
+5.5	5.1,TOOL-106	crate/src/command/tools/cplane.rs	The verb that CREATES a stored named frame: TOOL-106 built the map and the codec, and nothing in the UI can put a frame into it -- CPlane Save Name=, over the tool that already resolves Named

@@ -1,1 +1,1 @@
-TOOL-45	8	3.5,0.8c	crate/src/kernel/tess.rs,crate/src/command/tools/circle.rs	D47's chord bound is written twice -- tess.rs segment_count is private and takes a Curve, so circle.rs restates the formula and the two can drift; give it one public entry point (brief in PLAN.md)
+TOOL-45	3.5,0.8c	crate/src/kernel/tess.rs,crate/src/command/tools/circle.rs	D47's chord bound is written twice -- tess.rs segment_count is private and takes a Curve, so circle.rs restates the formula and the two can drift; give it one public entry point (brief in PLAN.md)

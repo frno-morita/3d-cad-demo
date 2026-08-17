@@ -1,1 +1,1 @@
-4.10	9	4.6,4.7	crate/src/wasm_api/gumball.rs	Alt-drag copy calls the one clone step: gumball.rs#App::apply_copy re-states 4.6 pure copy_element (class/level/placement/name policy) where D40 compiles no test -- delegate to it -- brief in PLAN.d
+4.10	4.6,4.7	crate/src/wasm_api/gumball.rs	Alt-drag copy calls the one clone step: gumball.rs#App::apply_copy re-states 4.6 pure copy_element (class/level/placement/name policy) where D40 compiles no test -- delegate to it -- brief in PLAN.d

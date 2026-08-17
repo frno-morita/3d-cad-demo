@@ -1,1 +1,1 @@
-0.5c	4	0.5b	crate/src/kernel/tess.rs	Refine curved edges in tessellation: tess.rs refuses them as TessError::CurvedEdge, so an arc-sided face cannot render at all -- needs the RENDER chord budget decided first (not Tolerance::linear: 1e-7 m puts ~1700 segments on a 1 m quarter-arc)
+0.5c	0.5b	crate/src/kernel/tess.rs	Refine curved edges in tessellation: tess.rs refuses them as TessError::CurvedEdge, so an arc-sided face cannot render at all -- needs the RENDER chord budget decided first (not Tolerance::linear: 1e-7 m puts ~1700 segments on a 1 m quarter-arc)

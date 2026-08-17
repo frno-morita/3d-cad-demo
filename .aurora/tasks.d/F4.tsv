@@ -1,1 +1,1 @@
-F4	7	F1	crate/src/persist	Mesh exporters, pure: glTF .glb, OBJ, STL from tessellation at an export origin — model space, RenderOrigin never leaks; volume preservation pinned by tests (PERSISTENCE.md §6.1). Boundary/menu hooks are NOT here — brief in PLAN.md
+F4	F1	crate/src/persist	Mesh exporters, pure: glTF .glb, OBJ, STL from tessellation at an export origin — model space, RenderOrigin never leaks; volume preservation pinned by tests (PERSISTENCE.md §6.1). Boundary/menu hooks are NOT here — brief in PLAN.md

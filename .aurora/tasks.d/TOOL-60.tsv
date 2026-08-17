@@ -1,1 +1,1 @@
-TOOL-60	8	TOOL-55	scripts/task.sh,scripts/task_selftest.sh	done stops gating on the LIVE queue (the selftest asserts the real files; CI owns that gate) and lint's landed filter counts prose as filings -- row-anchor it (promotes IDEA-178, IDEA-180); brief in PLAN.md
+TOOL-60	TOOL-55	scripts/task.sh,scripts/task_selftest.sh	done stops gating on the LIVE queue (the selftest asserts the real files; CI owns that gate) and lint's landed filter counts prose as filings -- row-anchor it (promotes IDEA-178, IDEA-180); brief in PLAN.md

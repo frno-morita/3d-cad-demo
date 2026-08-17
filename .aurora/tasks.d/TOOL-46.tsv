@@ -1,1 +1,1 @@
-TOOL-46	6	-	AGENTS.md	Put D35's never-crate-wide-fmt rule where an agent reads BEFORE formatting -- AGENTS.md Commands; violated twice (0.4d dodged it, 2026-08-08 hit it with three claims' files dirty); brief in PLAN.md
+TOOL-46	-	AGENTS.md	Put D35's never-crate-wide-fmt rule where an agent reads BEFORE formatting -- AGENTS.md Commands; violated twice (0.4d dodged it, 2026-08-08 hit it with three claims' files dirty); brief in PLAN.md

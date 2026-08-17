@@ -1,1 +1,1 @@
-1.4	9	3.4,F2,3.7	src/lib/components/Toolbar.svelte,src/lib/aurora/state.svelte.ts	The wireframe view mode reaches the UI: 0.8b shipped setWireframe/isWireframe on the wasm API and nothing in src/ calls either, so a shipped mode is reachable only from the console (brief in PLAN.md)
+1.4	3.4,F2,3.7	src/lib/components/Toolbar.svelte,src/lib/aurora/state.svelte.ts	The wireframe view mode reaches the UI: 0.8b shipped setWireframe/isWireframe on the wasm API and nothing in src/ calls either, so a shipped mode is reachable only from the console (brief in PLAN.md)

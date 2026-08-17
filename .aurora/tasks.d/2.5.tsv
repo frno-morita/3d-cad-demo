@@ -1,1 +1,1 @@
-2.5	9	F4c	crate/src/wasm_api.rs	Register Delete/Hide/Show/SelAll/SelNone plus typed Undo/Redo: 2.3's set_visible has no producer outside tests and the only removal the UI offers is the non-undoable Clear-everything button -- brief in PLAN.md
+2.5	F4c	crate/src/wasm_api.rs	Register Delete/Hide/Show/SelAll/SelNone plus typed Undo/Redo: 2.3's set_visible has no producer outside tests and the only removal the UI offers is the non-undoable Clear-everything button -- brief in PLAN.md

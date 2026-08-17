@@ -1,1 +1,1 @@
-F1d	9	7.2	crate/src/persist/file.rs,crate/src/persist/tests.rs	The feature-counter cross-check reads the topology only: a recipe's FeatureId is never compared against HEAD.next_feature, so a file whose derived element names a spent feature regenerates duplicate names -- brief in PLAN.d
+F1d	7.2	crate/src/persist/file.rs,crate/src/persist/tests.rs	The feature-counter cross-check reads the topology only: a recipe's FeatureId is never compared against HEAD.next_feature, so a file whose derived element names a spent feature regenerates duplicate names -- brief in PLAN.d

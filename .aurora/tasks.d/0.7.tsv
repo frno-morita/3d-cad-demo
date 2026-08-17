@@ -1,1 +1,1 @@
-0.7	1	SETUP-1	crate/src/camera.rs,crate/src/uniforms.rs,crate/src/wasm_api.rs,crate/src/scene.rs,crate/src/renderer.rs	f64 camera + Ray/ray_from_ndc/world_to_ndc/pixels_per_metre_at. Owns every f32 call site incl. wasm-gated ones
+0.7	SETUP-1	crate/src/camera.rs,crate/src/uniforms.rs,crate/src/wasm_api.rs,crate/src/scene.rs,crate/src/renderer.rs	f64 camera + Ray/ray_from_ndc/world_to_ndc/pixels_per_metre_at. Owns every f32 call site incl. wasm-gated ones

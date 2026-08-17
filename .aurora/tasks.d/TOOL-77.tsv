@@ -1,1 +1,1 @@
-TOOL-77	9	TOOL-76	scripts/agent_stats.sh,scripts/task_selftest.sh	stats --backfill --update attributes the 168/177 rows carrying task '-' by joining .aurora/done markers (owner + finished timestamps) against session windows; unresolvable stays '-'
+TOOL-77	TOOL-76	scripts/agent_stats.sh,scripts/task_selftest.sh	stats --backfill --update attributes the 168/177 rows carrying task '-' by joining .aurora/done markers (owner + finished timestamps) against session windows; unresolvable stays '-'

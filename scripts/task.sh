@@ -121,7 +121,8 @@ Task graph:  .aurora/tasks.d/<id>.tsv   (ONE row per file -- ids, deps, file
 Idea queue:  .aurora/ideas.d/IDEA-<n>.tsv   (same shape, D69)
 Board order: DERIVED (D70): pins first (.aurora/pins, the user's override),
              then not-done rows by how much each unblocks (transitive
-             not-done dependents desc, wave asc, id natural asc), done last.
+             not-done dependents desc, derived wave asc, id natural asc),
+             done last. Waves are DERIVED, never stored (TOOL-340).
 Waivers:     .aurora/waivers   (`# lint-waive:` lines, same syntax as ever)
 Claims:      refs/aurora/claims/<id> on the `board` remote (D73) -- a ref
              create is atomic exactly as mkdir was, and stays atomic across
@@ -309,7 +310,7 @@ idea_fragments_sorted() {
   return 0
 }
 
-# Emit "id<TAB>wave<TAB>deps<TAB>files<TAB>title" for every real row, in the
+# Emit "id<TAB>deps<TAB>files<TAB>title" for every real row, in the
 # DERIVED board order (D70) -- see ordered_rows below. Cached per process:
 # `status` asks for the board once per row indirectly (state_of -> unmet_deps
 # -> deps_of), and the ordering pass reads every fragment plus the done
@@ -437,7 +438,7 @@ die_unknown_task() { # die_unknown_task <id>
 #
 #   pinned not-done rows        (.aurora/pins, the USER's override, its order)
 #   -> not-done rows            by transitive NOT-done dependents, most first
-#      ties by wave             (dependency depth, lower first)
+#      ties by derived wave      (dependency depth, lower first)
 #      ties by id               (natural order, so 1.7 sorts before 1.11)
 #   -> done rows                id order, at the bottom
 #
@@ -486,7 +487,7 @@ ordered_rows() {
     took == 1 { next }   # one row per fragment; extras are lint findings
     {
       took = 1
-      nid++; ids[nid] = $1; wave[$1] = $2; deps[$1] = $3; line[$1] = $0
+      nid++; ids[nid] = $1; deps[$1] = $2; line[$1] = $0
     }
     END {
       for (i = 1; i <= nid; i++) {
@@ -497,10 +498,45 @@ ordered_rows() {
         for (j = 1; j <= n; j++) {
           dep = d[j]
           gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
-          if (dep == "" || dep == "-" || (dep in done) || !(dep in wave)) continue
+          if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
           # `""` for field()s old reason: strnum operands compare numerically.
           if (dep "" == id "") continue
           reach[id, dep] = 1
+        }
+      }
+      # The wave is the depth of the row THROUGH DONE HISTORY: max(dep wave)+1
+      # over the whole graph, done rows included (TOOL-340). The sort walks
+      # the not-done subgraph only, so a not-done row sorts at its depth among
+      # LIVE rows -- 1 + the depth of its deepest not-done dependency, exactly
+      # the semantics the deleted stored column was filed against. A DAG of n
+      # rows converges in at most n relaxation passes (each settles one more
+      # depth band); a pass beyond that means a cycle, which lint owns -- the
+      # walk stops there with the cycle rows shallow rather than hang the
+      # board. (No apostrophes in these comments: the program is a
+      # single-quoted shell string.)
+      nnotdone = 0
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) continue
+        dwv[id] = 0
+        nnotdone++
+      }
+      changed = 1; passes = 0
+      while (changed && passes < nnotdone) {
+        passes++
+        changed = 0
+        for (i = 1; i <= nid; i++) {
+          id = ids[i]
+          if (id in done) continue
+          if (deps[id] == "-" || deps[id] == "") continue
+          n = split(deps[id], d, ",")
+          for (j = 1; j <= n; j++) {
+            dep = d[j]
+            gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+            if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
+            if (dep "" == id "") continue
+            if (dwv[dep] + 1 > dwv[id]) { dwv[id] = dwv[dep] + 1; changed = 1 }
+          }
         }
       }
       for (k = 1; k <= nid; k++) {
@@ -524,7 +560,7 @@ ordered_rows() {
           if ((o in done) || o "" == id "") continue
           if ((o, id) in reach) cnt++
         }
-        printf "2~%05d~%05d~%s\t%s\n", 99999 - cnt, wave[id] + 0, natkey(id), line[id]
+        printf "2~%05d~%05d~%s\t%s\n", 99999 - cnt, dwv[id] + 0, natkey(id), line[id]
       }
     }
   ' "${files[@]}" | LC_ALL=C sort -t'	' -k1,1 | cut -f2-
@@ -576,29 +612,22 @@ shared_files() { # shared_files <csv-a> <csv-b>
   return 0
 }
 
-deps_of()  { field "$1" 3; }
-files_of() { field "$1" 4; }
-title_of() { field "$1" 5; }
-wave_of()  { field "$1" 2; }
+deps_of()  { field "$1" 2; }
+files_of() { field "$1" 3; }
+title_of() { field "$1" 4; }
 
-# The stored wave column, recomputed as max(dep stored waves)+1 over the whole
-# graph (roots 0), for DISPLAY (TOOL-329). The column is a cache of exactly
-# this pure function of the graph, written at filing and never invalidated:
-# TOOL-287 filed at 36 while its own dep chain already derived 38, and the
-# drifted numeral later read as "blocked at wave 36" steered an evaluation
-# into proposing a user pin against a premise that was false (its true depth
-# is 33 -- five numerals of drift in one chain; the whole class dies in
-# TOOL-340, which deletes the column and derives on read).
+# A row's wave is its DEPENDENCY DEPTH -- max(dep wave)+1 over the whole graph
+# (roots 0) -- computed on read. There is no stored column (TOOL-340 deleted
+# it): the numeral was a cache of exactly this pure function of the graph,
+# written at filing and never invalidated. TOOL-287 filed at 36 while its own
+# dep chain already derived 38, and the drifted numeral later read as "blocked
+# at wave 36" steered an evaluation into proposing a user pin against a
+# premise that was false; TOOL-300's sweep re-trued the column at a cost of
+# 46 rows and 13 passes. Derived, the class cannot exist.
 #
-# Recomputed on read here, never written back -- hand-editing a row's wave is
-# TOOL-300's banned class, and this function exists so no session ever has to.
-# `status` prints BOTH numerals when they differ ("36 -> 38"), so staleness is
-# visible until TOOL-340 removes the stored half; `next` prints the derived
-# numeral alone, which is the number its reader claims against.
-#
-# Done rows take part (their stored waves are history, and the drift IS done
-# rows' waves being read as premises). Cycles bottom out at depth 0: lint owns
-# reporting the cycle; display must not loop on one.
+# Done rows take part (a not-done row's depth runs through its done
+# ancestors; the depth IS history taken seriously). Cycles bottom out at
+# depth 0: lint owns reporting the cycle; display must not loop on one.
 #
 # The whole graph is derived in ONE awk pass, cached per process -- a bash
 # recursion would memoize inside $( ) subshells whose writes never reach the
@@ -627,7 +656,7 @@ derived_waves() {
       {
         took = 1
         id = $1; nid++; ids[nid] = id
-        deps[id] = $3
+        deps[id] = $2
         nd[id] = 0
         dw[id] = 0
       }
@@ -685,7 +714,7 @@ derived_waves() {
 
 # The table, loaded once into one shell variable per id, so a lookup is O(1)
 # and -- the part that matters -- the loading happens in the PARENT shell.
-# The first cut of this recursed in bash and memoized inside $( ) command
+# The first cut recursed in bash and memoized inside $( ) command
 # substitutions, whose variable writes die with the subshell: every row
 # re-derived its whole dep subtree and `status` did not finish in 120 s on
 # the 478-row board. cmd_status/cmd_next prime BEFORE their loops for the
@@ -714,21 +743,6 @@ derived_waves_prime() {
 derived_wave() { # derived_wave <id>
   derived_waves_prime
   eval "printf '%s\n' \"\${DW_${1//[!A-Za-z0-9_]/_}:-0}\""
-  return 0
-}
-
-# What a row's wave prints as (TOOL-329): the derived numeral alone when the
-# stored column agrees, "stored -> derived" when it has drifted. The arrow
-# names the direction of the correction, so the printed line is the whole
-# story without a footnote; a non-numeric stored value prints as "?".
-wave_display() { # wave_display <id> <stored-wave>
-  local id="$1" stored="$2" der
-  der="$(derived_wave "$id")"
-  case "$stored" in
-    ''|*[!0-9]*) printf '? -> %s\n' "$der" ;;
-    *) if [[ "$stored" -eq "$der" ]]; then printf '%s\n' "$der"
-       else printf '%s -> %s\n' "$stored" "$der"; fi ;;
-  esac
   return 0
 }
 
@@ -1788,21 +1802,18 @@ cmd_status() {
   # until a sync has run -- a stale checkout would otherwise print a landed
   # task as claimable in the rows above the first claimed one.
   board_sync
-  # In the parent shell, before the loop: the $( ) around wave_display would
-  # otherwise re-derive the whole table once per row (TOOL-329).
+  # In the parent shell, before the loop: a $( ) around derived_wave inside
+  # the loop would otherwise re-derive the whole table once per row (TOOL-329).
   derived_waves_prime
   # Ids are padded to 11, not 9: `RECUR-IDEAS` is 11 characters and used to break
   # every column to its right (IDEA-7, which was rejected as too small for a row
   # and delegated to whoever next edited this file). Widen this again, in all six
   # places at once, if a longer id ever appears.
-  # The wave column is padded to 9 since TOOL-329: a drifted row prints as
-  # "stored -> derived" (nine characters), and truncating the correction to
-  # five would hide exactly the staleness the display now names.
-  printf '%-11s %-9s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
-  printf '%-11s %-9s %-10s %s\n' "-----------" "----" "----------" "------"
-  local id wave wave_disp state detail
+  printf '%-11s %-4s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
+  printf '%-11s %-4s %-10s %s\n' "-----------" "----" "----------" "------"
+  local id state detail
   local done_total=0 done_hidden=0 forced_ids=""
-  while IFS=$'\t' read -r id wave _deps _files title; do
+  while IFS=$'\t' read -r id _deps _files title; do
     state="$(state_of "$id")"
     case "$state" in
       done)
@@ -1830,8 +1841,7 @@ cmd_status() {
       blocked)   detail="waiting on: $(unmet_deps "$id")" ;;
       available) detail="$(brief_of "$title")" ;;
     esac
-    wave_disp="$(wave_display "$id" "$wave")"
-    printf '%-11s %-9s %-10s %s\n' "$id" "$wave_disp" "$state" "$detail"
+    printf '%-11s %-4s %-10s %s\n' "$id" "$(derived_wave "$id")" "$state" "$detail"
   done < <(rows)
   # The count is the TRUE done total, not the number withheld: a reader who
   # wants "how far along is this board" must not have to add two numbers, and
@@ -1865,13 +1875,13 @@ cmd_next() {
   # Parent-shell prime, cmd_status's reason (TOOL-329).
   derived_waves_prime
   local id found=0
-  while IFS=$'\t' read -r id _wave _deps files title; do
+  while IFS=$'\t' read -r id _deps files title; do
     if [[ "$(state_of "$id")" == "available" ]]; then
       found=1
-      # The derived wave (TOOL-329): the stored numeral is a cache that
-      # already drifted once into a false "blocked at wave 36" premise, so
-      # the pick list prints the recomputed depth, which is the number the
-      # claiming session is actually claiming against.
+      # The wave printed is the depth derived on read (TOOL-340): there is no
+      # stored numeral -- the column already drifted once into a false
+      # "blocked at wave 36" premise -- so the pick list prints the recomputed
+      # depth, which is the number the claiming session is claiming against.
       echo "$id (wave $(derived_wave "$id"))  --  $(brief_of "$title")"
       echo "        files: $files"
     fi
@@ -1943,10 +1953,9 @@ BEGIN {
   # Waivable check names. A typo in a waiver would otherwise silently waive
   # nothing, which is the same broken-window failure the waiver exists to avoid.
   known["overlap"]  = 1   # two rows own the same file with nothing ordering them
-  known["fields"]   = 1   # not five tab-separated fields
+  known["fields"]   = 1   # not FOUR tab-separated fields (TOOL-340: no wave column)
   known["id"]       = 1   # duplicate id
   known["dep"]      = 1   # deps names a row that does not exist
-  known["wave"]     = 1   # wave below a dependency's wave, or non-numeric
   known["cycle"]    = 1   # dependency cycle
   known["waiver"]   = 1   # a malformed waiver line
   known["fragment"] = 1   # fragment file and its row disagree (D69)
@@ -2011,7 +2020,7 @@ BEGIN {
   # pair loop (TOOL-96), which skips a pair either of whose rows is done --
   # such a pair can no longer put two agents in one file, so its finding is
   # noise. Every other row check is state-blind on purpose: a done row's
-  # fields, id, waves and deps lint like any other row's, because a malformed
+  # fields, id and deps lint like any other row's, because a malformed
   # row that nobody will claim again is still a row every reader must parse.
   ndn = split(done_list, dna, /[ \t]+/)
   for (i = 1; i <= ndn; i++) if (dna[i] != "") donemap[dna[i]] = 1
@@ -2248,8 +2257,8 @@ ISTASKF {
     next
   }
   nrow++
-  if (NF != 5) {
-    add("fields", FSHORT, FSHORT " has " NF " tab-separated field(s), expected 5 (id/wave/deps/files/title): " abbrev($0))
+  if (NF != 4) {
+    add("fields", FSHORT, FSHORT " has " NF " tab-separated field(s), expected 4 (id/deps/files/title) -- the wave column is DERIVED on read since TOOL-340, so a row must not carry one: " abbrev($0))
     next
   }
   stem = FSHORT
@@ -2257,14 +2266,13 @@ ISTASKF {
   sub(/\.tsv$/, "", stem)
   if ($1 "" != stem "")
     add("fragment", FSHORT, FSHORT " holds the row '" $1 "' -- the filename is the id every lookup reads (D69), so one of the two is wrong; rename the file or fix the row")
-  if ($1 in wave) {
+  if ($1 in seen) {
     add("id", $1, "duplicate id " $1 " in fragments " line[$1] " and " FSHORT)
     next
   }
   nid++
   ids[nid] = $1
-  wave[$1] = $2; deps[$1] = $3; files[$1] = $4; line[$1] = FSHORT
-  if ($2 !~ /^[0-9]+$/) add("wave", $1, $1 " has a non-numeric wave '" $2 "'")
+  seen[$1] = 1; deps[$1] = $2; files[$1] = $3; line[$1] = FSHORT
   next
 }
 
@@ -2351,7 +2359,7 @@ END {
     for (j = 1; j <= n; j++) {
       dep = trim(d[j])
       if (dep == "") continue
-      if (!(dep in wave)) {
+      if (!(dep in seen)) {
         add("dep", id " " dep, id " depends on " dep ", which is not a row in the graph")
         continue
       }
@@ -2360,8 +2368,6 @@ END {
       # report a cycle that is not there.
       if (dep "" == id "") { add("cycle", id, id " depends on itself"); continue }
       reach[id, dep] = 1
-      if (wave[id] + 0 < wave[dep] + 0)
-        add("wave", id " " dep, id " is wave " wave[id] " but depends on " dep " in wave " wave[dep] "; a task cannot run before its own dependency")
     }
   }
 
@@ -2422,11 +2428,11 @@ END {
     n = split(deps[id], d, ",")
     for (j = 1; j <= n; j++) {
       dep = trim(d[j])
-      if (dep == "" || !(dep in wave)) continue
+      if (dep == "" || !(dep in seen)) continue
       for (k = 1; k <= n; k++) {
         if (k == j) continue
         other = trim(d[k])
-        if (other == "" || !(other in wave)) continue
+        if (other == "" || !(other in seen)) continue
         if ((other, dep) in reach) {
           nred++
           redrow[nred] = id
@@ -2459,7 +2465,7 @@ END {
   # What this does NOT do: stop a filer RECORDING lineage. A dep onto a done
   # row that is a genuine prerequisite (6.0 -> 0.4b, because extrusion must
   # exist first) stays valid and stays written; only the obligation to invent
-  # one is gone. Nor does it touch the wave, cycle, unknown-id or field
+  # one is gone. Nor does it touch the cycle, unknown-id or field
   # checks, for which a done dep is still an ordinary dep.
   for (i = 1; i <= nid; i++) {
     for (j = i + 1; j <= nid; j++) {
@@ -2542,7 +2548,7 @@ END {
       continue
     }
     pinseen[p] = 1
-    if (!(p in wave))
+    if (!(p in seen))
       add("pin", p, ".aurora/pins names '" p "', which is not a row in .aurora/tasks.d/ -- an unknown pin orders nothing; delete the line or fix the id")
     else if (p in donemap)
       add("pin", p, ".aurora/pins still names " p ", which is done -- a done row sinks regardless (D70), so the pin is stale; delete the line")
@@ -2558,6 +2564,12 @@ END {
     if (substr(efa[i], 1, 8) == "ideas.d/") continue
     add("fragment", efa[i], efa[i] " holds no row -- the fragment exists but the board cannot see a task in it; write the row or delete the file")
   }
+
+  # The wave-inversion leg is GONE, not waived (TOOL-340): a wave is a pure
+  # function of the graph derived on read, so "wave below a dependency's wave"
+  # cannot exist to flag. What remains of the old leg is the `fields` arity
+  # check above -- the stored column's last job becomes "no stored column
+  # exists".
 
   # ------------------------------------------------------------- ideas, END
   #
@@ -2598,7 +2610,7 @@ END {
       iid = iorder[i]
       if (istat[iid] == "promoted") {
         tok = first_token(iout[iid])
-        if (!(tok in wave))
+        if (!(tok in seen))
           add("idea-promoted", iid, iid " is promoted but its outcome starts with '" tok "', which is not a row in .aurora/tasks.d/ -- a promotion that names no task is a row that left the queue without becoming work")
       } else if (istat[iid] == "settled") {
         tok = first_token(iout[iid])
@@ -2639,7 +2651,7 @@ END {
   printf "\ngraph lint: %d rows, %d waiver line(s), %d finding(s) waived, %d finding(s)\n",
     nrow, nwaive, gwaived, gshown
   if (gshown == 0)
-    print "OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path."
+    print "OK: fields, ids and deps check out, and every overlapping file pair is ordered by a dependency path."
 
   # The redundant-edge listing (its rationale sits with the pass above).
   # Printed whether or not there were findings, counted, and nothing else:
@@ -3124,8 +3136,8 @@ BEGIN {
 # path in the graph. Passed first so path_forms() below has the answer before
 # the first idea row arrives. No row check happens here -- that is `lint`'s.
 index(FILENAME, TASKSD) == 1 {
-  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF != 5) next
-  n = split($4, dp, ",")
+  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF != 4) next
+  n = split($3, dp, ",")
   for (i = 1; i <= n; i++) {
     d = dp[i]
     gsub(/^[ \t]+/, "", d); gsub(/[ \t]+$/, "", d)
@@ -3745,7 +3757,7 @@ claim_file_conflicts() { # claim_file_conflicts <id>
   local self="$1" own id other_files shared
   own="$(files_of "$self")"
   if [[ "$own" == "-" ]]; then return 0; fi
-  while IFS=$'\t' read -r id _w _d other_files _t; do
+  while IFS=$'\t' read -r id _d other_files _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
       shared="$(shared_files "$own" "$other_files")"
       if [[ -n "$shared" ]]; then
@@ -3767,7 +3779,7 @@ claim_file_conflicts() { # claim_file_conflicts <id>
 owner_other_claims() { # owner_other_claims <exclude-id> <who>
   local self="$1" stem id owner
   stem="$(stem_of "$2")"
-  while IFS=$'\t' read -r id _w _d _f _t; do
+  while IFS=$'\t' read -r id _d _f _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
       owner="$(owner_of "$id")"
       if [[ "$(stem_of "$owner")" == "$stem" ]]; then
@@ -3805,7 +3817,7 @@ owner_other_claims() { # owner_other_claims <exclude-id> <who>
 blame_context() { # blame_context <id> [foreign] [blamed-files]
   local self="$1" foreign="${2:-0}" blamed="${3:-}"
   local id files any=0 live=0 relevant
-  while IFS=$'\t' read -r id _w _d files _t; do
+  while IFS=$'\t' read -r id _d files _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
       live=1
       relevant=1
@@ -3887,7 +3899,7 @@ citation_finding_files() { # citation_finding_files <log>
 #   <id><TAB><owner>, or nothing and exit 1 when no live claim owns it.
 claim_owning_path() { # claim_owning_path <self> <path>
   local self="$1" path="$2" id files
-  while IFS=$'\t' read -r id _w _d files _t; do
+  while IFS=$'\t' read -r id _d files _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
       if [[ -n "$(shared_files "$path" "$files")" ]]; then
         printf '%s\t%s\n' "$id" "$(owner_of "$id")"
@@ -5044,7 +5056,7 @@ cmd_done() {
   echo
   echo "Newly unblocked:"
   local id2 any=0
-  while IFS=$'\t' read -r id2 _w _d _f t; do
+  while IFS=$'\t' read -r id2 _d _f t; do
     if [[ "$(state_of "$id2")" == "available" ]]; then any=1; echo "  $id2  --  $(brief_of "$t")"; fi
   done < <(rows)
   if [[ "$any" -eq 0 ]]; then
@@ -6537,9 +6549,8 @@ cmd_show() {
   exists "$id" || die_unknown_task "$id"
   echo "id:    $id"
   echo "title: $(title_of "$id")"
-  # TOOL-329: stored and derived, when they differ -- `show` is the audit view
-  # a claim opens with, so it says both rather than picking one.
-  echo "wave:  $(wave_display "$id" "$(wave_of "$id")")"
+  # Derived on read (TOOL-340): there is no stored numeral to disagree with.
+  echo "wave:  $(derived_wave "$id")"
   echo "state: $(state_of "$id")"
   echo "deps:  $(deps_of "$id")"
   echo "files: $(files_of "$id")"
@@ -6567,7 +6578,7 @@ cmd_mine() {
   local who="${1:-${AURORA_AGENT:-}}"
   local stem; stem="$(stem_of "$who")"
   local id any=0 owner unmet
-  while IFS=$'\t' read -r id _w _d _f t; do
+  while IFS=$'\t' read -r id _d _f t; do
     if is_claimed "$id"; then
       owner="$(owner_of "$id")"
       if [[ -z "$stem" || "$(stem_of "$owner")" == "$stem" ]]; then
@@ -8009,15 +8020,14 @@ cmd_file() {
       | board_create_ref "refs/aurora/burns/$id" >/dev/null 2>&1 || true
     echo "  (the minted id $id was burned in the same call: $1)" >&2
   }
-  local field2 field3 field4 field5 brief=""
+  local field2 field3 field4 brief=""
   if [[ "$kind" == "task" ]]; then
-    # The wave is DERIVED (D70), like the board's order: never below any
-    # dependency's, one above the highest when it has deps, the wave its
-    # files already sit in when it has none. Computing it here is what makes
-    # the hand-written "never lower than" rule unfailable rather than
-    # advice -- and it is also the first REFUSAL, because a dep that does
-    # not exist has no wave to read.
-    local wave=0 dw="" d
+    # A task row carries NO wave (TOOL-340): the numeral is a pure function of
+    # the graph, derived on read, and a stored copy was an uninvalidated cache
+    # that drifted twice into a false premise. The deps validation below is
+    # what survives of the filing-time derivation -- and it is the first
+    # REFUSAL, because a dep that does not exist orders nothing.
+    local d
     if [[ "$deps" != "-" ]]; then
       local -a darr=()
       IFS=',' read -ra darr <<< "$deps"
@@ -8032,22 +8042,9 @@ cmd_file() {
           echo "    ./scripts/task.sh file task $who --deps <csv> --files <csv> -- <title>" >&2
           exit 2
         fi
-        dw="$(wave_of "$d")"
-        case "$dw" in ''|*[!0-9]*) dw=0 ;; esac
-        if [[ "$dw" -gt "$wave" ]]; then wave="$dw"; fi
       done
-      if [[ "$wave" -gt 0 ]]; then wave=$((wave + 1)); fi
     fi
-    if [[ "$files" != "-" ]]; then
-      local fw owner
-      while IFS= read -r owner; do
-        [[ -n "$owner" ]] || continue
-        fw="$(wave_of "$owner")"
-        case "$fw" in ''|*[!0-9]*) fw=0 ;; esac
-        if [[ "$fw" -gt "$wave" ]]; then wave="$fw"; fi
-      done < <(shared_files "- " "$files" | tr ' ' '\n')
-    fi
-    field2="$wave"; field3="$deps"; field4="$files"; field5="$title"
+    field2="$deps"; field3="$files"; field4="$title"
     brief="$PLAN_D/$id.md"
   else
     # The idea text is the only prose this command writes whole (an idea has
@@ -8069,18 +8066,19 @@ cmd_file() {
       echo "  Retry shorter." >&2
       exit 2
     fi
-    field2="open"; field3="${who:-unknown}"; field4="$title"; field5="-"
+    field2="open"; field3="${who:-unknown}"; field4="$title"
   fi
 
   # ------------------------------------------------------------------ write
-  # Fields 2..4 are flag-supplied or fixed here, so a tab in one is a bug in
+  # Fields 2..3 are flag-supplied or fixed here, so a tab in one is a bug in
   # this command, not user input; the title is taken whole and can hold one,
-  # and the row is five TAB-separated fields, so it is refused rather than
-  # silently writing a six-field row.
-  local row="$id"$'\t'"$field2"$'\t'"$field3"$'\t'"$field4"$'\t'"$field5"
+  # and the row is TAB-separated fields (four for a task, five for an idea),
+  # so it is refused rather than silently writing a five-field task row.
+  local row="$id"$'\t'"$field2"$'\t'"$field3"$'\t'"$field4"
+  if [[ "$kind" != "task" ]]; then row="$row"$'\t'"-"; fi
   if [[ "$row" == *$'\n'* || "$row" == *$'\r'* ]]; then
     file_burn "refused before the write: the title breaks the line"
-    echo "error: the title must be one line (a row is one line of five" >&2
+    echo "error: the title must be one line (a row is one line of" >&2
     echo "  tab-separated fields). Retry with the title joined." >&2
     exit 2
   fi
@@ -8181,7 +8179,7 @@ EOF
   #
   # It runs even when the ambient board lint is red ($qrc != 0): lint's
   # findings here are about PRE-EXISTING rows (this board carries standing
-  # idea-gap/wave findings no filing caused), and holding a clean new row
+  # idea-gap findings no filing caused), and holding a clean new row
   # hostage to a defect it did not cause would strand exactly the claimless
   # filing this route exists to save. The row's OWN hygiene was enforced
   # before the write; the land's job is only that the filing not strand.

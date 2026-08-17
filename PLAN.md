@@ -134,14 +134,16 @@ change, via `crate/src/command/history.rs#pub fn record`. Whoever integrates Pha
 Run **`./scripts/task.sh next`** for what is claimable; it is the only non-stale
 source. Since D70 the order is DERIVED, not maintained: the user's pins
 (`.aurora/pins`) lead, then not-done rows by how many not-done rows each
-transitively unblocks (ties by wave, then id), done rows sink to the bottom —
+transitively unblocks (ties by derived wave — dependency depth, computed on
+read since TOOL-340 deleted the stored column — then id), done rows sink to
+the bottom —
 so `next`'s **topmost row is the pick**.
 
 Run **`./scripts/task.sh lint`** after adding or editing a row under
 `.aurora/tasks.d/` (`TOOL-7`) **or `.aurora/ideas.d/` (`TOOL-8`)** — one row
 per file since D69, filename equal to the row's id, waivers in
 `.aurora/waivers`. The graph half checks the fragment/row pairing, fields,
-ids, deps, waves, cycles, stale pins (D70), and that every pair of rows
+ids, deps, cycles, stale pins (D70), and that every pair of rows
 sharing a file — including a directory containing one — is ordered by a
 transitive dependency path. The ideas half checks the same pairing, five
 fields, ids that are unique **and gapless** (a hole is a row whose fragment

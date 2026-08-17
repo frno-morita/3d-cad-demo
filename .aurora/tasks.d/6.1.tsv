@@ -1,1 +1,1 @@
-6.1	9	6.0	crate/src/kernel/ops/subtract.rs,crate/src/kernel/ops/mod.rs	Phase 6 head: kernel::ops::subtract -- one planar-faced solid removed from another, producing a validate_solid-clean Solid and the first void shell anything but a test fixture has built
+6.1	6.0	crate/src/kernel/ops/subtract.rs,crate/src/kernel/ops/mod.rs	Phase 6 head: kernel::ops::subtract -- one planar-faced solid removed from another, producing a validate_solid-clean Solid and the first void shell anything but a test fixture has built

@@ -1,1 +1,1 @@
-TOOL-86	9	TOOL-84	scripts/agent_stats.sh,scripts/task_selftest.sh	stats --backfill writes rows for sessions still in flight, and that row collides with the one the running agent cuts at its own finish: skip (or mark) sessions whose window is still open -- brief in PLAN.d/TOOL-86.md
+TOOL-86	TOOL-84	scripts/agent_stats.sh,scripts/task_selftest.sh	stats --backfill writes rows for sessions still in flight, and that row collides with the one the running agent cuts at its own finish: skip (or mark) sessions whose window is still open -- brief in PLAN.d/TOOL-86.md

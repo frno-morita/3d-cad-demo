@@ -1,1 +1,1 @@
-2.5a	9	-	src/lib/components/Toolbar.svelte	Toolbar Clear asks first: one mis-click reaches the non-undoable wipe and blur autosave overwrites the recovery copy; confirm only, undoability stays 2.5's call (promotes IDEA-170); brief in PLAN.md
+2.5a	-	src/lib/components/Toolbar.svelte	Toolbar Clear asks first: one mis-click reaches the non-undoable wipe and blur autosave overwrites the recovery copy; confirm only, undoability stays 2.5's call (promotes IDEA-170); brief in PLAN.md

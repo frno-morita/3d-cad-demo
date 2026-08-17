@@ -1,1 +1,1 @@
-0.4m	8	0.4l	crate/src/kernel/topo/validate.rs	A loop that crosses ITSELF validates clean: a bow-tie HOLE reports 34 m3 where its footprint leaves 28.9, no defects. Needs the adjacent-edge skip rings_cross deliberately lacks -- brief in PLAN.md
+0.4m	0.4l	crate/src/kernel/topo/validate.rs	A loop that crosses ITSELF validates clean: a bow-tie HOLE reports 34 m3 where its footprint leaves 28.9, no defects. Needs the adjacent-edge skip rings_cross deliberately lacks -- brief in PLAN.md

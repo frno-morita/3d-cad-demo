@@ -1,1 +1,1 @@
-F1c	9	F4a	crate/src/persist,crate/examples	The dump dev command PERSISTENCE.md §4.1 promises: decode an .aurora and print head/chunks/doc summary, typed refusals included -- binary debuggability (promotes IDEA-152); brief in PLAN.md
+F1c	F4a	crate/src/persist,crate/examples	The dump dev command PERSISTENCE.md §4.1 promises: decode an .aurora and print head/chunks/doc summary, typed refusals included -- binary debuggability (promotes IDEA-152); brief in PLAN.md

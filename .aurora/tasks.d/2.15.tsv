@@ -1,1 +1,1 @@
-2.15	9	TOOL-89,TOOL-93	crate-wasm/src/wasm_api/commands.rs,crate-wasm/src/wasm_api/pointer.rs	Surface a tool commit refusal: settle() returns the ToolError sentence, the click route stops discarding it, and both commandInput and pointerClick carry it in PromptState.error (IDEA-202)
+2.15	TOOL-89,TOOL-93	crate-wasm/src/wasm_api/commands.rs,crate-wasm/src/wasm_api/pointer.rs	Surface a tool commit refusal: settle() returns the ToolError sentence, the click route stops discarding it, and both commandInput and pointerClick carry it in PromptState.error (IDEA-202)

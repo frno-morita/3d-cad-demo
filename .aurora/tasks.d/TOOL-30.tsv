@@ -1,1 +1,1 @@
-TOOL-30	5	TOOL-19,TOOL-11	scripts/check_citations.sh	check_citations.sh carries 19 SC2016 findings under shellcheck 0.11 that CI's older build does not emit: TOOL-11's done leg shellchecks a row's own scripts, so no future row owning that file can done
+TOOL-30	TOOL-19,TOOL-11	scripts/check_citations.sh	check_citations.sh carries 19 SC2016 findings under shellcheck 0.11 that CI's older build does not emit: TOOL-11's done leg shellchecks a row's own scripts, so no future row owning that file can done

@@ -1,1 +1,1 @@
-PERF-5	9	0.7d,0.7e,2.12,3.4,3.7,3.9,4.2,4.5,4.9	src/lib/components/Viewport.svelte	Coalesce the hover pointermove to one call per animation frame: pointer events arrive at the device rate, App::preview is read once per frame, so every extra event is a whole discarded Snapper::snap
+PERF-5	0.7d,0.7e,2.12,3.4,3.7,3.9,4.2,4.5,4.9	src/lib/components/Viewport.svelte	Coalesce the hover pointermove to one call per animation frame: pointer events arrive at the device rate, App::preview is read once per frame, so every extra event is a whole discarded Snapper::snap

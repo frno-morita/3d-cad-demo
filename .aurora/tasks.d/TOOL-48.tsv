@@ -1,1 +1,1 @@
-TOOL-48	6	TOOL-46	AGENTS.md	AGENTS.md writes `done <id>` and `release <id>` with no caller, so TOOL-40's wrong-owner warning is INERT: it resolves nothing and stays silent in the case it was built for -- brief in PLAN.md
+TOOL-48	TOOL-46	AGENTS.md	AGENTS.md writes `done <id>` and `release <id>` with no caller, so TOOL-40's wrong-owner warning is INERT: it resolves nothing and stays silent in the case it was built for -- brief in PLAN.md

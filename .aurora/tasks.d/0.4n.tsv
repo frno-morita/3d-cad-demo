@@ -1,1 +1,1 @@
-0.4n	9	4.3	crate/src/kernel/topo/carrier.rs,crate/src/kernel/ops/transform.rs	Curve/Surface gain try_transform so transform.rs stops matching their variants from outside carrier.rs, which its own header forbids: a NURBS or cylinder variant would silently miss an arm -- brief in PLAN.md
+0.4n	4.3	crate/src/kernel/topo/carrier.rs,crate/src/kernel/ops/transform.rs	Curve/Surface gain try_transform so transform.rs stops matching their variants from outside carrier.rs, which its own header forbids: a NURBS or cylinder variant would silently miss an arm -- brief in PLAN.md

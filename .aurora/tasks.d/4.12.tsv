@@ -1,1 +1,1 @@
-4.12	9	4.6,3.10,2.5a	src/lib/components/Toolbar.svelte	Move and Copy reach the toolbar: 4.6 registered the first transform verbs and the button row still lists only the six drawing tools, so nobody discovers them from an input that says Type a command -- brief in PLAN.d
+4.12	4.6,3.10,2.5a	src/lib/components/Toolbar.svelte	Move and Copy reach the toolbar: 4.6 registered the first transform verbs and the button row still lists only the six drawing tools, so nobody discovers them from an input that says Type a command -- brief in PLAN.d

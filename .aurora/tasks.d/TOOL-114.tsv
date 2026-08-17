@@ -1,1 +1,1 @@
-TOOL-114	9	TOOL-111	crate/src/model/regen.rs	Promote NameIndex::collisions from a query to a gate in rebuild: regen.rs names it as the precondition for feature dependencies, and nothing refuses a regeneration that makes a name ambiguous
+TOOL-114	TOOL-111	crate/src/model/regen.rs	Promote NameIndex::collisions from a query to a gate in rebuild: regen.rs names it as the precondition for feature dependencies, and nothing refuses a regeneration that makes a name ambiguous

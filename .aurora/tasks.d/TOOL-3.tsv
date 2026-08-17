@@ -1,1 +1,1 @@
-TOOL-3	1	-	scripts/task.sh	done: surface verify output, attribute failures to other live claims, --force escape hatch
+TOOL-3	-	scripts/task.sh	done: surface verify output, attribute failures to other live claims, --force escape hatch

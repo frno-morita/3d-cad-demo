@@ -1,1 +1,1 @@
-TOOL-2	1	TOOL-3	.github/workflows/ci.yml,scripts/task_selftest.sh	CI workflow (test:core + lint:core + typecheck + shellcheck) and a permanent task.sh exit-code selftest
+TOOL-2	TOOL-3	.github/workflows/ci.yml,scripts/task_selftest.sh	CI workflow (test:core + lint:core + typecheck + shellcheck) and a permanent task.sh exit-code selftest

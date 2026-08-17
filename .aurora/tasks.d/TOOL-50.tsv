@@ -1,1 +1,1 @@
-TOOL-50	8	3.6,TOOL-33	crate/tests/registry_reachability.rs	Every impl Tool in command/tools needs its register::<X> in wasm_api's command_registry: source-scan test in TOOL-18's pairing shape -- Box/ExtrudeCrv sat unreachable a day on a green board (IDEA-150); brief in PLAN.md
+TOOL-50	3.6,TOOL-33	crate/tests/registry_reachability.rs	Every impl Tool in command/tools needs its register::<X> in wasm_api's command_registry: source-scan test in TOOL-18's pairing shape -- Box/ExtrudeCrv sat unreachable a day on a green board (IDEA-150); brief in PLAN.md

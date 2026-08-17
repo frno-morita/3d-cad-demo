@@ -1,1 +1,1 @@
-TOOL-110	9	TOOL-104	scripts/task_selftest.sh	The selftest wall is now one 16s chapter: workspaces+landing is uncuttable because its telemetry section reads back events cases across the whole chapter produced -- assert each sub-chapter its own
+TOOL-110	TOOL-104	scripts/task_selftest.sh	The selftest wall is now one 16s chapter: workspaces+landing is uncuttable because its telemetry section reads back events cases across the whole chapter produced -- assert each sub-chapter its own

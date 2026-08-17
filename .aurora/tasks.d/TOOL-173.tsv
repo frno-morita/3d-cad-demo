@@ -1,1 +1,1 @@
-TOOL-173	0	-	.opencode/plugins/run-mode-menu.ts	Suppress the run-mode auto-trigger when opencode continues an existing session (-s/--continue): an already-populated session is not a fresh session start
+TOOL-173	-	.opencode/plugins/run-mode-menu.ts	Suppress the run-mode auto-trigger when opencode continues an existing session (-s/--continue): an already-populated session is not a fresh session start

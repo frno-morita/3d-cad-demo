@@ -1,1 +1,1 @@
-2.2	5	2.0,2.1,3.0a,2.1b	crate/src/pick.rs,crate/src/scene.rs	Scene keeps CPU pick geometry and gains raycast(ray) -> nearest ObjectId hit; ray_mesh + local-space ray transform live in pick.rs where the host can test them
+2.2	2.0,2.1,3.0a,2.1b	crate/src/pick.rs,crate/src/scene.rs	Scene keeps CPU pick geometry and gains raycast(ray) -> nearest ObjectId hit; ray_mesh + local-space ray transform live in pick.rs where the host can test them

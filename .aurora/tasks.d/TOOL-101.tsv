@@ -1,1 +1,1 @@
-TOOL-101	9	TOOL-86	scripts/task_selftest.sh	The selftest sleeps 33.6s of its 129s in two --wait cases: WAIT_POLL_SECS=15 polls for a 5s fixer. Shorten the poll in the sandbox copy, and assert the real constant still reads 15
+TOOL-101	TOOL-86	scripts/task_selftest.sh	The selftest sleeps 33.6s of its 129s in two --wait cases: WAIT_POLL_SECS=15 polls for a 5s fixer. Shorten the poll in the sandbox copy, and assert the real constant still reads 15

@@ -1,1 +1,1 @@
-TOOL-289	0	-	crate/src/command/registry.rs,crate/src/command/tools/runner.rs,crate-wasm/src/wasm_api/commands.rs	Pure command-registry constructor with caller-owned refusal policy
+TOOL-289	-	crate/src/command/registry.rs,crate/src/command/tools/runner.rs,crate-wasm/src/wasm_api/commands.rs	Pure command-registry constructor with caller-owned refusal policy

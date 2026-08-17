@@ -1,1 +1,1 @@
-1.0	1	SETUP-1	crate/src/command/parser.rs,crate/src/command/registry.rs	Command parser + registry. Pure string handling, highest test value in Phase 1
+1.0	SETUP-1	crate/src/command/parser.rs,crate/src/command/registry.rs	Command parser + registry. Pure string handling, highest test value in Phase 1

@@ -299,13 +299,13 @@ write_waivers() { # write_waivers <aurora-dir> <line>...
 #            "next -> exit 3" check below claims every available row by name, and
 #            an extra available row would have made that assertion mean nothing.
 write_task_rows "$SANDBOX/.aurora" \
-  'A|0|-|crate/src/lib.rs|Alpha, no dependencies' \
-  'B|0|A|crate/src/b.rs|Beta, waits on A' \
-  'C|1|-|crate/src/c.rs|Gamma, an independent leaf' \
-  'RECUR-X|1|-|.aurora/waivers|RECURRING -- never done' \
-  'D|1|-|crate/src/lib.rs|Delta, shares Alpha'\''s file on purpose' \
-  'SH|1|A|scripts/fixture.sh|Sigma, owns a shell script on purpose' \
-  'TS|1|A|src/lib/fixture.ts|Tau, owns a TypeScript file on purpose'
+  'A|-|crate/src/lib.rs|Alpha, no dependencies'\
+  'B|A|crate/src/b.rs|Beta, waits on A'\
+  'C|-|crate/src/c.rs|Gamma, an independent leaf'\
+  'RECUR-X|-|.aurora/waivers|RECURRING -- never done'\
+  'D|-|crate/src/lib.rs|Delta, shares Alpha'\''s file on purpose'\
+  'SH|A|scripts/fixture.sh|Sigma, owns a shell script on purpose'\
+  'TS|A|src/lib/fixture.ts|Tau, owns a TypeScript file on purpose'
 
 cat > "$SANDBOX/crate/Cargo.toml" <<'EOF'
 [package]
@@ -1111,22 +1111,22 @@ chmod +x "$COMMITBOX/scripts/task.sh"
 # B's) so a live foreign claim can be held over a file the finishing row also
 # owns -- which is the whole of D59 in one fixture.
 write_task_rows "$COMMITBOX/.aurora" \
-  'A|0|-|crate/src/a.rs|Alpha, the green path' \
-  'B|0|-|crate/src/b.rs|Beta, whose file a live claim also holds' \
-  'C|0|-|crate/src/c.rs|Gamma, finished by another stem' \
-  'D|0|-|crate/src/a.rs|Delta shares Alpha file on purpose' \
-  'E|0|-|crate/src/b.rs|Epsilon shares Beta file on purpose' \
-  'F|0|-|crate/src/f.rs|Phi, finished by its own owner' \
-  'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
-  'S|0|-|.aurora/waivers|Sigma owns a SHARED doc on purpose' \
-  'Z|0|-|crate/src/z.rs|Zeta, never edited' \
-  'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
-  'DL|0|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)' \
-  'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
-  'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
-  'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
-  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
-  'BR|0|-|crate/src/br.rs|Rho, whose whole output is a PLAN.d brief (D71)'
+  'A|-|crate/src/a.rs|Alpha, the green path'\
+  'B|-|crate/src/b.rs|Beta, whose file a live claim also holds'\
+  'C|-|crate/src/c.rs|Gamma, finished by another stem'\
+  'D|-|crate/src/a.rs|Delta shares Alpha file on purpose'\
+  'E|-|crate/src/b.rs|Epsilon shares Beta file on purpose'\
+  'F|-|crate/src/f.rs|Phi, finished by its own owner'\
+  'N|-|crate/src/new.rs|Nu owns a file that does not exist yet'\
+  'S|-|.aurora/waivers|Sigma owns a SHARED doc on purpose'\
+  'Z|-|crate/src/z.rs|Zeta, never edited'\
+  'DIR|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen'\
+  'DL|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)'\
+  'DH|-|crate/src/dh|Delta-held owns a directory whose only change is held'\
+  'DHL|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose'\
+  'U|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added'\
+  'P|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor'\
+  'BR|-|crate/src/br.rs|Rho, whose whole output is a PLAN.d brief (D71)'
 
 for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
 printf '# plan\n' > "$COMMITBOX/PLAN.md"
@@ -1731,8 +1731,8 @@ mkdir -p "$CLONE2/scripts" "$CLONE2/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$CLONE2/scripts/task.sh"
 chmod +x "$CLONE2/scripts/task.sh"
 write_task_rows "$CLONE2/.aurora" \
-  'A|0|-|crate/src/lib.rs|Alpha, no dependencies' \
-  'C|1|-|crate/src/c.rs|Gamma, an independent leaf'
+  'A|-|crate/src/lib.rs|Alpha, no dependencies'\
+  'C|-|crate/src/c.rs|Gamma, an independent leaf'
 git init --quiet "$CLONE2"
 git -C "$CLONE2" remote add board "$SANDBOX/board.git"
 
@@ -2469,22 +2469,21 @@ marker D
 
 run status
 expect_status 0 "status with done rows on the board"
-# The wave column prints "stored -> derived" when the two differ (TOOL-329):
-# B was filed at 0 with a dep, so its derived depth is 1; C and D were filed
-# at 1 with no deps, so their derived depth is 0.
-expect_out_re '^B +0 -> 1 +blocked' "a not-done row still prints in full"
+# The wave column prints the derived depth (TOOL-340): B depends on A, so its
+# depth is 1; C and D have no deps, so theirs is 0.
+expect_out_re '^B +1 +blocked' "a not-done row still prints in full"
 expect_out "waiting on: A" "...with its detail intact -- the collapse is of DONE rows only"
-expect_no_out_re '^C +1 -> 0 +done' "a done row does not print"
-expect_no_out_re '^D +1 -> 0 +done' "nor a second one"
+expect_no_out_re '^C +0 +done' "a done row does not print"
+expect_no_out_re '^D +0 +done' "nor a second one"
 expect_out "plus 2 done rows" "the summary line carries the TRUE done count"
 expect_out "status --full" "and names the flag that lists them"
 expect_out "FORCED past a failing verify: C" "a FORCED completion is named, not swallowed by the collapse"
 
 run status --full
 expect_status 0 "status --full"
-expect_out_re '^C +1 -> 0 +done' "--full restores the done rows"
-expect_out_re '^D +1 -> 0 +done' "...all of them"
-expect_out_re '^B +0 -> 1 +blocked' "and still prints the not-done rows"
+expect_out_re '^C +0 +done' "--full restores the done rows"
+expect_out_re '^D +0 +done' "...all of them"
+expect_out_re '^B +1 +blocked' "and still prints the not-done rows"
 expect_no_out "plus 2 done rows" "no collapse line when nothing was collapsed"
 
 # Non-vacuity for the count: it is counted, not a constant. One fewer marker
@@ -2509,15 +2508,15 @@ expect_out "usage: scripts/task.sh status [--full]" "...and says what it accepts
 run next
 expect_status 3 "next still returns 3 on an idle board (the exit code is unchanged)"
 expect_out "NOTHING AVAILABLE" "the banner is unchanged"
-expect_no_out_re '^C +1 -> 0 +done' "the fallback shows no done row"
-expect_no_out_re '^D +1 -> 0 +done' "not one"
+expect_no_out_re '^C +0 +done' "the fallback shows no done row"
+expect_no_out_re '^D +0 +done' "not one"
 expect_out_re '^A +0 +claimed' "it shows the claimed frontier"
 expect_out "corona" "...with the owner, which is what a waiting agent needs"
-expect_out_re '^B +0 -> 1 +blocked' "and the blocked rows, which is what unblocks next"
+expect_out_re '^B +1 +blocked' "and the blocked rows, which is what unblocks next"
 
 run next --full
 expect_status 3 "next --full also returns 3"
-expect_out_re '^C +1 -> 0 +done' "--full restores the whole table under the banner"
+expect_out_re '^C +0 +done' "--full restores the whole table under the banner"
 
 run next --bogus
 expect_status 2 "next with an unknown flag is a usage error"
@@ -2955,7 +2954,7 @@ write_sandbox_plan broken
 "$TASK" claim C corona >/dev/null 2>&1
 # A row owning the file the finding names, added as a bare row file -- the
 # suite's write_task_rows wipes tasks.d first, and C/D must survive.
-printf '%s\n' 'PL|0|-|PLAN.md|Phi owns the plan file on purpose' | tr '|' '\t' \
+printf '%s\n' 'PL|-|PLAN.md|Phi owns the plan file on purpose' | tr '|' '\t' \
   > "$SANDBOX/.aurora/tasks.d/PL.tsv"
 "$TASK" claim PL substorm >/dev/null 2>&1
 run "done" C
@@ -3401,12 +3400,12 @@ lint_graph \
   '# lint-waive: overlap A B  -- historical, both done' \
   '# lint-waive: overlap C D  -- historical, both done' \
   '# lint-waive: overlap E F  -- historical, both done' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta' \
-  'C|0|-|crate/src/y.rs|Gamma' \
-  'D|1|-|crate/src/y.rs|Delta' \
-  'E|0|-|crate/src/z.rs|Epsilon' \
-  'F|1|-|crate/src/z.rs|Phi'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'\
+  'C|-|crate/src/y.rs|Gamma'\
+  'D|-|crate/src/y.rs|Delta'\
+  'E|-|crate/src/z.rs|Epsilon'\
+  'F|-|crate/src/z.rs|Phi'
 expect_status 0 "a board whose every overlap is waived passes"
 expect_out "OK:" "and reports OK"
 expect_no_out "FINDING" "with no unwaived finding"
@@ -3433,8 +3432,8 @@ echo    "lint that can never fail -- TOOL-2's lesson, and TOOL-1's bug class)"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 1 "two rows own one file with no dep edge"
 expect_out "FINDING  overlap" "the finding is tagged overlap"
 expect_out "A + B" "the finding names both rows"
@@ -3443,8 +3442,8 @@ expect_out "1 finding(s)" "exactly one finding"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/x.rs|Beta'
 expect_status 0 "the same overlap with a direct dep edge is fine"
 expect_out "OK:" "an ordered overlap is not a finding"
 
@@ -3453,9 +3452,9 @@ expect_out "OK:" "an ordered overlap is not a finding"
 # this one.
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/mid.rs|Beta, the middle of the path' \
-  'C|2|B|crate/src/x.rs|Gamma, ordered against A only transitively'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/mid.rs|Beta, the middle of the path'\
+  'C|B|crate/src/x.rs|Gamma, ordered against A only transitively'
 expect_status 0 "an overlap ordered only TRANSITIVELY is fine"
 expect_out "OK:" "the dep path is computed through B"
 
@@ -3473,8 +3472,8 @@ echo    "put two agents in one file, so it is not a finding (TOOL-96)"
 lint_graph \
   '# fixture' \
   'done: B' \
-  'A|0|-|crate/src/x.rs|Alpha, still to be done' \
-  'B|1|-|crate/src/x.rs|Beta, already done'
+  'A|-|crate/src/x.rs|Alpha, still to be done'\
+  'B|-|crate/src/x.rs|Beta, already done'
 expect_status 0 "an unordered overlap whose SECOND row is done"
 expect_out "OK:" "is not reported"
 expect_no_out "FINDING" "and raises nothing at all"
@@ -3482,8 +3481,8 @@ expect_no_out "FINDING" "and raises nothing at all"
 lint_graph \
   '# fixture' \
   'done: A' \
-  'A|0|-|crate/src/x.rs|Alpha, already done' \
-  'B|1|-|crate/src/x.rs|Beta, still to be done'
+  'A|-|crate/src/x.rs|Alpha, already done'\
+  'B|-|crate/src/x.rs|Beta, still to be done'
 expect_status 0 "the same pair with the FIRST row done"
 expect_no_out "FINDING" "is equally silent -- the skip is symmetric"
 
@@ -3492,8 +3491,8 @@ expect_no_out "FINDING" "is equally silent -- the skip is symmetric"
 # to the skip cannot go green by simply never reporting an overlap.
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha, still to be done' \
-  'B|1|-|crate/src/x.rs|Beta, still to be done'
+  'A|-|crate/src/x.rs|Alpha, still to be done'\
+  'B|-|crate/src/x.rs|Beta, still to be done'
 expect_status 1 "two NOT-DONE rows over one file are still a finding"
 expect_out "FINDING  overlap" "the rule that matters is untouched"
 expect_out "A + B" "and it still names both rows"
@@ -3505,18 +3504,18 @@ lint_graph \
   '# fixture' \
   '# lint-waive: overlap A B  -- B is DONE, the shape TOOL-96 retired' \
   'done: B' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 1 "a waiver written for a done-side overlap"
 expect_out "stale waiver" "is reported as stale, so it gets deleted rather than kept"
 
-# The narrowing is the OVERLAP check's alone. A done row's fields, ids, waves
+# The narrowing is the OVERLAP check's alone. A done row's fields, ids
 # and deps still lint like any other row's: a malformed row nobody will claim
 # again is still a row every reader must parse.
 lint_graph \
   '# fixture' \
   'done: A' \
-  'A|0|GHOST|crate/src/x.rs|Alpha is done and depends on a row that does not exist'
+  'A|GHOST|crate/src/x.rs|Alpha is done and depends on a row that does not exist'
 expect_status 1 "a done row with an unknown dependency"
 expect_out "FINDING  dep" "is still a dep finding -- only overlap reads state"
 
@@ -3525,29 +3524,29 @@ echo    "(the hand-run snippet compared exact strings and could not see this)"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/model|Alpha owns the directory' \
-  'B|1|-|crate/src/model/element.rs|Beta owns a file inside it'
+  'A|-|crate/src/model|Alpha owns the directory'\
+  'B|-|crate/src/model/element.rs|Beta owns a file inside it'
 expect_status 1 "a directory and a file inside it, unordered"
 expect_out "crate/src/model <> crate/src/model/element.rs" "containment is reported as such"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/model/element.rs|Alpha owns the file' \
-  'B|1|-|crate/src/model|Beta owns the directory containing it'
+  'A|-|crate/src/model/element.rs|Alpha owns the file'\
+  'B|-|crate/src/model|Beta owns the directory containing it'
 expect_status 1 "containment is symmetric: file first, directory second"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/model|Alpha owns the directory' \
-  'B|1|A|crate/src/model/element.rs|Beta owns a file inside it'
+  'A|-|crate/src/model|Alpha owns the directory'\
+  'B|A|crate/src/model/element.rs|Beta owns a file inside it'
 expect_status 0 "an ordered containment is fine"
 
 # A sibling directory must NOT read as containment: a prefix match without the
 # path separator would make crate/src/model overlap crate/src/model_test.rs.
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/model|Alpha owns the directory' \
-  'B|1|-|crate/src/model_test.rs|Beta owns a sibling with a shared prefix'
+  'A|-|crate/src/model|Alpha owns the directory'\
+  'B|-|crate/src/model_test.rs|Beta owns a sibling with a shared prefix'
 expect_status 0 "a shared path PREFIX is not containment"
 
 section "lint: a PLAN.md-ONLY overlap is exempt (TOOL-328) -- every edit the"
@@ -3561,8 +3560,8 @@ echo    "idled two rows behind a decision row that was itself available)"
 # required -- both are appending disjoint sections.
 lint_graph \
   '# fixture' \
-  'A|0|-|PLAN.md|Alpha appends a D-entry' \
-  'B|1|-|PLAN.md|Beta appends a disjoint D-entry'
+  'A|-|PLAN.md|Alpha appends a D-entry'\
+  'B|-|PLAN.md|Beta appends a disjoint D-entry'
 expect_status 0 "two rows sharing ONLY PLAN.md, unordered"
 expect_out "OK:" "is not a finding"
 
@@ -3570,15 +3569,15 @@ expect_out "OK:" "is not a finding"
 # iff PLAN.md is the ONLY overlap. A second shared file keeps the full rule.
 lint_graph \
   '# fixture' \
-  'A|0|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x' \
-  'B|1|-|PLAN.md,crate/src/y.rs|Beta appends and edits y'
+  'A|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x'\
+  'B|-|PLAN.md,crate/src/y.rs|Beta appends and edits y'
 expect_status 0 "PLAN.md the only shared file among several"
 expect_no_out "FINDING" "stays silent"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x' \
-  'B|1|-|PLAN.md,crate/src/x.rs|Beta appends and edits x too'
+  'A|-|PLAN.md,crate/src/x.rs|Alpha appends and edits x'\
+  'B|-|PLAN.md,crate/src/x.rs|Beta appends and edits x too'
 expect_status 1 "a real second overlap is still a finding"
 expect_out "FINDING  overlap" "PLAN.md-only is the whole exemption"
 expect_out "crate/src/x.rs" "and it names the real file"
@@ -3588,8 +3587,8 @@ section "lint: waivers are explicit, reasoned, and go stale"
 lint_graph \
   '# fixture' \
   '# lint-waive: overlap B A  -- historical, both done' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 0 "a waived overlap passes"
 expect_out "1 finding(s) waived" "the waiver is counted, not hidden"
 expect_no_out "FINDING" "a waived finding is not also printed"
@@ -3597,16 +3596,16 @@ expect_no_out "FINDING" "a waived finding is not also printed"
 lint_graph \
   '# fixture' \
   '# lint-waive: overlap A B' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 1 "a waiver with no reason is refused"
 expect_out "FINDING  waiver" "the malformed waiver is itself a finding"
 
 lint_graph \
   '# fixture' \
   '# lint-waive: ovarlap A B  -- typo in the check name' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 1 "a waiver naming an unknown check is refused"
 expect_out "unknown check" "the typo is named rather than silently waiving nothing"
 expect_out "FINDING  overlap" "and the overlap it failed to waive is still reported"
@@ -3614,8 +3613,8 @@ expect_out "FINDING  overlap" "and the overlap it failed to waive is still repor
 lint_graph \
   '# fixture' \
   '# lint-waive: overlap A B  -- nothing to waive any more' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/x.rs|Beta'
 expect_status 1 "a waiver that matches nothing is stale"
 expect_out "stale waiver" "a stale waiver is reported so it can be deleted"
 
@@ -3626,8 +3625,8 @@ echo    "fixtures, so nothing in it can rot when someone waives a fifth overlap"
 lint_graph \
   '# fixture' \
   '# lint-waive: overlap B A  -- historical, both done' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta'
 expect_status 0 "a waived overlap passes with the flag off"
 expect_no_out "WAIVED" "and the list is silent unless it is asked for"
 
@@ -3642,8 +3641,8 @@ expect_out "granted at waivers line 1" "and the line it was granted on"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/x.rs|Beta'
 OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
 expect_status 0 "a graph with no waiver at all"
 expect_out "waivers in force: none" "says so, rather than printing an empty heading"
@@ -3655,8 +3654,8 @@ expect_out "waivers in force: none" "says so, rather than printing an empty head
 lint_graph \
   '# fixture' \
   '# lint-waive: overlap A B  -- nothing to waive any more' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/x.rs|Beta'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/x.rs|Beta'
 OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
 expect_status 1 "a stale waiver is still a finding with the flag on"
 expect_out "waivers in force: none" "and a waiver suppressing nothing is not listed as in force"
@@ -3665,22 +3664,23 @@ OUT="$("$LINTBOX/scripts/task.sh" lint --nonsense 2>&1)"; STATUS=$?
 expect_status 2 "an unknown lint option is a usage error, not a silently ignored flag"
 expect_out "usage: task.sh lint" "and says what the option should have been"
 
-section "lint: rows themselves -- fields, ids, deps, waves, cycles"
+section "lint: rows themselves -- fields, ids, deps, cycles"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|only four fields'
+  'A|-|crate/src/x.rs|Alpha' \
+  'B|-|three fields only'
 expect_status 1 "a row with the wrong field count"
-expect_out "expected 5" "the field-count finding says what it wanted"
+expect_out "expected 4" "the field-count finding says what it wanted"
+expect_out "the wave column is DERIVED on read" "and names why: derived since TOOL-340, never stored"
 
 # A duplicate id under fragments (D69) is a fragment whose ROW names another
 # fragment's id -- two files cannot share a name, so the mismatch check and
 # the duplicate check fire together.
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha'
-printf 'A\t1\t-\tcrate/src/y.rs\tAlpha again\n' > "$LINTBOX/.aurora/tasks.d/B.tsv"
+  'A|-|crate/src/x.rs|Alpha'
+printf 'A\t-\tcrate/src/y.rs\tAlpha again\n' > "$LINTBOX/.aurora/tasks.d/B.tsv"
 OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 1 "a duplicate id"
 expect_out "duplicate id A" "the duplicate is named with both fragments"
@@ -3689,27 +3689,27 @@ expect_out "holds the row 'A'" "which names the row the file misdeclares"
 
 lint_graph \
   '# fixture' \
-  'A|0|GHOST|crate/src/x.rs|Alpha depends on a row that does not exist'
+  'A|GHOST|crate/src/x.rs|Alpha depends on a row that does not exist'
 expect_status 1 "a dep naming a row that does not exist"
 expect_out "not a row in the graph" "the missing dep is named"
 
 lint_graph \
   '# fixture' \
-  'A|3|-|crate/src/x.rs|Alpha in wave 3' \
-  'B|1|A|crate/src/y.rs|Beta in wave 1 depends on it'
-expect_status 1 "a row in a lower wave than its dependency"
-expect_out "FINDING  wave" "the wave inversion is tagged wave"
+  'A|3|-|crate/src/x.rs|Alpha filed in the old five-field shape' \
+  'B|-|A|crate/src/y.rs|Beta, four fields as they stand since TOOL-340'
+expect_status 1 "a row still carrying a stored wave column"
+expect_out "expected 4" "the wave column's last job: no stored column exists"
 
 lint_graph \
   '# fixture' \
-  'A|0|B|crate/src/x.rs|Alpha' \
-  'B|0|A|crate/src/y.rs|Beta'
+  'A|B|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/y.rs|Beta'
 expect_status 1 "a dependency cycle"
 expect_out "FINDING  cycle" "the cycle is reported"
 
 lint_graph \
   '# fixture' \
-  'A|0|A|crate/src/x.rs|Alpha depends on itself'
+  'A|A|crate/src/x.rs|Alpha depends on itself'
 expect_status 1 "a self-dependency"
 expect_out "FINDING  cycle" "a self-dep is a cycle"
 
@@ -3717,9 +3717,9 @@ section "lint: a coherent graph with no overlaps at all is silent"
 
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|A|crate/src/y.rs|Beta' \
-  'C|2|B|-|Gamma owns no files'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|A|crate/src/y.rs|Beta'\
+  'C|B|-|Gamma owns no files'
 expect_status 0 "a coherent graph"
 expect_out "0 finding(s)" "and it says so numerically"
 
@@ -3735,9 +3735,9 @@ echo    "deliberate, reviewed change"
 # would be a finding with worse wording.
 lint_graph \
   '# fixture' \
-  'A|1|C|crate/src/a.rs|Alpha, the middle of the path' \
-  'B|2|A,C|crate/src/b.rs|Beta, whose direct C edge is already implied via A' \
-  'C|0|-|crate/src/c.rs|Gamma'
+  'A|C|crate/src/a.rs|Alpha, the middle of the path'\
+  'B|A,C|crate/src/b.rs|Beta, whose direct C edge is already implied via A'\
+  'C|-|crate/src/c.rs|Gamma'
 expect_status 0 "a kept-but-implied edge is NOT a finding"
 expect_out "OK:" "and the graph lints clean around it"
 expect_out "redundant-edge advisory" "it is LISTED, as information"
@@ -3757,9 +3757,9 @@ expect_eq "$RED_COUNT" "1" "exactly one edge listed, matching the heading's coun
 lint_graph \
   '# fixture' \
   'done: B' \
-  'A|1|C|crate/src/a.rs|Alpha' \
-  'B|2|A,C|crate/src/b.rs|Beta is done, and its implied C edge is the record' \
-  'C|0|-|crate/src/c.rs|Gamma'
+  'A|C|crate/src/a.rs|Alpha'\
+  'B|A,C|crate/src/b.rs|Beta is done, and its implied C edge is the record'\
+  'C|-|crate/src/c.rs|Gamma'
 expect_status 0 "a done row's implied edge is not a finding"
 expect_no_out "redundant-edge advisory" "and it is not listed either -- done deps are history"
 
@@ -3769,9 +3769,9 @@ expect_no_out "redundant-edge advisory" "and it is not listed either -- done dep
 lint_graph \
   '# fixture' \
   'done: D' \
-  'E|1|D|crate/src/e.rs|Echo, ordered after the done row' \
-  'F|2|E,D|crate/src/f.rs|Foxtrot, whose edge onto the done row is implied' \
-  'D|0|-|crate/src/d.rs|Delta, already done'
+  'E|D|crate/src/e.rs|Echo, ordered after the done row'\
+  'F|E,D|crate/src/f.rs|Foxtrot, whose edge onto the done row is implied'\
+  'D|-|crate/src/d.rs|Delta, already done'
 expect_status 0 "an edge onto a done dep is still not a finding"
 expect_out "F          -> D" "but it IS listed -- the row holding the edge is live"
 expect_out "implied via E" "through the live path"
@@ -3780,10 +3780,10 @@ expect_out "implied via E" "through the live path"
 # first witness found, which is enough to act on, and lists the edge once.
 lint_graph \
   '# fixture' \
-  'A|1|D|crate/src/a.rs|Alpha, left of the diamond' \
-  'B|1|D|crate/src/b.rs|Beta, right of the diamond' \
-  'C|2|A,B,D|crate/src/c.rs|Gamma, whose D edge both A and B imply' \
-  'D|0|-|crate/src/d.rs|Delta'
+  'A|D|crate/src/a.rs|Alpha, left of the diamond'\
+  'B|D|crate/src/b.rs|Beta, right of the diamond'\
+  'C|A,B,D|crate/src/c.rs|Gamma, whose D edge both A and B imply'\
+  'D|-|crate/src/d.rs|Delta'
 expect_status 0 "a two-path redundancy is not a finding"
 expect_out "C          -> D" "the edge is listed"
 expect_eq "$(printf '%s\n' "$OUT" | grep -c 'implied via ')" "1" \
@@ -3792,9 +3792,10 @@ expect_eq "$(printf '%s\n' "$OUT" | grep -c 'implied via ')" "1" \
 # ------------------------------------------------------- board order (D70)
 #
 # The order is DERIVED, not maintained: pins first, then not-done rows by
-# transitive not-done dependents (most first), ties by wave then id (natural,
-# so 1.7 beats 1.11), done rows last. Asserted on the LINTBOX because these
-# cases only need fragments and `status`/`next` -- no crate, no git.
+# transitive not-done dependents (most first), ties by derived wave then id
+# (natural, so 1.7 beats 1.11), done rows last. Asserted on the LINTBOX
+# because these cases only need fragments and `status`/`next` -- no crate,
+# no git.
 
 order_ids() { # order_ids <status|next output> -> ids, one per line, in order
   printf '%s\n' "$OUT" | awk '
@@ -3808,21 +3809,21 @@ echo    "id tiebreak is natural (D70) -- the file order the old board hand-kept"
 echo    "is computed now, so it cannot rot"
 
 lint_graph \
-  '1.11|1|-|crate/src/l11.rs|A leaf with a two-digit minor' \
-  '1.7|1|-|crate/src/l7.rs|A leaf with a one-digit minor' \
-  'A|0|-|crate/src/x.rs|Alpha, unblocking two' \
-  'B|1|A|crate/src/y.rs|Beta, unblocking one' \
-  'C|2|B|crate/src/z.rs|Gamma, a chain leaf' \
-  'W|0|-|crate/src/w.rs|A wave-0 leaf'
+  '1.11|-|crate/src/l11.rs|A leaf with a two-digit minor'\
+  '1.7|-|crate/src/l7.rs|A leaf with a one-digit minor'\
+  'A|-|crate/src/x.rs|Alpha, unblocking two'\
+  'B|A|crate/src/y.rs|Beta, unblocking one'\
+  'C|B|crate/src/z.rs|Gamma, a chain leaf'\
+  'W|-|crate/src/w.rs|A depth-0 leaf'
 OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
 expect_status 0 "status on the ordering fixture"
-expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "A B W 1.7 1.11 C" \
-  "unblock count first (A=2, B=1), then wave among the leaves (W=0, the 1.x pair=1, C=2), then NATURAL id (1.7 before 1.11)"
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "A B 1.7 1.11 W C" \
+  "unblock count first (A=2, B=1), then DERIVED wave among the leaves (the 1.x pair=0, W=0, C=2), then NATURAL id (1.7 before 1.11 before W)"
 
 OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
 expect_status 0 "next on the same fixture"
 expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\) (wave [0-9][0-9]*)  --  .*/\1/p' | tr '\n' ' ' | sed 's/ $//')" \
-  "A W 1.7 1.11" "next keeps the derived order over the available subset (waves annotated since TOOL-329)"
+  "A 1.7 1.11 W" "next keeps the derived order over the available subset (waves annotated since TOOL-329, derived-only since TOOL-340)"
 
 mkdir -p "$LINTBOX/.aurora/done"
 : > "$LINTBOX/.aurora/done/A"
@@ -3831,10 +3832,10 @@ mkdir -p "$LINTBOX/.aurora/done"
 # still prints it. The collapse depends on this order being right -- it is a
 # truncation of the tail -- so the two are checked together, not instead.
 OUT="$("$LINTBOX/scripts/task.sh" status --full 2>&1)"; STATUS=$?
-expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B W 1.7 1.11 C A" \
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B 1.7 1.11 W C A" \
   "a DONE row sinks to the bottom, and B inherits the top on its own dependent count"
 OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
-expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B W 1.7 1.11 C" \
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B 1.7 1.11 W C" \
   "and the plain view is that same order with the done tail truncated"
 
 section "board order: pins are the USER's override -- a pinned row leads in the"
@@ -3861,52 +3862,61 @@ expect_out "names W twice" "and the duplicate is reported"
 
 rm -f "$LINTBOX/.aurora/pins" "$LINTBOX/.aurora/done/A"
 
-section "the printed wave is DERIVED, never the stored numeral alone (TOOL-329:"
-echo    "a drifted row prints the correction 'stored -> derived', so the numeral"
-echo    "that steered an evaluation against a false 'wave 36' premise (TOOL-287)"
-echo    "can never again print as a bare fact"
+section "the printed wave is DERIVED on read (TOOL-340): there is no stored"
+echo    "numeral to print -- the 'wave 36' premise that steered an evaluation"
+echo    "(TOOL-287) cannot exist as a bare fact because the numeral is computed"
 
-# The derived wave is LONGEST-PATH DEPTH over the whole graph (roots 0) --
-# the definition TOOL-340 pins for the day the stored column is deleted, so
-# the number printed today survives that deletion unchanged. The stored
-# numeral is an uninvalidated cache of it: TOOL-287's 36 sat below its own
-# chain (the incident), and the early hand-batched waves sit ABOVE their true
-# depth, so the correction runs in both directions. Both shapes print.
+# The derived wave is LONGEST-PATH DEPTH over the whole graph, done rows
+# included (roots 0) -- a deep chain prints its true depth, which is the
+# number a claiming session claims against and the number the D70 sort
+# breaks ties with. A root, then a chain: depths 0, 1, 2, 3 by construction.
 lint_graph \
-  'M|0|-|crate/src/m.rs|Root, whose stored wave agrees' \
-  'N|36|M|crate/src/n.rs|Filed at a hand-batched 36; true depth 1' \
-  'O|36|N|crate/src/o.rs|TOOL-287 shape: stored equal to its OWN dep -- true depth one deeper' \
-  'P|1|O|crate/src/p.rs|Filed at 1 under drifted history; true depth 3'
+  'M|-|crate/src/m.rs|Root' \
+  'N|M|crate/src/n.rs|Depth one' \
+  'O|N|crate/src/o.rs|TOOL-287 shape: a deep chain prints its depth, not a stored 36' \
+  'P|O|crate/src/p.rs|Depth three'
 
 OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
-expect_status 0 "status on the drifted-wave fixture"
-expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="N" {print $2, $3, $4}')" "36 -> 1" \
-  "an inflated row prints 'stored -> derived', the correction made visible"
-expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="O" {print $2, $3, $4}')" "36 -> 2" \
-  "a row at its own dep's stored wave (TOOL-287's shape) prints its true depth"
-expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="P" {print $2, $3, $4}')" "1 -> 3" \
-  "an understated row corrects UPWARD -- the arrow runs both directions"
+expect_status 0 "status on the deep-chain fixture"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="N" {print $2}')" "1" \
+  "a row one deep prints 1"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="O" {print $2}')" "2" \
+  "the TOOL-287 shape prints its true depth, derived on read"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="P" {print $2}')" "3" \
+  "and the chain's end prints three"
 expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="M" {print $2}')" "0" \
-  "and an agreeing row prints the derived numeral alone, unadorned"
+  "and a root prints 0"
 
 OUT="$("$LINTBOX/scripts/task.sh" show O 2>&1)"; STATUS=$?
-expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^wave:  //p')" "36 -> 2" \
-  "show prints the same correction -- the audit view names both numerals"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^wave:  //p')" "2" \
+  "show prints the same derived numeral -- the audit view has one source"
 
 OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
 expect_out "M (wave 0)  --  " "next annotates the derived wave on its pick lines"
+
+# A done row takes part in the derivation (depth runs THROUGH history): with
+# M done, N is available at derived depth 1 -- its depth is inherited from
+# the chain, not restarted among the live rows.
+mkdir -p "$LINTBOX/.aurora/done"
+: > "$LINTBOX/.aurora/done/M"
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="N" {print $2}')" "1" \
+  "a done ancestor still counts toward the derived depth"
+rm -f "$LINTBOX/.aurora/done/M"
 
 # A dependency CYCLE must not hang the derivation: the Kahn walk simply never
 # emits the cycle's rows, and the leftover loop prints them at depth 0 --
 # reporting the cycle is lint's job, not display's.
 lint_graph \
-  'X|0|Y|crate/src/cx.rs|Half of a cycle' \
-  'Y|0|X|crate/src/cy.rs|Other half' \
-  'Z|0|-|crate/src/cz.rs|A root beside it'
+  'X|Y|crate/src/cx.rs|Half of a cycle'\
+  'Y|X|crate/src/cy.rs|Other half'\
+  'Z|-|crate/src/cz.rs|A root beside it'
 OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
 expect_status 0 "status survives a dependency cycle without hanging"
 expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="X" {print $2}')" "0" \
   "a cycle row bottoms out at depth 0 rather than recursing forever"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$1=="Z" {print $2}')" "0" \
+  "and the root beside the cycle still prints -- the sort's own derivation is cycle-safe too (TOOL-340)"
 
 # ------------------------------------------------------- lint: the idea queue
 #
@@ -3930,7 +3940,7 @@ lint_ideas() { # lint_ideas <line>...
     esac
   done
   write_task_rows "$LINTBOX/.aurora" \
-    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name'
+    'A|-|crate/src/x.rs|Alpha, the task a promoted row may name'
   printf '%s\n' \
     '# Synthetic PLAN.md.' \
     '| ID | Decision | Why |' \
@@ -4133,8 +4143,8 @@ section "lint: the two sections are independent -- a broken graph must not"
 echo    "suppress the ideas report, and vice versa"
 
 write_task_rows "$LINTBOX/.aurora" \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta, unordered against Alpha'
+  'A|-|crate/src/x.rs|Alpha'\
+  'B|-|crate/src/x.rs|Beta, unordered against Alpha'
 write_idea_rows "$LINTBOX/.aurora" \
   'IDEA-1|open|tester|a perfectly good row|-'
 rm -f "$LINTBOX/.aurora/waivers"
@@ -4155,7 +4165,7 @@ expect_out "ideas lint: 1 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding
 lint_ideas_raw() { # lint_ideas_raw <tab-separated line>...
   local dir="$LINTBOX/.aurora/ideas.d" line id
   write_task_rows "$LINTBOX/.aurora" \
-    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name'
+    'A|-|crate/src/x.rs|Alpha, the task a promoted row may name'
   printf '%s\n' '| D7 | A decision a settled row may cite | because |' > "$LINTBOX/PLAN.md"
   rm -rf "$dir"
   rm -f "$LINTBOX/.aurora/waivers"
@@ -4232,11 +4242,11 @@ chmod +x "$XREFBOX/scripts/task.sh"
 # Two rows own a `mod.rs` on purpose: a basename several declared paths share
 # identifies no row, and is the one form that must NOT match.
 write_task_rows "$XREFBOX/.aurora" \
-  '0.4|0|-|crate/src/kernel/topo/validate.rs|Topology and validate' \
-  '0.4b|1|0.4|crate/src/kernel/ops|Extrusion, owning a DIRECTORY' \
-  '0.9|1|-|crate/src/kernel/topo/mod.rs|Owns a mod.rs' \
-  '1.9|1|-|crate/src/model/mod.rs|Owns the OTHER mod.rs' \
-  'ZZ-1|1|-|-|A row nothing anywhere mentions'
+  '0.4|-|crate/src/kernel/topo/validate.rs|Topology and validate'\
+  '0.4b|0.4|crate/src/kernel/ops|Extrusion, owning a DIRECTORY'\
+  '0.9|-|crate/src/kernel/topo/mod.rs|Owns a mod.rs'\
+  '1.9|-|crate/src/model/mod.rs|Owns the OTHER mod.rs'\
+  'ZZ-1|-|-|A row nothing anywhere mentions'
 
 
 cat > "$XREFBOX/PLAN.md" <<'EOF'
@@ -4412,8 +4422,8 @@ chmod +x "$MINTBOX/scripts/task.sh"
 make_box_board "$MINTBOX"
 
 write_task_rows "$MINTBOX/.aurora" \
-  'TOOL-7|0|-|scripts/x.sh|The highest TOOL row on this fixture board' \
-  'A|0|-|crate/src/x.rs|A row whose id carries no number at all'
+  'TOOL-7|-|scripts/x.sh|The highest TOOL row on this fixture board'\
+  'A|-|crate/src/x.rs|A row whose id carries no number at all'
 
 
 mint_run() { # mint_run <args...>  -- merged output, like run()
@@ -4872,7 +4882,7 @@ chmod +x "$FILEBOX/scripts/check_citations.sh"
 make_box_board "$FILEBOX"
 
 write_task_rows "$FILEBOX/.aurora" \
-  'X|1|-|scripts/x.sh|a seeded row the file fixtures point at'
+  'X|-|scripts/x.sh|a seeded row the file fixtures point at'
 : > "$FILEBOX/scripts/x.sh"
 # A second real script path nothing owns, so the TOOL-299 filing below lints
 # clean (x.sh is the seeded row's file; re-using it would trip the overlap).
@@ -4924,8 +4934,8 @@ expect_out "FILED $FT" "as FILED <id>"
 expect_out "row:    .aurora/tasks.d/$FT.tsv" "and the row's path"
 expect_out "brief:  PLAN.d/$FT.md" "and the brief stub's path"
 expect_eq "$(cat "$FILEBOX/.aurora/tasks.d/$FT.tsv")" \
-  "$(printf '%s\t2\tX\tscripts/task.sh\ta clean filing' "$FT")" \
-  "the row is five tab-separated fields, wave derived one above the dep's"
+  "$(printf '%s\tX\tscripts/task.sh\ta clean filing' "$FT")" \
+  "the row is FOUR tab-separated fields -- no wave column since TOOL-340"
 expect_eq "$(head -1 "$FILEBOX/PLAN.d/$FT.md")" \
   "### $FT -- a clean filing" "the brief opens with the D71 heading"
 expect_out "0 finding(s)" "lint ran inside the call and is clean"
@@ -4989,7 +4999,7 @@ expect_out "FINDING  overlap" "the finding is printed"
 expect_out "$FO + X" "naming both rows"
 expect_out "the row stays on disk" "and says the row is NOT rolled back"
 expect_eq "$(cat "$FILEBOX/.aurora/tasks.d/$FO.tsv")" \
-  "$(printf '%s\t0\t-\tscripts/x.sh\tcollides with X' "$FO")" \
+  "$(printf '%s\t-\tscripts/x.sh\tcollides with X' "$FO")" \
   "the row IS still on disk, ready to be edited"
 if [[ -f "$FILEBOX/PLAN.d/$FO.md" ]]; then
   pass "and its brief stub too"
@@ -5050,7 +5060,7 @@ SELFBOX="$SANDBOX/selfbox"
 mkdir -p "$SELFBOX/scripts" "$SELFBOX/.aurora/tasks.d"
 cp "$SCRIPT_UNDER_TEST" "$SELFBOX/scripts/task.sh"
 chmod +x "$SELFBOX/scripts/task.sh"
-printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$SELFBOX/.aurora/tasks.d/A.tsv"
+printf 'A\t-\tcrate/src/x.rs\tAlpha\n' > "$SELFBOX/.aurora/tasks.d/A.tsv"
 # A STAND-IN suite, never the real one: `task.sh selftest` run from inside the
 # real suite is unbounded recursion. What is under test is the DISPATCH -- the
 # sibling is exec'd, its arguments reach it, its exit code comes back out.
@@ -5116,7 +5126,7 @@ BOOTBOX="$SANDBOX/bootroot/repo"
 mkdir -p "$BOOTBOX/scripts" "$BOOTBOX/.aurora/tasks.d"
 cp "$SCRIPT_UNDER_TEST" "$BOOTBOX/scripts/task.sh"
 chmod +x "$BOOTBOX/scripts/task.sh"
-printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$BOOTBOX/.aurora/tasks.d/A.tsv"
+printf 'A\t-\tcrate/src/x.rs\tAlpha\n' > "$BOOTBOX/.aurora/tasks.d/A.tsv"
 git init --quiet "$BOOTBOX"
 # Legacy scratch from the pre-D73 world: one mint reservation, one claim lock.
 mkdir -p "$BOOTBOX/.aurora/ids/TOOL-77"
@@ -5166,7 +5176,7 @@ NOBOARD="$SANDBOX/noboard"
 mkdir -p "$NOBOARD/scripts" "$NOBOARD/.aurora/tasks.d"
 cp "$SCRIPT_UNDER_TEST" "$NOBOARD/scripts/task.sh"
 chmod +x "$NOBOARD/scripts/task.sh"
-printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$NOBOARD/.aurora/tasks.d/A.tsv"
+printf 'A\t-\tcrate/src/x.rs\tAlpha\n' > "$NOBOARD/.aurora/tasks.d/A.tsv"
 git init --quiet "$NOBOARD"
 
 OUT="$(env -u AURORA_AGENT "$NOBOARD/scripts/task.sh" session corona 2>&1)"; STATUS=$?
@@ -5198,9 +5208,9 @@ cp "$SCRIPT_UNDER_TEST" "$IDBOX/scripts/task.sh"
 chmod +x "$IDBOX/scripts/task.sh"
 
 write_task_rows "$IDBOX/.aurora" \
-  '2.1|0|-|crate/src/two_one.rs|Two-one, whose 2.10 does not exist' \
-  '3.1|0|-|crate/src/three_one.rs|Three-one, the row that used to answer for 3.10' \
-  '3.10|0|3.1|crate/src/three_ten.rs|Three-ten, a distinct row with a distinct file'
+  '2.1|-|crate/src/two_one.rs|Two-one, whose 2.10 does not exist'\
+  '3.1|-|crate/src/three_one.rs|Three-one, the row that used to answer for 3.10'\
+  '3.10|3.1|crate/src/three_ten.rs|Three-ten, a distinct row with a distinct file'
 
 
 id_run() { # id_run <args...>
@@ -6728,8 +6738,8 @@ echo    "from (TOOL-66, promotes IDEA-188)"
 # Two throwaway rows whose workspaces are sweepable the moment they exist:
 # created at the board tip, clean, never claimed. The row files are primary
 # working-tree fixtures only, removed again below (the W-soak pattern).
-printf 'SW1\t0\t-\tnotes/sw1.md\tSweep fixture one\n' > "$COMMITBOX/.aurora/tasks.d/SW1.tsv"
-printf 'SW2\t0\t-\tnotes/sw2.md\tSweep fixture two\n' > "$COMMITBOX/.aurora/tasks.d/SW2.tsv"
+printf 'SW1\t-\tnotes/sw1.md\tSweep fixture one\n' > "$COMMITBOX/.aurora/tasks.d/SW1.tsv"
+printf 'SW2\t-\tnotes/sw2.md\tSweep fixture two\n' > "$COMMITBOX/.aurora/tasks.d/SW2.tsv"
 wsp workspace SW1 corona.20260809-000000-aaa
 expect_status 0 "sweep fixture workspace one"
 WS_SW1="$WS_PATH"
@@ -6808,7 +6818,7 @@ section "workspace: TWENTY at once (the Stage B acceptance count) -- each"
 echo    "created in well under a second, each isolated by construction"
 
 for i in $(seq 1 20); do
-  printf 'W%02d\t0\t-\tcrate/src/w%02d.rs\tWorkspace soak row %02d\n' "$i" "$i" "$i" \
+  printf 'W%02d\t-\tcrate/src/w%02d.rs\tWorkspace soak row %02d\n' "$i" "$i" "$i" \
     > "$COMMITBOX/.aurora/tasks.d/W$(printf '%02d' "$i").tsv"
 done
 W_FAILED=0
@@ -6856,7 +6866,7 @@ expect_status 0 "the primary fast-forwards to the landed line first"
 # invalidate the workspace's cargo cache, so regates measure the landing
 # protocol rather than ten cold rebuilds.
 for i in $(seq 1 10); do
-  printf 'K%02d\t0\t-\tnotes/k%02d.md\tLand soak row %02d\n' "$i" "$i" "$i" \
+  printf 'K%02d\t-\tnotes/k%02d.md\tLand soak row %02d\n' "$i" "$i" "$i" \
     > "$COMMITBOX/.aurora/tasks.d/K$(printf '%02d' "$i").tsv"
 done
 cgit add -A >/dev/null 2>&1
@@ -6974,11 +6984,11 @@ echo    "workspace's own checkout can see them"
 
 cbox sync
 expect_status 0 "the primary fast-forwards to the soak's landed line first"
-printf 'FT1\t0\t-\tnotes/ft1.md\tFusion fixture: the green start and finish\n' \
+printf 'FT1\t-\tnotes/ft1.md\tFusion fixture: the green start and finish\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT1.tsv"
-printf 'FT2\t0\t-\tnotes/ft2.md\tFusion fixture: a contested start\n' \
+printf 'FT2\t-\tnotes/ft2.md\tFusion fixture: a contested start\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT2.tsv"
-printf 'FT3\t0\t-\tnotes/ft3.md\tFusion fixture: a finish stopped at the commit guard\n' \
+printf 'FT3\t-\tnotes/ft3.md\tFusion fixture: a finish stopped at the commit guard\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT3.tsv"
 cgit add -A >/dev/null 2>&1
 cgit commit -qm "fusion fixture rows" >/dev/null 2>&1
@@ -7084,12 +7094,12 @@ echo    "tree is refused with the tree it looked in NAMED (IDEA-192, hit twice)"
 # `unknown task` for an id on screen. Both measured incidents recovered by
 # hand (TOOL-69 2026-08-11, PERF-3 2026-08-12).
 mkdir -p "$COMMITBOX/PLAN.d"
-printf 'FT4\t0\t-\tnotes/ft4.md\tFiled in the primary, before its workspace existed\n' \
+printf 'FT4\t-\tnotes/ft4.md\tFiled in the primary, before its workspace existed\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT4.tsv"
 printf '### FT4 -- a brief filed beside its row\n' > "$COMMITBOX/PLAN.d/FT4.md"
 # ...and a row that is NOBODY's business here: containment is the whole safety
 # of the carry, so a general untracked sweep would be the D75 violation.
-printf 'FT9\t0\t-\tnotes/ft9.md\tAn unrelated filing that must not be dragged along\n' \
+printf 'FT9\t-\tnotes/ft9.md\tAn unrelated filing that must not be dragged along\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT9.tsv"
 
 cbox start FT4 corona.20260809-000000-aaa
@@ -7110,7 +7120,7 @@ expect_status 0 "the workspace's own show finds the carried row (this exited 2)"
 expect_out "a brief filed beside its row" "and prints the brief that came with it"
 
 # The rule the skills now state, exercised: a row filed INSIDE the workspace.
-printf 'FT5\t0\t-\tnotes/ft5.md\tFiled from inside the workspace, per TOOL-97\n' \
+printf 'FT5\t-\tnotes/ft5.md\tFiled from inside the workspace, per TOOL-97\n' \
   > "$WORKBASE/FT4/.aurora/tasks.d/FT5.tsv"
 printf '### FT5 -- filed where the claim is\n' > "$WORKBASE/FT4/PLAN.d/FT5.md"
 wbox "$WORKBASE/FT4" show FT5
@@ -7120,7 +7130,7 @@ expect_out "filed where the claim is" "brief included"
 section "TOOL-97: the refusal NAMES the tree -- a bare 'unknown task' for an"
 echo    "id the agent can see on screen is what sent two sessions hunting"
 
-printf 'FT6\t0\t-\tnotes/ft6.md\tFiled in the primary AFTER the cut, so nothing carried it\n' \
+printf 'FT6\t-\tnotes/ft6.md\tFiled in the primary AFTER the cut, so nothing carried it\n' \
   > "$COMMITBOX/.aurora/tasks.d/FT6.tsv"
 wbox "$WORKBASE/FT4" show FT6
 expect_status 2 "a row that reached only the primary is still unknown in the workspace"

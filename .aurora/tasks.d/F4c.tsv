@@ -1,1 +1,1 @@
-F4c	9	4.1	crate/src/wasm_api.rs	The starter scene is in no document, so it exports as nothing and does not survive a save: add_solid mints a ByCaller solid and every walk that matters is over document.elements() -- brief in PLAN.md
+F4c	4.1	crate/src/wasm_api.rs	The starter scene is in no document, so it exports as nothing and does not survive a save: add_solid mints a ByCaller solid and every walk that matters is over document.elements() -- brief in PLAN.md

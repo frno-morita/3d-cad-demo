@@ -1,1 +1,1 @@
-TOOL-309	2	TOOL-307	crate/src/kernel/tess.rs	Strided heightfield: assert the vertex-is-a-measured-sample invariant beside the triangle-count pin -- a stride bug interpolating vertices passes the count today
+TOOL-309	TOOL-307	crate/src/kernel/tess.rs	Strided heightfield: assert the vertex-is-a-measured-sample invariant beside the triangle-count pin -- a stride bug interpolating vertices passes the count today

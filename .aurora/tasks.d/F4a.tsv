@@ -1,1 +1,1 @@
-F4a	8	F4,F7	crate/src/persist/export/gltf.rs	glTF export drops Element::color_override, so every object renders in the viewer default material and P5 pinned colour is invisible in the one format built to show it -- brief in PLAN.md
+F4a	F4,F7	crate/src/persist/export/gltf.rs	glTF export drops Element::color_override, so every object renders in the viewer default material and P5 pinned colour is invisible in the one format built to show it -- brief in PLAN.md

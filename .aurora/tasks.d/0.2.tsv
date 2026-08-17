@@ -1,1 +1,1 @@
-0.2	1	0.1	crate/src/kernel/geotrait.rs,crate/src/kernel/geom	Geometry traits + Line/Arc/Plane impls, mirroring truck-geotrait shapes
+0.2	0.1	crate/src/kernel/geotrait.rs,crate/src/kernel/geom	Geometry traits + Line/Arc/Plane impls, mirroring truck-geotrait shapes

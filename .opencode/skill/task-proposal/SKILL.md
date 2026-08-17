@@ -85,18 +85,18 @@ mints the id, writes the row, opens the `PLAN.d/<id>.md` brief stub with the
 the row file, the brief, `lint`), and the read-back between them burned ids.
 `--deps` and `--files` are required and are **refused rather than guessed**,
 because a wrong `files:` column is the one field that can put two agents in
-one file. The wave is derived for you (never below a dependency's, one above
-the highest when it has deps). A finding is reported **with the row still
-written** — edit the row and re-run `lint`; a refusal *before* the write
-burns the mint in the same call, so nothing is ever reserved unfilled. The
-command does **not** invent design notes: filling the brief's four sections
-is still your work.
+one file. The row carries **no wave** — the numeral is a pure function of the
+dep graph, derived on read (TOOL-340), never stored. A finding is reported
+**with the row still written** — edit the row and re-run `lint`; a refusal
+*before* the write burns the mint in the same call, so nothing is ever
+reserved unfilled. The command does **not** invent design notes: filling the
+brief's four sections is still your work.
 
 Then fill the brief (below), and stop. **Do not claim what you just filed.**
 
 ## Row format (the hand-written route)
 
-A row is ONE FILE: `.aurora/tasks.d/<id>.tsv`, holding a single line of five
+A row is ONE FILE: `.aurora/tasks.d/<id>.tsv`, holding a single line of four
 **tab**-separated fields whose first field equals the filename's stem (`lint`
 checks both — D69). `file` writes exactly this; the hand-written route below
 stays documented and stays working for the cases that are not a plain
@@ -104,7 +104,7 @@ follow-up (a row whose id is a roadmap phase number like `3.1`, which is
 read off the roadmap rather than minted).
 
 ```
-id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
+id <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
 ```
 
 - **id** — `TOOL-<n>` for tooling and process work, and the number is
@@ -122,9 +122,6 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   only trace of why a number nobody may reuse exists, and lint reports it as
   burned rather than `mint-stale` (TOOL-80). So file the row in the same
   breath, and never hand-pick to "save" a number.
-- **wave** — the priority band. Never lower than the highest wave among its
-  `deps`. If it depends on nothing and unblocks nothing, it belongs in the wave
-  its files belong to, at the bottom. (`file` derives this.)
 - **deps** — real ordering constraints only, comma separated, `-` for none. A dep
   you add "to be safe" serialises two agents for nothing.
 - **files** — every file or directory the task may edit, comma separated. A
@@ -186,7 +183,8 @@ unaffected either way — ids are allocated on the board, not in a tree.
 
 There is no position to choose (D70): `status`/`next` DERIVE the order —
 the user's pins first, then not-done rows by how many not-done rows each
-transitively unblocks, ties by wave then id, done rows last. A leaf is still
+transitively unblocks, ties by derived wave (dependency depth, TOOL-340) then
+id, done rows last. A leaf is still
 the right pick only for a surplus agent; the sort now says so mechanically,
 and misplacing a row stopped being possible. If the user wants a row jumped
 past the derived order, that is a pin in `.aurora/pins` — the user's file,
@@ -213,15 +211,16 @@ no string comparison catches (`crate/src/model` against
 **transitively**, rather than leaving you to trace it. Direct or transitive both
 count: `0.2` and `SETUP-2` share `geotrait.rs` and are ordered through
 `0.2 -> 0.1 -> SETUP-2`, while `0.8` depends on `0.7` directly because both own
-`renderer.rs`. It checks the rest of the row format too — five fields, unique
-ids, `deps` naming rows that exist, a `wave` no lower than its dependencies', and
-cycles.
+`renderer.rs`. It checks the rest of the row format too — four fields, unique
+ids, `deps` naming rows that exist, and cycles. (The wave column is gone since
+TOOL-340 — the numeral is derived on read, so "wave below a dependency's" can
+no longer exist to check.)
 
 A clean run exits 0 and ends each section with **`0 finding(s)`**:
 
 ```
 graph lint: 248 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding(s)
-OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path.
+OK: fields, ids and deps check out, and every overlapping file pair is ordered by a dependency path.
 ```
 
 **Read the last number, not the waived one.** Anything other than `0` in the
@@ -238,8 +237,8 @@ you.
 
 **Fix the row, not the lint.** Add the dep edge in the direction the work must
 happen, or narrow one row's `files` column. A **wave difference is not
-enforcement** — `next` merely *prefers* lower waves, and any available row can be
-claimed by anyone. Waiving is for the rare pair of **not-done** rows that
+enforcement** — `next` merely *prefers* shallower rows, and any available row
+can be claimed by anyone. Waiving is for the rare pair of **not-done** rows that
 genuinely cannot be ordered: a `# lint-waive: overlap <idA> <idB>  -- why` line
 in `.aurora/waivers` (D69). An overlap with a **done** side is not reported at
 all since `TOOL-96` — the done row will never be edited again, so it owes

@@ -1,1 +1,1 @@
-TOOL-81	9	-	.aurora/waivers	On/after 2026-08-12 waive mint-stale TOOL-70/71/72 (burned by airglow 2026-08-11, rows unfileable under dir locks): paste the brief's three lines into .aurora/waivers; moot if TOOL-80 already keeps lint green
+TOOL-81	-	.aurora/waivers	On/after 2026-08-12 waive mint-stale TOOL-70/71/72 (burned by airglow 2026-08-11, rows unfileable under dir locks): paste the brief's three lines into .aurora/waivers; moot if TOOL-80 already keeps lint green

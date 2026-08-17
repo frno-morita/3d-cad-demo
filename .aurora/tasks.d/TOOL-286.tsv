@@ -1,1 +1,1 @@
-TOOL-286	10	TOOL-115	crate-service/src/report.rs,crate-service/src/json.rs	service report: schema version, integer milliunits, quantities + findings + lineage JSON
+TOOL-286	TOOL-115	crate-service/src/report.rs,crate-service/src/json.rs	service report: schema version, integer milliunits, quantities + findings + lineage JSON

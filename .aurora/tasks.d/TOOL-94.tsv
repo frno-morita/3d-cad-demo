@@ -1,1 +1,1 @@
-TOOL-94	9	SETUP-3,0.7d,TOOL-89	crate/src/camera.rs	OrbitCamera::pixels_per_metre_at recomputes eye() and forward() per call -- four sin_cos and a normalize -- and Snapper::best calls it per candidate per pointer move: 37 ns against 1 ns hoisted
+TOOL-94	SETUP-3,0.7d,TOOL-89	crate/src/camera.rs	OrbitCamera::pixels_per_metre_at recomputes eye() and forward() per call -- four sin_cos and a normalize -- and Snapper::best calls it per candidate per pointer move: 37 ns against 1 ns hoisted

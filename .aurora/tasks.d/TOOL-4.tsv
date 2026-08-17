@@ -1,1 +1,1 @@
-TOOL-4	1	TOOL-3	scripts/task.sh	done: gate on wasm32 build too (host tests cannot see wasm-gated files); claim: warn on duplicate owner
+TOOL-4	TOOL-3	scripts/task.sh	done: gate on wasm32 build too (host tests cannot see wasm-gated files); claim: warn on duplicate owner
