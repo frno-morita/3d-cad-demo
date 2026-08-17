@@ -438,6 +438,7 @@ die_unknown_task() { # die_unknown_task <id>
 #
 #   pinned not-done rows        (.aurora/pins, the USER's override, its order)
 #   -> not-done rows            by transitive NOT-done dependents, most first
+#      ties by kind             (PRODUCT rows before coordination-only, TOOL-342)
 #      ties by derived wave      (dependency depth, lower first)
 #      ties by id               (natural order, so 1.7 sorts before 1.11)
 #   -> done rows                id order, at the bottom
@@ -447,6 +448,27 @@ die_unknown_task() { # die_unknown_task <id>
 # the cubic reachability pass free. The key is emitted as a fixed-width
 # prefix and sorted bytewise, because BSD sort has no -V and bash 3.2 is
 # still the floor.
+#
+# The kind key (TOOL-342): a row whose files column touches ONLY coordination
+# paths sorts below one touching any product path, within the same
+# dependent-count class -- the 2026-08-16 burst put ~15 tooling/doc rows in
+# the wave-0 band and `next` read board-maintenance first on a filing day.
+# The classification is path-prefix matching on the files column the row
+# already carries (D41: a stored kind: field would be derivable data stored
+# -- TOOL-340's whole subject), display-only (next's availability logic is
+# untouched), and pins still lead everything (TOOL-300 was exactly a pinned
+# coordination row). COORD_PREFIXES is THE classification -- one constant,
+# shared by the awk below; any future row-kind (a probes/measurements class)
+# lands as one more prefix set, one more sort key, no schema change (D12).
+# Coordination-only path prefixes (TOOL-342): a row whose every files: entry
+# falls under one of these sorts below product rows at equal dependent count.
+# This constant IS the classification -- add a future row-kind here, never a
+# per-row field. Matching is by path prefix at a boundary: `PLAN.md` matches
+# itself only, a trailing `X/` matches the whole subtree, so `.opencode/`
+# covers `.opencode/skill/...` and `scripts/task.sh` never catches
+# `scripts/task.sh.bak`.
+COORD_PREFIXES='.aurora/ PLAN.d/ PLAN.md .opencode/ scripts/task.sh scripts/task_selftest.sh SESSIONS.d/'
+
 ordered_rows() {
   local -a files=()
   local f done_list="" pins_list=""
@@ -462,7 +484,7 @@ ordered_rows() {
   if [[ -f "$PINS" ]]; then
     pins_list="$(grep -v -e '^#' -e '^[[:space:]]*$' "$PINS" | tr '\n' ' ')" || pins_list=""
   fi
-  awk -F'\t' -v done_list="$done_list" -v pins_list="$pins_list" '
+  awk -F'\t' -v done_list="$done_list" -v pins_list="$pins_list" -v coord_prefixes="$COORD_PREFIXES" '
     function natkey(s,   out, i, c, num) {
       out = ""; num = ""
       for (i = 1; i <= length(s); i++) {
@@ -480,6 +502,26 @@ ordered_rows() {
       npl = split(pins_list, pl, /[ \t]+/)
       np = 0
       for (i = 1; i <= npl; i++) if (pl[i] != "") { np++; pin[pl[i]] = np }
+      ncp = split(coord_prefixes, cp, /[ \t]+/)
+    }
+    # 1 when EVERY files: entry sits under a coordination prefix (TOOL-342);
+    # 0 for a product row, and for the "-" placeholder (no files named --
+    # never demoted on a technicality). Prefix match at a boundary: "PLAN.md"
+    # matches only itself, a trailing-slash prefix covers its whole subtree.
+    function iskind(files_csv,   nf, f, k, p, one, i) {
+      if (files_csv == "-" || files_csv == "") return 0
+      nf = split(files_csv, f, ",")
+      for (i = 1; i <= nf; i++) {
+        one = 0
+        for (k = 1; k <= ncp; k++) {
+          p = cp[k]
+          if (p == "") continue
+          if (p == "PLAN.md") { if (f[i] == p) one = 1 }
+          else if (substr(f[i], 1, length(p)) == p) one = 1
+        }
+        if (!one) return 0
+      }
+      return 1
     }
     FNR == 1 { took = 0 }
     /^#/ { next }
@@ -487,7 +529,7 @@ ordered_rows() {
     took == 1 { next }   # one row per fragment; extras are lint findings
     {
       took = 1
-      nid++; ids[nid] = $1; deps[$1] = $2; line[$1] = $0
+      nid++; ids[nid] = $1; deps[$1] = $2; filescol[$1] = $3; line[$1] = $0
     }
     END {
       for (i = 1; i <= nid; i++) {
@@ -560,7 +602,7 @@ ordered_rows() {
           if ((o in done) || o "" == id "") continue
           if ((o, id) in reach) cnt++
         }
-        printf "2~%05d~%05d~%s\t%s\n", 99999 - cnt, dwv[id] + 0, natkey(id), line[id]
+        printf "2~%05d~%d~%05d~%s\t%s\n", 99999 - cnt, iskind(filescol[id]), dwv[id] + 0, natkey(id), line[id]
       }
     }
   ' "${files[@]}" | LC_ALL=C sort -t'	' -k1,1 | cut -f2-

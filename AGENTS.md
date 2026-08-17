@@ -432,6 +432,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
+| `./scripts/task.sh selftest` | Run `scripts/task_selftest.sh` (the task-graph suite). **Run it backgrounded with a log, never in the foreground of a tool call** — it is minutes long by design, and a wedged fixture otherwise burns the turn to the harness timeout with nothing captured: `nohup bash scripts/task_selftest.sh > /tmp/selftest.log 2>&1 &`, then poll `kill -0 <pid> 2>/dev/null && echo running || echo done` and read the log. (Measured 2026-08-17: an awk function missing a loop variable from its local list clobbered the caller's loop counter and printed one row in an infinite loop, wedging the downstream `sort`/`cut` on a pipe that never closed.) |
 | `./scripts/task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>` | File a follow-up row: mint + write row/brief + lint in one call (TOOL-98) |
 | `./scripts/task.sh start <id> <who>` | Open the session: mint + claim + workspace in one call (TOOL-76) |
 | `./scripts/task.sh finish <id> <who> -m "…"` | Close it: commit + land + the D18 queue block, in one call (TOOL-76) |

@@ -3862,6 +3862,45 @@ expect_out "names W twice" "and the duplicate is reported"
 
 rm -f "$LINTBOX/.aurora/pins" "$LINTBOX/.aurora/done/A"
 
+section "board order: at equal dependent count and wave a PRODUCT row leads a"
+echo    "coordination-only one (TOOL-342) -- a filing day must not read"
+echo    "board-maintenance first; pins still outrank the classification"
+
+# Product and coordination rows, all roots (wave 0, zero dependents each):
+# absent the kind key the id tiebreak alone would order them 1.8 1.9 C W.
+lint_graph \
+  'C|-|scripts/task.sh|Coordination row, unblocking one'\
+  'D|C|scripts/task_selftest.sh|Its dependent, also coordination'\
+  '1.8|-|scripts/task.sh|A coordination leaf with a low id'\
+  '1.9|-|crate/src/l9.rs|A product leaf'\
+  'W|-|crate/src/w.rs|Another product leaf'
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status on the kind-classification fixture"
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "C 1.9 W 1.8 D" \
+  "C leads on dependent count; at count 0 the product rows (1.9, W) lead the coordination leaf 1.8 despite the id tiebreak, and D sinks on its derived wave"
+OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
+expect_status 0 "next on the same fixture"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\) (wave [0-9][0-9]*)  --  .*/\1/p' | tr '\n' ' ' | sed 's/ $//')" \
+  "C 1.9 W 1.8" "next holds the same kind ordering over the available subset (D is blocked)"
+
+# A PINNED coordination row still leads: the classification is a tiebreak
+# INSIDE the unpinned band, never an override of the user's pins.
+printf '%s\n' '1.8' > "$LINTBOX/.aurora/pins"
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "1.8 C 1.9 W D" \
+  "a pinned coordination row still leads -- the kind key never overrides the user's pins"
+rm -f "$LINTBOX/.aurora/pins"
+
+# A pure-coordination board keeps its old order exactly: the key is 1 for
+# every row, so the dependent-count/wave/id tiebreaks decide untouched.
+lint_graph \
+  'S|-|scripts/task.sh|A scripts leaf'\
+  'T|-|.aurora/tasks.d|A tasks.d leaf'
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status on a pure-coordination board"
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "S T" \
+  "a pure-coordination board is unchanged in order -- same key everywhere, id decides"
+
 section "the printed wave is DERIVED on read (TOOL-340): there is no stored"
 echo    "numeral to print -- the 'wave 36' premise that steered an evaluation"
 echo    "(TOOL-287) cannot exist as a bare fact because the numeral is computed"
