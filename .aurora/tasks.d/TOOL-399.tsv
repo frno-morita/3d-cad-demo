@@ -1,1 +1,1 @@
-TOOL-399	TOOL-395	scripts/task.sh,scripts/task_selftest.sh	Extract awk_lint_body (842 lines, :2224) to scripts/lint.awk read at runtime; selftest pins the lint legs unchanged
+TOOL-399	TOOL-388,TOOL-389,TOOL-392,TOOL-395,TOOL-396,TOOL-398,TOOL-400	scripts/task.sh,scripts/task_selftest.sh	Extract awk_lint_body (842 lines, :2224) to scripts/lint.awk read at runtime; selftest pins the lint legs unchanged

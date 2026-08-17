@@ -1,1 +1,1 @@
-TOOL-400	TOOL-395	scripts/task.sh	Print the closure input size (nid) in status/roadmap/lint output headers: the 27G wedge was invisible because nid is never surfaced
+TOOL-400	TOOL-388,TOOL-389,TOOL-392,TOOL-393,TOOL-395	scripts/task.sh	Print the closure input size (nid) in status/roadmap/lint output headers: the 27G wedge was invisible because nid is never surfaced

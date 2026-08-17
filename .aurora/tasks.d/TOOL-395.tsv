@@ -1,1 +1,1 @@
-TOOL-395	-	scripts/task.sh,scripts/task_selftest.sh	ordered_rows: drop the Warshall closure (rank by dwv + direct dependent count), BFS in status, live-id compaction + pass/pair cap in lint
+TOOL-395	TOOL-388,TOOL-389,TOOL-392,TOOL-393	scripts/task.sh,scripts/task_selftest.sh	ordered_rows: drop the Warshall closure (rank by dwv + direct dependent count), BFS in status, live-id compaction + pass/pair cap in lint
