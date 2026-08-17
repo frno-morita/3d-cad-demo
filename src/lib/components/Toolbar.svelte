@@ -1,5 +1,6 @@
 <script lang="ts">
   import Box from "@lucide/svelte/icons/box";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
   import Maximize from "@lucide/svelte/icons/maximize";
   import Redo2 from "@lucide/svelte/icons/redo-2";
   import Trash2 from "@lucide/svelte/icons/trash-2";
@@ -465,6 +466,45 @@
   </Button>
 
   <div class="flex-1"></div>
+
+  <!--
+    The help door (`TOOL-371`). Until this row the command catalogue opened only
+    for a user who typed `Commands` — help behind knowing help exists — and about
+    ten of the registered commands have no click affordance anywhere, so a
+    mouse-only seat could not find them at all.
+
+    **It opens the overlay `TOOL-222` already built** (AppShell.svelte), now
+    carrying the gesture, key and snap cheatsheet as well as the catalogue. No
+    second surface, and no second copy of the registry: the rows are the core's
+    own `commandCatalog`, read once at `attach`.
+
+    **Not `commandInput("Commands")`, and so not gated on `idle`.** Every other
+    button on these two rows submits its label and is therefore closed while a
+    command runs — mid-command the string is an *answer* to the pending prompt.
+    Help must survive exactly that moment, and it can: `toggleCommandHelp`
+    touches no core state (see state.svelte.ts), so it is also live before the
+    renderer has attached, when the catalogue section simply has nothing to list.
+
+    **Icon-only, and before Clear rather than after it.** This bar already fills
+    a 1440px window (see the draw-toolbar comment below), so the door costs 28px
+    instead of a labelled button's width; `aria-label` carries the name a screen
+    reader needs, and `aria-expanded` both states the disclosure and is what the
+    ghost variant tints while the panel is up. Clear keeps the end of the row it
+    has held since `2.5`, because moving a destructive button is how a learned
+    aim lands on the wrong control.
+  -->
+  <Button
+    variant="ghost"
+    size="icon-sm"
+    title="Help: mouse gestures, keys, object snaps and every command (or type Commands)"
+    aria-label="Help"
+    aria-expanded={aurora.showCommands}
+    onclick={() => aurora.toggleCommandHelp()}
+  >
+    <CircleQuestionMark />
+  </Button>
+
+  <Separator orientation="vertical" class="mx-1 !h-5" />
 
   <Button
     variant="ghost"

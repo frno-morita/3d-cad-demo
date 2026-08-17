@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { aurora } from "$lib/aurora/state.svelte";
+  import { aurora, KEY_BINDINGS, POINTER_GESTURES, SNAP_KINDS } from "$lib/aurora/state.svelte";
   import CommandLine from "./CommandLine.svelte";
   import ObjectPanel from "./ObjectPanel.svelte";
   import RecoveryPrompt from "./RecoveryPrompt.svelte";
@@ -94,11 +94,21 @@
     if (event.key === "Escape") {
       // Rhino's order, across presses: the first Escape cancels the running
       // command, the next deselects. `cancelCommand` runs when idle too, for
-      // its documented idle half — clearing a leftover error message. The
-      // `Commands` overlay (TOOL-222) joins the same press: an answer panel
-      // is not a mode, so it goes first and the command line is untouched.
+      // its documented idle half — clearing a leftover error message.
       event.preventDefault();
-      aurora.showCommands = false;
+      // The help panel is the first rung of that ladder and takes the press
+      // alone (TOOL-371). It used to ride the same press as the cancel, which
+      // was harmless while the panel could only be raised by a submission that
+      // had already finished — but the header's `?` button raises it *during* a
+      // command, and Escape-to-close-the-help would then throw away the command
+      // the user opened help to finish. So: panel down, nothing else, and a
+      // second Escape does what it always did. This is also what TOOL-222's own
+      // comment here claimed and the code did not — "an answer panel is not a
+      // mode, so it goes first and the command line is untouched".
+      if (aurora.showCommands) {
+        aurora.showCommands = false;
+        return;
+      }
       const running = aurora.prompt.command !== undefined;
       aurora.cancelCommand();
       if (!running) aurora.clearSelection();
@@ -323,22 +333,122 @@
 
   {#if aurora.showCommands}
     <!--
-      The `Commands` listing (TOOL-222): the registry's canonical names and
-      aliases, scrollable, over the viewport the way the completion dropdown
-      hangs over the canvas — existing furniture, not a new surface. Rows are
-      the core's own `commandCatalog` verbatim, so a command registered
-      tomorrow is listed with no edit here; the typed command's one-line
-      answer still rides `prompt.error` for the seat that stays on the line.
-      Escape (the shell's keydown) or any later submission lowers it.
+      The help panel (TOOL-222's `Commands` listing, widened by TOOL-371):
+      the registry's canonical names and aliases, scrollable, over the viewport
+      the way the completion dropdown hangs over the canvas — existing
+      furniture, not a new surface. Command rows are the core's own
+      `commandCatalog` verbatim, so a command registered tomorrow is listed
+      with no edit here; the typed command's one-line answer still rides
+      `prompt.error` for the seat that stays on the line. Escape (the shell's
+      keydown), the header's `?` button, or any later submission lowers it.
+
+      **What TOOL-371 added is the three sections above the catalogue**, and
+      their order is the change with a cost worth naming. Typing `Commands`
+      used to put the catalogue at the top of the panel; it is now one heading
+      down. That is the right way round for the door this row built: a user who
+      types `Commands` has already discovered the command language, while the
+      one who clicks `?` is looking for the gestures and keys — and those are
+      stated *nowhere else* a mouse can reach except the viewport legend's one
+      line. The catalogue is still in the same panel, one scroll below, and the
+      typed route still shows the core's own sentence in the prompt.
+
+      Rows come from the tables in `state.svelte.ts` rather than being spelled
+      here, so the viewport legend can later render the same gestures instead
+      of keeping a third copy; the snap rows are `SNAP_KINDS` itself, the very
+      table the snap bar's buttons are built from, so this panel cannot come to
+      list a snap the bar does not offer.
+
+      `data-slot` keeps TOOL-222's name — briefs cite it, and renaming an
+      attribute nothing queries would cost a citation and buy nothing.
+
+      **`top-[7.25rem]` clears the chrome instead of covering it**: 7.25rem is
+      the command line's `h-9`, the header's `h-11` and the draw row's `h-9`
+      added up (36 + 44 + 36 px), so the panel starts where the viewport does.
+      TOOL-222's `top-12` put it *over* the header and the Draw buttons, which
+      was survivable for a listing raised by typing and is not for one whose
+      whole purpose is to name the controls the user should reach for next.
     -->
     <div
-      class="bg-popover text-popover-foreground absolute top-12 left-3 z-40 max-h-[60vh] w-80 overflow-y-auto rounded-lg border p-2 shadow-md"
+      class="bg-popover text-popover-foreground absolute top-[7.25rem] left-3 z-40 max-h-[60vh] w-96 space-y-3 overflow-y-auto rounded-lg border p-3 shadow-md"
       data-slot="commands-listing"
     >
-      <div class="text-muted-foreground px-1 pb-1 text-xs font-medium">Commands</div>
-      {#each aurora.commandCatalog as entry (entry)}
-        <div class="px-1 py-0.5 font-mono text-xs">{entry}</div>
-      {/each}
+      <div class="flex items-baseline justify-between gap-2">
+        <span class="text-sm font-medium">Help</span>
+        <!--
+          Two facts the panel itself has to state: how to put it away, and that
+          the shell reads Cmd wherever it reads Ctrl (`onkeydown` accepts
+          `metaKey`) — said once here rather than in every chord row.
+        -->
+        <span class="text-muted-foreground text-xs">Escape closes · Cmd for Ctrl on macOS</span>
+      </div>
+
+      <div>
+        <div class="text-muted-foreground pb-1 text-xs font-medium tracking-wide uppercase">
+          Mouse
+        </div>
+        <dl class="grid grid-cols-[8.5rem_1fr] gap-x-3 gap-y-0.5 text-xs">
+          {#each POINTER_GESTURES as row (row.keys)}
+            <dt class="font-mono">{row.keys}</dt>
+            <dd class="text-muted-foreground">{row.means}</dd>
+          {/each}
+        </dl>
+      </div>
+
+      <div>
+        <div class="text-muted-foreground pb-1 text-xs font-medium tracking-wide uppercase">
+          Keys
+        </div>
+        <dl class="grid grid-cols-[8.5rem_1fr] gap-x-3 gap-y-0.5 text-xs">
+          {#each KEY_BINDINGS as row (row.keys)}
+            <dt class="font-mono">{row.keys}</dt>
+            <dd class="text-muted-foreground">{row.means}</dd>
+          {/each}
+        </dl>
+      </div>
+
+      <div>
+        <div class="text-muted-foreground pb-1 text-xs font-medium tracking-wide uppercase">
+          Object snaps
+        </div>
+        <!--
+          The kinds and their wording are `SNAP_KINDS`, which the snap bar's
+          toggles are also built from; *which* are armed is core state and is
+          deliberately not shown here — the bar reads it back after every call,
+          and a second rendering of a live toggle is the disagreement that bar's
+          own comment refuses.
+        -->
+        <dl class="grid grid-cols-[8.5rem_1fr] gap-x-3 gap-y-0.5 text-xs">
+          {#each SNAP_KINDS as snap (snap.kind)}
+            <dt class="font-mono">{snap.label}</dt>
+            <dd class="text-muted-foreground">{snap.title}</dd>
+          {/each}
+        </dl>
+        <div class="text-muted-foreground pt-1 text-xs">
+          Arm them in the bar below the viewport. The order is the core's:
+          a kind listed higher wins over a lower one inside the snap radius,
+          which is why Near is off by default.
+        </div>
+      </div>
+
+      <!--
+        Absent rather than empty before `attach` reads the catalogue: the `?`
+        button is live while the renderer is still starting (it touches no core
+        state), and a heading over nothing would read as a broken registry
+        rather than as one not yet asked.
+      -->
+      {#if aurora.commandCatalog.length > 0}
+        <div>
+          <div class="text-muted-foreground pb-1 text-xs font-medium tracking-wide uppercase">
+            Commands
+          </div>
+          <div class="text-muted-foreground pb-1 text-xs">
+            Type a name, the alias in brackets, or any unique prefix.
+          </div>
+          {#each aurora.commandCatalog as entry (entry)}
+            <div class="py-0.5 font-mono text-xs">{entry}</div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 </div>

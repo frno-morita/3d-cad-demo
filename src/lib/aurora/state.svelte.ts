@@ -200,6 +200,87 @@ export const SNAP_KINDS: ReadonlyArray<{ kind: SnapKind; label: string; title: s
 ];
 
 /**
+ * One row of the help overlay's cheatsheet (`TOOL-371`): the gesture or the
+ * chord, and what it does.
+ *
+ * Two strings and no icon, because the left column is what the user performs
+ * and the right is the sentence they read before performing it — the same
+ * division the toolbar's `title` already makes ("the label is the word to type
+ * next time", `Toolbar.svelte`).
+ */
+export interface HelpRow {
+  /** The gesture or key, spelled the way the viewport legend spells it. */
+  keys: string;
+  /** What it does, in one sentence. */
+  means: string;
+}
+
+/**
+ * The mouse gestures, for the help overlay (`TOOL-371`).
+ *
+ * **Every row restates something a handler actually does**, read off
+ * `Viewport.svelte` rather than remembered: `modeFor` (middle or shift pans,
+ * otherwise orbit), `onPointerDown`'s single question (the gumball first, then
+ * the marquee's core-side gate, then the camera — which is why a left drag that
+ * starts *on* an object orbits, D60), and `endDrag`'s two clicks (left picks,
+ * right is Enter — D52). A cheatsheet that teaches a gesture the app does not
+ * have is worse than no cheatsheet, so the wording follows the viewport
+ * legend's, which `2.12`'s own comment says has to stay true.
+ *
+ * **A table in this module rather than markup in the overlay**, for one
+ * reason: the viewport legend states these same gestures as a string literal in
+ * `Viewport.svelte` — not this row's file — so the row that next touches that
+ * legend can render it from here instead of keeping a third copy. Two copies
+ * with one of them named and importable is what this leaves behind; three
+ * unnamed ones is what it refuses. It sits beside {@link SNAP_KINDS} because
+ * that is the established home for chrome-side copy the components share.
+ */
+export const POINTER_GESTURES: ReadonlyArray<HelpRow> = [
+  { keys: "click", means: "Pick what is under the cursor, or answer a point prompt with it" },
+  { keys: "shift+click", means: "Add to the selection" },
+  { keys: "ctrl+click", means: "Remove from the selection" },
+  {
+    keys: "drag empty space",
+    means:
+      "Select by rectangle: a solid border takes what it encloses, a dashed one what it touches",
+  },
+  { keys: "right click", means: "Enter — finish the running command, or repeat the last one" },
+  { keys: "right drag", means: "Orbit the camera (a left drag on an object orbits too)" },
+  { keys: "shift+drag, middle drag", means: "Pan" },
+  { keys: "wheel", means: "Zoom towards the cursor" },
+  {
+    keys: "drag a gumball handle",
+    means: "Move the selection along that handle; alt+drag leaves a copy behind",
+  },
+];
+
+/**
+ * The keyboard, for the help overlay (`TOOL-371`).
+ *
+ * Read off `AppShell.svelte`'s `onkeydown`, which is the one place a key
+ * becomes a call, plus the command line's Enter (`commandInput` — `""` is
+ * Enter). Ctrl is written throughout and the macOS Cmd is stated once by the
+ * overlay rather than in nine rows: the shell accepts `metaKey` wherever it
+ * accepts `ctrlKey`, so a per-row spelling would be nine copies of one fact.
+ *
+ * Focus-on-type leads because it is the binding the whole command language
+ * hangs off and the one a user cannot guess: nothing on screen says that a
+ * bare letter puts the caret in the command line (`TOOL-224` states it for the
+ * first run only, once).
+ */
+export const KEY_BINDINGS: ReadonlyArray<HelpRow> = [
+  { keys: "any letter", means: "Jump to the command line and start typing that command" },
+  { keys: "Enter", means: "Repeat the last command, or take the running prompt's default" },
+  { keys: "Escape", means: "Cancel the running command; again to deselect. Closes this panel" },
+  { keys: "Delete", means: "Delete the selection" },
+  { keys: "Ctrl+Z", means: "Undo" },
+  { keys: "Ctrl+Shift+Z, Ctrl+Y", means: "Redo" },
+  { keys: "Ctrl+S", means: "Save the document" },
+  { keys: "Ctrl+Shift+S", means: "Save as a new file" },
+  { keys: "F8", means: "Toggle the Ortho constraint" },
+];
+
+/**
  * The pointer readout as the status bar renders it (`1.9`): the numbers the core
  * resolved, already formatted, each carrying its own unit.
  *
@@ -1290,13 +1371,22 @@ export class AuroraState {
    */
   commandCatalog = $state<string[]>([]);
   /**
-   * Whether the `Commands` overlay is on screen (`TOOL-222`).
+   * Whether the help overlay is on screen (`TOOL-222`, widened by `TOOL-371`).
    *
-   * Written by `commandInput` when the typed word resolves to `Commands` and
-   * by nothing else — the core's own report still arrives in `prompt.error`
-   * as the one-line answer, and this flag is only the chrome's scrollable
-   * presentation of the same registry. Escape and any later submission lower
-   * it, so the overlay is a transient answer, not a mode.
+   * Two writers, and they are the two doors: `commandInput` when the typed word
+   * resolves to `Commands`, and {@link toggleCommandHelp} for the header's `?`
+   * button. Nothing else — the core's own report still arrives in
+   * `prompt.error` as the one-line answer, and this flag is only the chrome's
+   * scrollable presentation of the same registry plus the gesture, key and snap
+   * cheatsheet it now carries. Escape and any later submission lower it, so the
+   * overlay is a transient answer, not a mode.
+   *
+   * **The button's door is deliberately not a `commandInput("Commands")`.** The
+   * catalogue is a constant read at `attach` and the cheatsheet is static copy,
+   * so raising the panel crosses the boundary not at all — and a submission
+   * would be an *answer* to whatever prompt is running (`Toolbar.svelte`'s
+   * `idle` gate exists for exactly that), which would close help off in the
+   * mid-command moment a confused user reaches for it.
    */
   showCommands = $state(false);
   /**
@@ -1824,6 +1914,25 @@ export class AuroraState {
     this.showCommands = typed === "commands" || typed === "comm";
     this.#settleTerrainNotice(readPrompt(this.#aurora?.commandInput(text)));
     this.#afterModelChange();
+  }
+
+  /**
+   * Raise or lower the help overlay from a click (`TOOL-371`).
+   *
+   * The header's `?` button, which is the door for a user who does not yet know
+   * that typing `Commands` opens the same panel — the failure this row was filed
+   * for: help locked behind knowing help exists. A toggle rather than an open,
+   * because the button is the thing on screen the user will aim at to put it
+   * away again; Escape (the shell's keydown) still lowers it too.
+   *
+   * **Touches the core not at all**, which is what lets it stay live in every
+   * state the rest of the header is closed in — before `attach`, and while a
+   * command is asking for a point. The catalogue it renders was read once at
+   * `attach` (`commandCatalog`) and the rest is static copy, so there is no
+   * crossing to make here and no prompt to disturb.
+   */
+  toggleCommandHelp(): void {
+    this.showCommands = !this.showCommands;
   }
 
   /**
