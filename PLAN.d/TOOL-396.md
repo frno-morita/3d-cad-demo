@@ -3,7 +3,8 @@
 Filed by menu on 2026-08-17 via `task.sh file` (TOOL-98), from the
 evaluation pass's Selftest & Verification seat.
 
-**The evidence.** The suite's largest graph fixture today is ~6 rows (every
+**The evidence.** cite:unchecked -- line numbers quote the 2026-08-17
+measurement the panel took, kept as written (TOOL-346). The suite's largest graph fixture today is ~6 rows (every
 `lint_graph` call in the board-order chapter, `scripts/task_selftest.sh:3850-3939`).
 `seq 1 30000` appears once (`:1594`) and is output filler for the SIGPIPE
 case, not a graph. The 2026-08-17 wedge (500-row stale snapshot -> 27G

@@ -443,15 +443,22 @@ die_unknown_task() { # die_unknown_task <id>
 # order at all, so the documented rule becomes the computed key:
 #
 #   pinned not-done rows        (.aurora/pins, the USER's override, its order)
-#   -> not-done rows            by transitive NOT-done dependents, most first
+#   -> not-done rows            by direct NOT-done dependents, most first
 #      ties by kind             (PRODUCT rows before coordination-only, TOOL-342)
 #      ties by derived wave      (dependency depth, lower first)
 #      ties by id               (natural order, so 1.7 sorts before 1.11)
 #   -> done rows                id order, at the bottom
 #
 # Dependents are counted among not-done rows only: a done row needs no
-# unblocking, and restricting the closure to the ~two dozen live rows keeps
-# the cubic reachability pass free. The key is emitted as a fixed-width
+# unblocking. The count is DIRECT dependents (immediate dependents in the
+# live subgraph), not the transitive closure the Warshall pass used to
+# compute here (TOOL-395): on a DAG the direct count is monotone in the
+# transitive one (every direct dependent is a transitive one), so the
+# relative order the board prints is preserved while the O(n^3)
+# reach[ii,jj] pass -- which ate 27G/20G/11G of resident memory on a stale
+# ~500-row workspace snapshot on 2026-08-17 when its parent shell died and
+# orphaned sorts buffered a pipe forever -- is gone from the hot path
+# entirely. The key is emitted as a fixed-width
 # prefix and sorted bytewise, because BSD sort has no -V and bash 3.2 is
 # still the floor.
 #
@@ -538,6 +545,9 @@ ordered_rows() {
       nid++; ids[nid] = $1; deps[$1] = $2; filescol[$1] = $3; line[$1] = $0
     }
     END {
+      # Direct-dependent counting (TOOL-395): dcnt[dep]++ per live edge
+      # id->dep, one pass, O(e) -- no closure is built anywhere in this
+      # program. The old reach[] seeding loop died with the Warshall below.
       for (i = 1; i <= nid; i++) {
         id = ids[i]
         if (id in done) continue
@@ -549,7 +559,7 @@ ordered_rows() {
           if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
           # `""` for field()s old reason: strnum operands compare numerically.
           if (dep "" == id "") continue
-          reach[id, dep] = 1
+          dcnt[dep]++
         }
       }
       # The wave is the depth of the row THROUGH DONE HISTORY: max(dep wave)+1
@@ -587,28 +597,11 @@ ordered_rows() {
           }
         }
       }
-      for (k = 1; k <= nid; k++) {
-        kk = ids[k]; if (kk in done) continue
-        for (i = 1; i <= nid; i++) {
-          ii = ids[i]; if (ii in done) continue
-          if (!((ii, kk) in reach)) continue
-          for (j = 1; j <= nid; j++) {
-            jj = ids[j]; if (jj in done) continue
-            if ((kk, jj) in reach) reach[ii, jj] = 1
-          }
-        }
-      }
       for (i = 1; i <= nid; i++) {
         id = ids[i]
         if (id in done) { printf "3~%s\t%s\n", natkey(id), line[id]; continue }
         if (id in pin) { printf "1~%05d\t%s\n", pin[id], line[id]; continue }
-        cnt = 0
-        for (j = 1; j <= nid; j++) {
-          o = ids[j]
-          if ((o in done) || o "" == id "") continue
-          if ((o, id) in reach) cnt++
-        }
-        printf "2~%05d~%d~%05d~%s\t%s\n", 99999 - cnt, iskind(filescol[id]), dwv[id] + 0, natkey(id), line[id]
+        printf "2~%05d~%d~%05d~%s\t%s\n", 99999 - (dcnt[id] + 0), iskind(filescol[id]), dwv[id] + 0, natkey(id), line[id]
       }
     }
   ' "${files[@]}" | LC_ALL=C sort -t'	' -k1,1 | cut -f2-
@@ -2072,9 +2065,13 @@ cmd_roadmap() {
       cnt[state[id]]++
     }
     END {
-      # Reachability over the NOT-done subgraph: the ordered_rows Warshall
-      # pass verbatim, so "what claiming X frees" is the same closure the
-      # board order already counts with.
+      # Reverse adjacency over the NOT-done subgraph (TOOL-395: this was the
+      # ordered_rows Warshall pass "verbatim"; the board order no longer
+      # builds any closure, so the comment that made this a deliberate copy
+      # is obsolete -- what matters is that "what claiming X frees" is the
+      # true transitive dependent set, which the reverse BFS below computes
+      # in O(n*e) with one visited-set per source, linear memory, instead of
+      # an O(n^3) reach[ii,jj] array that does not shrink).
       for (i = 1; i <= nid; i++) {
         id = ids[i]
         if (id in done) continue
@@ -2085,29 +2082,30 @@ cmd_roadmap() {
           gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
           if (dep == "" || dep == "-" || (dep in done) || !(dep in deps)) continue
           if (dep == id) continue
-          reach[id, dep] = 1
-        }
-      }
-      for (k = 1; k <= nid; k++) {
-        kk = ids[k]; if (kk in done) continue
-        for (i = 1; i <= nid; i++) {
-          ii = ids[i]; if (ii in done) continue
-          if (!((ii, kk) in reach)) continue
-          for (j = 1; j <= nid; j++) {
-            jj = ids[j]; if (jj in done) continue
-            if ((kk, jj) in reach) reach[ii, jj] = 1
-          }
+          radj[dep] = radj[dep] " " id
         }
       }
       # dependents[x]: the not-done rows that transitively depend on x, in
       # board order (the order ids[] arrived in -- rows() IS the board).
+      # One reverse BFS per live source x over radj[]; membership is recorded
+      # in indep[] and the emission walks ids[] so the order matches the
+      # board exactly as the old reach-matrix scan did.
       for (i = 1; i <= nid; i++) {
         id = ids[i]
         if (id in done) continue
+        delete indep
+        qh = 1; qt = 0
+        nr = split(radj[id], rl, /[ \t]+/)
+        for (r = 1; r <= nr; r++) if (rl[r] != "" && !(rl[r] in indep)) { indep[rl[r]] = 1; que[++qt] = rl[r] }
+        while (qh <= qt) {
+          cur = que[qh++]
+          nr = split(radj[cur], rl, /[ \t]+/)
+          for (r = 1; r <= nr; r++) if (rl[r] != "" && !(rl[r] in indep)) { indep[rl[r]] = 1; que[++qt] = rl[r] }
+        }
         for (j = 1; j <= nid; j++) {
           o = ids[j]
           if ((o in done) || o == id) continue
-          if ((o, id) in reach) {
+          if (o in indep) {
             dependents[id] = dependents[id] " " o
             frees[id]++
           }
@@ -2655,17 +2653,38 @@ END {
     }
   }
 
-  # Transitive closure (Floyd-Warshall). nid is a few dozen, so cubic is free,
-  # and this is the whole point of the task: "0.7 and 2.1 are ordered" must be
-  # something the checker establishes, not something a reader asserts.
+  # Transitive closure (Floyd-Warshall), BOUNDED (TOOL-395). This pass runs
+  # over the FULL graph -- done rows included, unlike the board-order sites
+  # -- because a cycle through done history is still a cycle and the
+  # redundant-edge advisory queries reachability between direct deps. The
+  # old "nid is a few dozen, so cubic is free" comment died on 2026-08-17,
+  # when a stale ~500-row workspace snapshot made the unbounded sibling of
+  # this pass eat 27 GB: awk associative arrays do not shrink, and the
+  # reach[ii,jj] pair-keying is the memory. The bound is the
+  # ordered_rows wave loop's own idiom: a pair-count ceiling checked per
+  # pass, refusing loudly instead of computing forever. The refusal cites
+  # the check name "cycle" so the row stays waivable; it exists to keep a
+  # wedged graph from taking the machine, not to gate honest boards (the
+  # ceiling is ~40x the live board's pair count).
+  CEIL_PAIRS = 2000000
   for (k = 1; k <= nid; k++) {
     kk = ids[k]
+    npairs = 0
     for (i = 1; i <= nid; i++) {
       ii = ids[i]
       if (!((ii, kk) in reach)) continue
       for (j = 1; j <= nid; j++) {
         jj = ids[j]
-        if ((kk, jj) in reach) reach[ii, jj] = 1
+        if ((kk, jj) in reach) {
+          if (!((ii, jj) in reach)) {
+            reach[ii, jj] = 1
+            if (++npairs > CEIL_PAIRS) {
+              add("cycle", "<graph>", "the transitive-closure pair count exceeded " CEIL_PAIRS " on a " nid "-row graph -- a stale snapshot or a runaway graph, and lint refuses to compute it (TOOL-395)")
+              k = nid; i = nid
+              break
+            }
+          }
+        }
       }
     }
   }

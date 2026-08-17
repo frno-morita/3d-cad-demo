@@ -5,7 +5,7 @@ evaluation pass "is scripts/task.sh overly complicated, should it be split?"
 -- the panel's two record-keeping findings, so the next agent who asks the
 question reads the answer instead of re-running the pass.
 
-**The evidence.** (1) The chair's brief costed a multi-file split on D75
+**The evidence.** cite:unchecked -- line numbers quote the 2026-08-17 panel measurement, kept as written (TOOL-346). (1) The chair's brief costed a multi-file split on D75
 path-resolution fragility (TOOL-255). The Protocol seat REFUTED it:
 `$ROOT` derives per-worktree from `BASH_SOURCE` (`scripts/task.sh:41`), the
 selftest already resolves siblings this way (`task_selftest.sh:162`,

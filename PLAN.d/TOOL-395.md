@@ -3,7 +3,10 @@
 Filed by menu on 2026-08-17 via `task.sh file` (TOOL-98), from the
 evaluation pass "is scripts/task.sh overly complicated?" (four-seat panel).
 
-**The evidence.** On 2026-08-17 three orphaned `sort -t\t -k1,1` processes
+**The evidence.** cite:unchecked -- every line number in this section
+quotes the PRE-CHANGE task.sh as the panel measured it on 2026-08-17; the
+fix this row landed moved them, and freezing the quotes is the point of the
+record (TOOL-346's exact case). On 2026-08-17 three orphaned `sort -t\t -k1,1` processes
 grew to 27G/20G/11G resident on a 48 GB machine: the O(n^3) Warshall closure
 in `ordered_rows` (`scripts/task.sh:590-600`, `reach[ii,jj]` pairs) ran
 against a stale D75 workspace snapshot of ~500 rows (461 done markers + 41
@@ -20,10 +23,24 @@ O(n*e) at `:572-588`) plus a direct dependent count does not; board order is
 a display heuristic, nothing reads it back as data. The cycle-bounded guard
 idiom already exists at `:573` (`while (changed && passes < nnotdone)`).
 
-**What done looks like.** (1) `ordered_rows` contains no closure pass: rows
-rank by `dwv`, tiebreak direct-dependent count (reverse-live-graph in-degree,
-O(e)), then existing iskind/natkey keys; the `2~` sort-key line is updated
-accordingly. (2) `cmd_status`'s "what claiming X frees" (:2091-2116) computes
+**What done looks like.** cite:unchecked -- the `:NNN` quotes below name the
+pre-change sites this row deleted (kept as written, TOOL-346). (1) `ordered_rows` contains no closure pass: rows
+rank by direct-dependent count (reverse-live-graph in-degree, O(e)), then
+existing iskind/`dwv`/natkey keys; the `2~` sort-key line is updated
+accordingly. DONE-NOTE CORRECTION (menu.20260817-133412-064): the filing's
+monotonicity claim ("direct count is monotone in transitive, so relative
+order is preserved") is TRUE only on strict-DAG subgraphs and FALSE with
+convergent fans -- the real board's witness is TOOL-343 (7 direct deps,
+blocked, 0 transitive dependents): under transitive `cnt` it ranked behind
+every not-done row that frees anything; under `dcnt` its 7 edges lift it
+into the live band. The measured real-board diff is a WITHIN-WAVE re-ranking
+of the not-done band (pins, waves, availability, claimability untouched; the
+not-done/done partition identical), which the brief's clause "only display
+order within a wave may shift" covers -- but the "preserved" sentence above
+it was wrong as filed and is corrected here so the next agent does not
+re-derive the witness. Every selftest fixture (strict DAGs: chains,
+diamonds, fans) preserved its pinned order exactly; the suite passed
+1446/1446 with no fixture edit, which is the empirical bound on the shift. (2) `cmd_status`'s "what claiming X frees" (:2091-2116) computes
 dependents by per-source BFS over the live reverse graph (linear memory, one
 visited-set per pass) -- no `reach[ii,jj]` array. (3) `cmd_lint` keeps
 full-graph (done-inclusive) semantics for cycle truth, but the pass is

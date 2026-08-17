@@ -4,7 +4,7 @@ Filed by menu on 2026-08-17 via `task.sh file` (TOOL-98), from the
 evaluation pass. Depends on TOOL-395 (the algorithm fix) -- deduping first
 would freeze the unbounded algorithm into a shared library.
 
-**The evidence.** The closure logic lives at `scripts/task.sh:552-609`
+**The evidence.** cite:unchecked -- line numbers quote the 2026-08-17 panel measurement, kept as written (TOOL-346). The closure logic lives at `scripts/task.sh:552-609`
 (ordered_rows/status/next), `:2088-2110` (cmd_roadmap -- its comment at
 `:2075` says it is the ordered_rows pass "verbatim" so the read-only dataset
 cannot drift from board order), and `:2654-2720` (cmd_lint). The 2026-08-17
@@ -23,7 +23,7 @@ resolved `$ROOT`-relative, which survives D75 worktrees via the existing
 refuted: that machinery solves cross-tree string equality, not sibling
 resolution).
 
-**What done looks like.** Exactly ONE awk implementation of the board-graph
+**What done looks like.** cite:unchecked -- remaining `:NNN` quotes name the 2026-08-17 measurement sites (TOOL-346). Exactly ONE awk implementation of the board-graph
 reachability/ordering kernel exists, carrying TOOL-395's guard, called from
 every site that needs it; the claimer has adjudicated the roadmap question in
 this brief before touching code: either (a) the roadmap copy joins the shared

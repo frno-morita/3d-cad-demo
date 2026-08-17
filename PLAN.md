@@ -1959,12 +1959,16 @@ workflow — including asking the user rather than inventing work when nothing i
 claimable.
 
 Board order is **derived** since D70: `status` and `next` sort by the user's
-pins, then by how many not-done rows each row transitively unblocks (ties by
+pins, then by how many not-done rows each row directly gates (ties by
 wave, then natural id), done rows last — the same critical-path-first rule
 this paragraph used to ask every filer to maintain by hand, now computed so it
 cannot rot. (It did rot: before `TOOL-1` the hand-kept file listed leaf task
 `0.5a` ahead of `0.7`, which unblocks two, and the day D70 landed a leaf sat
-above a row unblocking eight.)
+above a row unblocking eight.) The primary key was transitive unblocks until
+TOOL-395 (2026-08-17): the O(n³) Warshall closure that computed it ate 27 GB
+on a stale ~500-row workspace snapshot, and the direct count is its strict-
+DAG-equivalent replacement — within-wave re-ranking on fan-heavy boards is
+accepted and recorded in `PLAN.d/TOOL-395.md`.
 
 ### Collision risk — what concurrency costs since D75
 Sessions are **isolated** since D75: each works in its own worktree, `done`

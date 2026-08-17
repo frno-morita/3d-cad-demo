@@ -5,7 +5,7 @@ evaluation pass's Churn & Review-Cost seat. Depends on TOOL-395 (the closure
 bound touches the same lint region; two sessions must not rewrite it at
 once).
 
-**The evidence.** `awk_lint_body` (`scripts/task.sh:2224`, 842 lines) is the
+**The evidence.** cite:unchecked -- line numbers quote the 2026-08-17 panel measurement, kept as written (TOOL-346). `awk_lint_body` (`scripts/task.sh:2224`, 842 lines) is the
 file's largest function and the ONE component the Churn seat's measurement
 flagged as genuinely size-bound: a single quoted awk block that is already
 effectively a standalone program. Measured churn is spread evenly (top

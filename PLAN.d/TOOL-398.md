@@ -5,7 +5,7 @@ evaluation pass's Selftest & Verification seat. Depends on TOOL-395 so the
 lint lands on the merged, guarded closure rather than scanning code that is
 about to be rewritten.
 
-**The evidence.** The first of 2026-08-17's TWO wedge instances (documented
+**The evidence.** cite:unchecked -- line numbers quote the 2026-08-17 panel measurement, kept as written (TOOL-346). The first of 2026-08-17's TWO wedge instances (documented
 in AGENTS.md's selftest row): an awk function missing a loop variable from
 its local list clobbered the CALLER's loop counter and printed one row in an
 infinite loop, wedging the downstream `sort`/`cut` on a pipe that never
@@ -16,7 +16,7 @@ bug is silent until a name collides. The selftest already has a lint-chunks
 family (`scripts/task_selftest.sh:1473`) that does one-parse-per-chunk, which
 is where this leg belongs.
 
-**What done looks like.** A selftest lint leg parses every awk program
+**What done looks like.** cite:unchecked -- remaining `:NNN` quotes name the 2026-08-17 measurement sites (TOOL-346). A selftest lint leg parses every awk program
 embedded in `scripts/task.sh` and `scripts/task_selftest.sh` and asserts each
 `function name(...)` declares in its parameter list every variable the body
 assigns in a loop or uses as a scratch (the trailing-blank-locals convention
