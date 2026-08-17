@@ -3,6 +3,52 @@
 // Z-up world space. Faces are flat-shaded (normals are per-face), which suits
 // architectural solids. Lighting is a directional key light plus a hemispheric
 // ambient term so that downward-facing surfaces stay readable.
+//
+// # The rig and the tone map (TOOL-409)
+//
+// The key is slightly WARM and the hemispheric fill slightly COOL -- the
+// daylight split every physical site has -- so orientation reads as a colour
+// temperature shift as well as a brightness step, instead of the flat grey
+// the first rig produced. Output goes through a filmic tone map
+// (`tonemap_aces` below): highlights roll off instead of clipping, which is
+// what lets the key run bright enough for sunlit faces to read near-white
+// over the sky-gradient background (background.wgsl) while specular ping
+// stays bounded.
+//
+// Every rig value is a named constant below, not an inline literal: when real
+// display modes land (`PLAN.d/1.4.md`) these become per-mode parameters, and
+// one named site per value is the room left for that (D12).
+
+// Key light tint: slightly warm, as sunlight against a blue sky reads.
+const KEY_COLOR: vec3<f32> = vec3<f32>(1.05, 1.00, 0.93);
+// Diffuse weight of the key. Headroom above the old 0.85 is deliberate: the
+// tone map compresses the top end back into range.
+const KEY_STRENGTH: f32 = 0.95;
+// Hemispheric fill, cool from above (+Z)...
+const SKY_FILL_COLOR: vec3<f32> = vec3<f32>(0.40, 0.44, 0.52);
+// ...and dim, slightly warm bounce from below.
+const GROUND_FILL_COLOR: vec3<f32> = vec3<f32>(0.20, 0.19, 0.18);
+// Modest Blinn-Phong highlight keeps large flat surfaces from looking dead.
+const SPECULAR_POWER: f32 = 48.0;
+const SPECULAR_STRENGTH: f32 = 0.15;
+// Linear scene exposure feeding the tone map.
+const EXPOSURE: f32 = 1.1;
+
+// The ACES filmic fit (Narkowicz 2015): the canonical five constants of the
+// single-curve approximation `x(ax + b) / (x(cx + d) + e)`.
+const ACES_A: f32 = 2.51;
+const ACES_B: f32 = 0.03;
+const ACES_C: f32 = 2.43;
+const ACES_D: f32 = 0.59;
+const ACES_E: f32 = 0.14;
+
+// Filmic tone map: monotone, [0,1]-bounded, with a shoulder that rolls
+// highlights off smoothly. Applied to LINEAR light; the sRGB surface format
+// still does the transfer-function encode after it.
+fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
+    let mapped = (x * (ACES_A * x + ACES_B)) / (x * (ACES_C * x + ACES_D) + ACES_E);
+    return clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -72,19 +118,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let l = normalize(globals.light_dir.xyz);
     let v = normalize(globals.camera_pos.xyz - in.world_position);
 
-    // Hemispheric ambient: brighter from above (+Z), cooler from below.
-    let sky = vec3<f32>(0.34, 0.38, 0.46);
-    let ground = vec3<f32>(0.14, 0.13, 0.12);
-    let hemi = mix(ground, sky, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
+    // Hemispheric ambient: brighter and cooler from above (+Z).
+    let hemi = mix(GROUND_FILL_COLOR, SKY_FILL_COLOR, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
 
     let diffuse = max(dot(n, l), 0.0);
 
-    // Modest Blinn-Phong highlight keeps large flat surfaces from looking dead.
     let h = normalize(l + v);
-    let specular = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
+    let specular = pow(max(dot(n, h), 0.0), SPECULAR_POWER) * SPECULAR_STRENGTH;
 
-    let lit = in.color * (hemi + diffuse * 0.85) + vec3<f32>(specular);
+    // Both the diffuse key and its highlight carry the key's warm tint; the
+    // fill carries the sky's cool one. See the rig header.
+    let lit = in.color * (hemi + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
 
-    // Gamma is handled by the sRGB surface format, so output linear here.
-    return vec4<f32>(lit, object.color.a);
+    // Filmic roll-off, then linear out: the transfer-function encode (gamma)
+    // is still the sRGB surface format's job.
+    let mapped = tonemap_aces(lit * EXPOSURE);
+    return vec4<f32>(mapped, object.color.a);
 }

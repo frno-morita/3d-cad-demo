@@ -475,12 +475,23 @@ fn bind_slot_findings(name: &str, module: &Module) -> BindCheck {
     BindCheck { bound, findings }
 }
 
+/// The background pipeline binds **no vertex buffer** (`buffers: &[]` in
+/// `renderer.rs#fn create_background_pipeline` — the fullscreen triangle comes
+/// from `@builtin(vertex_index)`), and this empty table is that fact's mirror:
+/// [`attribute_findings`] against it requires the shader to read zero
+/// `@location` inputs, which is exactly what a buffer-less pipeline supplies.
+const BACKGROUND_VERTEX_LAYOUT: VertexLayout = VertexLayout {
+    stride: 0,
+    attributes: &[],
+};
+
 /// Which vertex buffer each pipeline binds.
 ///
 /// This mapping is the one thing here that mirrors `renderer.rs` rather than
 /// being derived from it: the mesh and grid pipelines are created with
 /// `scene::vertex_layout()`, the two overlay pipelines with
-/// `overlay_vertex_layout()`. Both of those are now built from the tables named
+/// `overlay_vertex_layout()`, and the background pipeline with no buffer at
+/// all (the empty table above). The first two are built from the tables named
 /// below, so what is mirrored is only *which shader gets which*, not the
 /// contents.
 ///
@@ -490,6 +501,7 @@ fn bind_slot_findings(name: &str, module: &Module) -> BindCheck {
 /// second finding.
 fn bound_vertex_layout(name: &str) -> &'static VertexLayout {
     match name {
+        "background.wgsl" => &BACKGROUND_VERTEX_LAYOUT,
         "overlay.wgsl" => &OVERLAY_VERTEX_LAYOUT,
         "mesh.wgsl" | "grid.wgsl" => &MESH_VERTEX_LAYOUT,
         unknown => panic!(
@@ -631,6 +643,31 @@ fn every_shader_declares_the_entry_points_the_renderer_asks_for() {
     }
 }
 
+/// Whether a shader declares the two uniform blocks — the same explicit,
+/// no-`_`-fallback shape as [`bound_vertex_layout`], for the same reason: a
+/// new shader must say which side it is on, in this file, where the claim is
+/// checked.
+///
+/// `background.wgsl` is bound over an EMPTY pipeline layout and reads no
+/// uniform, so there is no buffer for a struct mismatch to misread — and the
+/// test below asserts it declares NEITHER struct, so a binding quietly added
+/// there must flip this arm (and the layout in `renderer.rs`) to get past the
+/// gate rather than shipping a declaration nothing compares.
+fn declares_uniform_blocks(name: &str) -> bool {
+    match name {
+        "background.wgsl" => false,
+        "mesh.wgsl" | "grid.wgsl" | "overlay.wgsl" => true,
+        unknown => panic!(
+            "{unknown} is reached by a pipeline (the pairing test proves it) but \
+             this test does not know whether that pipeline's layout provides the \
+             uniform blocks. Add an arm above: `true` if the shader declares \
+             `Globals`/`ObjectData`, `false` if its pipeline layout is empty.\n\n\
+             Do NOT add a `_` fallback here -- an unlisted shader asserted \
+             against nothing reports green forever."
+        ),
+    }
+}
+
 #[test]
 fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
     // `Globals` and `ObjectData` are memcpy'd into uniform buffers as `Pod`, so
@@ -661,8 +698,29 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
         },
     ];
 
+    let mut compared = 0usize;
     for (name, source) in shader_sources() {
         let module = parse_and_validate(&name, &source);
+
+        if !declares_uniform_blocks(&name) {
+            // The absence is asserted, not assumed: a struct declared here
+            // without flipping `declares_uniform_blocks` would otherwise be a
+            // declaration this gate never compares — drift with a green light.
+            for UniformLayout { wgsl_name, .. } in &expected {
+                assert!(
+                    !module
+                        .types
+                        .iter()
+                        .any(|(_, ty)| ty.name.as_deref() == Some(*wgsl_name)),
+                    "{name} declares `{wgsl_name}` but `declares_uniform_blocks` \
+                     says it binds no uniform block, so nothing would compare \
+                     that declaration against the Rust layout. Flip the arm \
+                     there (and give the pipeline the shared layout) or drop \
+                     the struct."
+                );
+            }
+            continue;
+        }
 
         for UniformLayout {
             wgsl_name: struct_name,
@@ -671,6 +729,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
         } in &expected
         {
             let (members, span) = wgsl_struct(&name, &module, struct_name);
+            compared += 1;
 
             assert_eq!(
                 span as usize, *rust_size,
@@ -698,6 +757,13 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
             }
         }
     }
+
+    // Anti-vacuity: three shaders declare both blocks. If `shader_sources` or
+    // the declaration scan ever went quiet, this is the line that says so.
+    assert_eq!(
+        compared, 6,
+        "expected to compare 2 uniform structs in each of 3 shaders, compared {compared}"
+    );
 }
 
 #[test]
@@ -724,11 +790,13 @@ fn wgsl_vertex_inputs_match_the_vertex_layout_the_pipeline_binds() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: three shaders, eight attributes between them. A check that
+    // Anti-vacuity: eight attributes across mesh/grid/overlay, and none in
+    // background (its pipeline binds no buffer, and `attribute_findings`
+    // against the empty table refuses any input it grew). A check that
     // compared nothing reports clean forever.
     assert_eq!(
         compared, 8,
-        "expected to compare 8 vertex attributes across the three shaders, \
+        "expected to compare 8 vertex attributes across the buffer-fed shaders, \
          compared {compared}"
     );
 }
@@ -760,10 +828,11 @@ fn wgsl_bind_slots_match_the_pipeline_layout() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: all three shaders declare both blocks.
+    // Anti-vacuity: mesh, grid and overlay bind both blocks; background binds
+    // nothing (empty pipeline layout, pinned by the uniform-structs test).
     assert_eq!(
         bound, 6,
-        "expected 6 bound resources across the three shaders, found {bound}"
+        "expected 6 bound resources across the uniform-bound shaders, found {bound}"
     );
 }
 

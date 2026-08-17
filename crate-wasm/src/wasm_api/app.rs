@@ -97,9 +97,11 @@ pub(super) struct App {
     pub(super) features: FeatureSeq,
     /// Whether every drawn solid gets its face-boundary edges outlined.
     ///
-    /// **Off by default**, which is why the field exists rather than the
-    /// producer simply always running: a wireframe over a shaded model is a view
-    /// mode, not the default appearance.
+    /// **On by default since TOOL-409** — shaded-with-edges is how the seats
+    /// this product courts launch, and unedged solids read as untextured blobs
+    /// over the sky gradient. Still a field rather than the producer simply
+    /// always running: it is a view mode the user can turn off, not a law of
+    /// the renderer.
     pub(super) wireframe: bool,
     /// The one modal command line, over the one [`Registry`]. Owns modality,
     /// input resolution and the prompt text; owns no geometry, which is what
@@ -395,7 +397,8 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             tol: Tolerance::default(),
             solids: Vec::new(),
             features: FeatureSeq::new(),
-            wireframe: false,
+            // Shaded-with-edges at launch (TOOL-409); the field doc says why.
+            wireframe: true,
             session: Session::new(registry),
             history,
             runner,

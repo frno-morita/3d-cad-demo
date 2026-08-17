@@ -109,6 +109,17 @@ const INITIAL_OVERLAY_CAPACITY: u64 = 4_096;
 /// Bytes per overlay vertex — the stride the overlay pipelines bind, taken from
 /// the layout table rather than from `size_of` a second time (`TOOL-24`).
 const LINE_VERTEX_SIZE: u64 = OVERLAY_VERTEX_LAYOUT.stride;
+/// What the main pass clears to (TOOL-409). Covered every frame by
+/// `background.wgsl`'s fullscreen gradient triangle, so it is visible only if
+/// that draw were ever skipped; it matches the gradient's `SKY_ZENITH`
+/// constant so even that frame stays in palette instead of flashing the old
+/// dark void this row retired.
+const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.31,
+    g: 0.40,
+    b: 0.54,
+    a: 1.0,
+};
 
 /// What one half of the overlay was last **copied into the buffer** from
 /// (`PERF-4`): the key its producers composed it under, and the vertex offset it
@@ -164,6 +175,12 @@ pub struct Renderer {
     /// `None` when MSAA is unavailable and we render straight to the surface.
     msaa_view: Option<wgpu::TextureView>,
 
+    /// The sky-gradient backdrop (TOOL-409): a fullscreen triangle drawn
+    /// first, over an EMPTY pipeline layout — it binds no uniform block and no
+    /// vertex buffer, so it is the one pipeline `create_pipeline` does not
+    /// build (that helper's contract is exactly the shared layout plus one
+    /// vertex buffer).
+    background_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     /// Overlay lines occluded by solids: wireframe, selection outlines.
@@ -541,6 +558,9 @@ impl Renderer {
             overlay_options(wgpu::CompareFunction::Always),
         );
 
+        let background_pipeline =
+            create_background_pipeline(&device, format, sample_count, DEPTH_FORMAT);
+
         let overlay_buffer = create_overlay_buffer(&device, INITIAL_OVERLAY_CAPACITY);
 
         let ground = GpuMesh::upload(
@@ -557,6 +577,7 @@ impl Renderer {
             sample_count,
             depth_view,
             msaa_view,
+            background_pipeline,
             mesh_pipeline,
             grid_pipeline,
             overlay_pipeline,
@@ -993,12 +1014,7 @@ impl Renderer {
                     view: target_view,
                     resolve_target,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.043,
-                            g: 0.047,
-                            b: 0.063,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1015,6 +1031,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            // The sky-gradient backdrop before anything else (TOOL-409): its
+            // pipeline layout is empty, so it is legal before any bind group is
+            // set, and everything after it covers it — no depth is written.
+            pass.set_pipeline(&self.background_pipeline);
+            pass.draw(0..3, 0..1);
+            draw_calls += 1;
 
             pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
 
@@ -1156,6 +1179,78 @@ fn create_overlay_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
         size: capacity * LINE_VERTEX_SIZE,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+/// The sky-gradient backdrop pipeline (TOOL-409).
+///
+/// Not a [`create_pipeline`] call because it inverts that helper's two fixed
+/// premises: it binds **no vertex buffer** (the fullscreen triangle comes from
+/// `@builtin(vertex_index)`) and it takes an **empty pipeline layout** rather
+/// than the shared globals/object one — `background.wgsl` reads no uniform,
+/// and a layout with no entries means no bind group has to be set before the
+/// backdrop draws, which is what lets it be the first draw of the pass.
+///
+/// Depth state mirrors the pass's attachment (mandatory — the attachment is
+/// always there) but neither tests nor writes: the backdrop must never occlude
+/// anything, and everything drawn after it simply covers it.
+fn create_background_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    depth_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("aurora-background-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/background.wgsl").into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("aurora-background-layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aurora-background-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
     })
 }
 

@@ -260,7 +260,9 @@ impl Aurora {
             .set_standard_view(view.into());
     }
 
-    /// Outline every drawn solid with its face-boundary edges. Off by default.
+    /// Outline every drawn solid with its face-boundary edges. On by default
+    /// since TOOL-409 (shaded-with-edges is the launch look); this setter is
+    /// how the user turns it off.
     ///
     /// A view mode, so it is a setter and not a per-frame argument: the next
     /// frame reads the flag, and nothing crosses this boundary while the render

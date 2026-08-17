@@ -1,4 +1,4 @@
-### TOOL-409 -- Viewport look 1: sky-gradient background pass, filmic tone map + light-rig rebalance in mesh.wgsl, shaded-with-edges on by default -- retire the dark-void dev look (user-ordered 2026-08-17)
+### TOOL-409 -- Viewport look 1: sky-gradient background pass, filmic tone map + light-rig rebalance in mesh.wgsl, shaded-with-edges on by default -- retire the dark-void dev look (user-ordered 2026-08-17) done 2026-08-17
 
 Filed by glacier.20260817-194528-0c0 on 2026-08-17 via `task.sh file` (TOOL-98).
 User-ordered: the session was asked to make the viewport "look less ass"
@@ -6,15 +6,18 @@ User-ordered: the session was asked to make the viewport "look less ass"
 (TOOL-411 SSAO, TOOL-412 shadows follow); it is deliberately shader- and
 constant-level work with no new render architecture.
 
-**The evidence.** The whole material model is
+**The evidence** (as filed; the anchors below were re-pointed at the shipped
+spellings when this row's own change replaced the quoted lines). The whole
+material model was
 `crate-wasm/src/shaders/mesh.wgsl#fn fs_main`: one directional key, a
-hemispheric ambient, a 0.18-weight Blinn-Phong dot, no tone mapping (raw
-linear straight out -- the
-`crate-wasm/src/shaders/mesh.wgsl#Gamma is handled by the sRGB surface format`
-comment). The background is a flat near-black clear (r 0.043, g 0.047,
+hemispheric ambient, a 0.18-weight Blinn-Phong dot, no tone mapping -- raw
+linear straight out, under an "output linear here" comment whose successor
+now says the sRGB format owns only
+`crate-wasm/src/shaders/mesh.wgsl#the transfer-function encode (gamma)`.
+The background was a flat near-black clear (r 0.043, g 0.047,
 b 0.063) in the main pass, `crate-wasm/src/renderer.rs#aurora-main-pass`.
-Edges are off by default
-(`crate-wasm/src/wasm_api/view.rs#face-boundary edges. Off by default`), so
+Edges were off by default -- the flag doc since flipped to
+`crate-wasm/src/wasm_api/view.rs#face-boundary edges. On by default` -- so
 solids read as untextured blobs; objects are `DEFAULT_COLOR` grey
 (`crate/src/geometry/draw.rs#pub const DEFAULT_COLOR`). Evenly-lit grey prisms over a dark void is
 the measured complaint.
@@ -33,10 +36,10 @@ the measured complaint.
    similar single-function curve) with the rig rebalanced: slightly warm key,
    the existing cool sky term, specular kept modest. Constants get names, not
    inline literals.
-3. Shaded-with-edges is the launch default: the flag
-   `crate-wasm/src/wasm_api/view.rs#face-boundary edges. Off by default`
-   documents flips to on-by-default (init lives in `wasm_api/app.rs` state,
-   and that doc line flips with it), and the
+3. Shaded-with-edges is the launch default: the flag documented at
+   `crate-wasm/src/wasm_api/view.rs#face-boundary edges. On by default`
+   flipped from off (init lives in `wasm_api/app.rs` state, and that doc
+   line flipped with it), and the
    existing Toolbar toggle continues to reflect the real flag (it reads
    state; do not restyle the Toolbar here -- TOOL-371/372 own its current
    work).

@@ -138,8 +138,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Minor lines drop out earlier to avoid moire when zoomed out.
     let minor_fade = 1.0 - smoothstep(fade_start * 0.15, fade_end * 0.45, dist);
 
-    let minor_color = vec3<f32>(0.26, 0.28, 0.34);
-    let major_color = vec3<f32>(0.42, 0.45, 0.54);
+    // Slate greys tuned against the light sky gradient (TOOL-409): on the old
+    // near-black clear "stronger" meant brighter, over a pale backdrop it
+    // means DARKER, so the major line is now the darker of the two. Only the
+    // palette moved; the analytic AA, the CPlane-frame derivation and the
+    // axis colours below are untouched.
+    let minor_color = vec3<f32>(0.42, 0.45, 0.52);
+    let major_color = vec3<f32>(0.24, 0.27, 0.33);
 
     var color = minor_color;
     var alpha = minor * 0.55 * minor_fade;

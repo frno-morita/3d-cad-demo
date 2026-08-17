@@ -7,7 +7,8 @@ this is the discoverability route.
 
 **The evidence.** Every display feature is currently gated behind knowing a
 name: edges are a Toolbar toggle whose meaning is documented at
-`crate-wasm/src/wasm_api/view.rs#face-boundary edges. Off by default`,
+`crate-wasm/src/wasm_api/view.rs#face-boundary edges. On by default` (the
+anchor re-pointed by TOOL-409's session when that row flipped the default),
 contours require typing `Contour`
 (`crate-wasm/src/wasm_api/commands.rs#The contour command`), the live
 section cut requires `Section Name=A`
