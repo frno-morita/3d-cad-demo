@@ -1395,6 +1395,109 @@ if [[ "$JOBS" -eq 0 ]]; then
   [[ "$JOBS" -gt "$CHUNK_COUNT" ]] && JOBS="$CHUNK_COUNT"
 fi
 
+# ----------------------------------------------------- chunk progress (TOOL-392)
+#
+# A watching user (or an agent polling `kill -0`) cannot tell chunk 3-of-N
+# from a wedge: the per-chunk times print only at the END, and the measured
+# failure mode is AGENTS.md's own -- a wedged fixture "burns the turn to the
+# harness timeout with nothing captured". So the suite reports its position
+# from its OWN `# @chunk` manifest (never a second copy to drift), with one
+# hard rule that the whole of TOOL-392 obeys:
+#
+#   A piped run -- the dispatcher's own capture mode, CI, `OUT=$(...)`,
+#   `2>&1 | tail` -- emits NONE of these lines, byte-identical to before.
+#
+# The gate is one [[ -t 2 ]] per emission point, hoisted, never per check.
+# AURORA_PROGRESS=1 forces the lines on (the test seam the pins below use,
+# and the CI-wedge debugging tool); =0 forces them off.
+selftest_progress() { # selftest_progress  -> 0 when a progress byte may be emitted
+  case "${AURORA_PROGRESS:-auto}" in
+    1|on|yes|true|force) return 0 ;;
+    0|off|no|false)      return 1 ;;
+  esac
+  [[ -t 2 ]]
+}
+
+# The first section header of chunk <n>, read out of the chunk's own text so
+# the label can never drift from what the chunk runs. A section spanning two
+# physical lines (`section "first` + `echo "second"`) yields its first line,
+# which names the chapter just as well. Empty when the chunk opens with prose
+# instead of a section -- the caller prints the number alone then, which
+# still names the suspect in a stall.
+chunk_label() { # chunk_label <n>
+  chunk_text "$1" | grep -m1 '^section "' | cut -d'"' -f2
+}
+
+# Dispatcher-side status. The workers append one word per event to
+# $CHUNK_DIR/progress (writes of <PIPE_BUF bytes are atomic); this reads the
+# file without locks. All of it exists only behind selftest_progress.
+_selftest_running() { # _selftest_running  -> "1,3,7" (chunks started, not finished)
+  local pf="$1" line started="" done_set="" s d
+  [[ -r "$pf" ]] || return 0
+  while read -r line; do
+    case "$line" in
+      start\ *) started="$started ${line#start }" ;;
+      done\ *)  done_set="$done_set ${line#done }" ;;
+    esac
+  done < "$pf"
+  local out=""
+  for s in $started; do
+    local still=1
+    for d in $done_set; do
+      [[ "$s" == "$d" ]] && still=0
+    done
+    [[ "$still" -eq 1 ]] && out="$out,$s"
+  done
+  echo "${out#,}"
+}
+
+selftest_progress_snapshot() { # selftest_progress_snapshot <progress-file>
+  local pf="$1" started=0 finished=0 line
+  [[ -r "$pf" ]] || return 0
+  while read -r line; do
+    case "$line" in
+      start\ *) started=$(( started + 1 )) ;;
+      done\ *)  finished=$(( finished + 1 )) ;;
+    esac
+  done < "$pf"
+  echo "finished $finished of $CHUNK_COUNT, started $started, running: $(_selftest_running "$pf")"
+}
+
+# The tail's per-event printer, a FUNCTION rather than inline awk because the
+# labels come from chunk_label (bash) -- awk cannot call it. The tail subshell
+# pipes the event file into this; each event answers one stderr line.
+selftest_progress_print_event() { # ... <event> <n> <progress-file>
+  local ev="$1" pn="$2" pf="$3"
+  case "$ev" in
+    start)
+      printf '[selftest] chunk %s of %d started: %s\n' \
+        "$pn" "$CHUNK_COUNT" "$(chunk_label "$pn")" >&2
+      ;;
+    done)
+      printf '[selftest] chunk %s of %d finished (%s)\n' \
+        "$pn" "$CHUNK_COUNT" "$(selftest_progress_snapshot "$pf")" >&2
+      ;;
+  esac
+}
+
+# Read the events appended since the last call and print each. One pass over
+# one small file per call, from the dispatcher's own wait loops only; piped,
+# it is never called (PROGRESS_SEEN is unset and the gate at the top answers
+# before the file is even named).
+selftest_progress_drain() { # selftest_progress_drain
+  selftest_progress || return 0
+  [[ -n "${PROGRESS_FILE:-}" && -r "$PROGRESS_FILE" ]] || return 0
+  local _ev _pn _n=0
+  # shellcheck disable=SC2094  # the workers append; this pass only reads
+  while read -r _ev _pn; do
+    _n=$(( _n + 1 ))
+    if [[ "$_n" -gt "${PROGRESS_SEEN:-0}" ]]; then
+      selftest_progress_print_event "$_ev" "$_pn" "$PROGRESS_FILE"
+    fi
+  done < "$PROGRESS_FILE"
+  PROGRESS_SEEN="$_n"
+}
+
 chunk_text() { # chunk_text <n>  -- the lines of chunk n, 1-based
   local n="$1"
   sed -n "$(( CHUNK_BOUNDS[n - 1] + 1 )),$(( CHUNK_BOUNDS[n] - 1 ))p" "$SELF"
@@ -1463,10 +1566,21 @@ chunk_prologue() { # chunk_prologue <n>
 # ---- worker: one chunk, in a sandbox of its own -------------------------
 if [[ -n "${SELFTEST_CHUNK:-}" ]]; then
   CHUNK_T0="$SECONDS"
+  if [[ -n "${SELFTEST_PROGRESS_FILE:-}" ]]; then
+    # The dispatcher's progress feed (TOOL-392): one word per event, appended.
+    # This is the ONLY place the worker itself writes position -- the lines a
+    # TTY user sees come from the dispatcher tailing this file, so a piped
+    # worker (the suite's own mode, where this variable is unset) stays
+    # byte-identical.
+    echo "start $SELFTEST_CHUNK" >> "$SELFTEST_PROGRESS_FILE"
+  fi
   chunk_prologue "$SELFTEST_CHUNK"
   eval "$(chunk_text "$SELFTEST_CHUNK")"
   printf '%d %d %d %d\n' "$CHECKS" "$FAILURES" "$SKIPPED" \
     "$(( SECONDS - CHUNK_T0 ))" > "$SELFTEST_COUNTS"
+  if [[ -n "${SELFTEST_PROGRESS_FILE:-}" ]]; then
+    echo "done $SELFTEST_CHUNK" >> "$SELFTEST_PROGRESS_FILE"
+  fi
   exit 0
 fi
 
@@ -1495,6 +1609,25 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   echo "chunks: $CHUNK_COUNT, up to $JOBS at once"
   CHUNK_DIR="$SANDBOX/chunks"
   mkdir -p "$CHUNK_DIR"
+  # The TTY-only chunk counter (TOOL-392). Everything it prints rides a tail of
+  # ONE file the workers append their start/done events to; when stderr is not
+  # a terminal nothing is printed, nothing is tailed, and the workers are not
+  # even told where the file is -- the piped run is byte-identical and the pin
+  # below greps a piped log for the prefix and finds zero.
+  PROGRESS_FILE=""
+  if selftest_progress; then
+    PROGRESS_FILE="$CHUNK_DIR/progress"
+    : > "$PROGRESS_FILE"
+    echo "[selftest] chunk progress: 0 of $CHUNK_COUNT chunks started (up to $JOBS at once)" >&2
+    # The events are consumed by a POLL, not a `tail -f` follower: one read of
+    # the file per second inside the dispatcher's own slot-wait loop, which is
+    # where the suite already spends its time. Measured against the follower
+    # this replaced: a `tail -f` pipeline subshell plus its EXIT trap tangled
+    # with the suite's sandbox trap on kill, and the worker events after it
+    # never printed at all. One function, one file, no second process to
+    # retire -- and the same "no byte when piped" gate guards every call.
+    PROGRESS_SEEN=0
+  fi
   # A POOL, not batches (TOOL-109). The loop here used to launch $JOBS workers
   # and then wait for ALL of them before launching any of the next $JOBS, so a
   # single slow chunk left every other worker idle until it finished. Measured
@@ -1505,11 +1638,34 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   # `wait -n`, which needs bash 4.3 -- the granularity is 50ms against chunks
   # that run for seconds, and it costs no version branch to get wrong.
   for _n in $(seq 1 "$CHUNK_COUNT"); do
-    while [[ "$(jobs -rp | grep -c '')" -ge "$JOBS" ]]; do sleep 0.05; done
-    SELFTEST_CHUNK="$_n" SELFTEST_COUNTS="$CHUNK_DIR/$_n.counts" \
-      bash "$SELF" "$SCRIPT_UNDER_TEST" > "$CHUNK_DIR/$_n.out" 2>&1 &
+    while [[ "$(jobs -rp | grep -c '')" -ge "$JOBS" ]]; do
+      selftest_progress_drain
+      sleep 0.05
+    done
+    selftest_progress_drain
+    # The env assignments are plain words on the command line: an unquoted
+    # ${PROGRESS_FILE:+...} expansion here word-splits and bash then reads
+    # the assignment's VALUE as the command name (measured: "SELFTEST_PROGRESS_FILE=...
+    # : No such file or directory", every chunk dead on launch).
+    if [[ -n "$PROGRESS_FILE" ]]; then
+      SELFTEST_CHUNK="$_n" SELFTEST_COUNTS="$CHUNK_DIR/$_n.counts" \
+        SELFTEST_PROGRESS_FILE="$PROGRESS_FILE" \
+        bash "$SELF" "$SCRIPT_UNDER_TEST" > "$CHUNK_DIR/$_n.out" 2>&1 &
+    else
+      SELFTEST_CHUNK="$_n" SELFTEST_COUNTS="$CHUNK_DIR/$_n.counts" \
+        bash "$SELF" "$SCRIPT_UNDER_TEST" > "$CHUNK_DIR/$_n.out" 2>&1 &
+    fi
+  done
+  while [[ "$(jobs -rp | grep -c '')" -gt 0 ]]; do
+    selftest_progress_drain
+    sleep 0.1
   done
   wait
+    selftest_progress_drain   # the last events, written before the last wait
+  if [[ -n "${PROGRESS_FILE:-}" ]]; then
+    _snap="$(selftest_progress_snapshot "$PROGRESS_FILE")"
+    printf '[selftest] all %d chunks finished (%s)\n' "$CHUNK_COUNT" "$_snap" >&2
+  fi
 
   CHUNK_SECS=""
   for _n in $(seq 1 "$CHUNK_COUNT"); do
@@ -1544,6 +1700,14 @@ fi
 echo "task.sh selftest -- script under test: $SCRIPT_UNDER_TEST"
 echo "sandbox: $SANDBOX"
 # @body-start
+
+# The sequential run's chunk counter (TOOL-392): same manifest, same gate.
+# Workers never reach this path (they exit above); --jobs 1 prints one line
+# per chunk as it enters it, so a wedge names its chunk here too. Piped:
+# not one byte.
+if selftest_progress; then
+  echo "[selftest] chunk 1 of $CHUNK_COUNT: $(chunk_label 1) (sequential, --jobs 1)" >&2
+fi
 
 section "the prelude-expect_ guard fails RED on a planted call (TOOL-258)"
 
@@ -1616,6 +1780,7 @@ expect_out "scripts/task.sh done <id> --wait [secs]" "usage lists the wait flag"
 expect_out "scripts/task.sh start <id> <who>" "usage lists the fused start (TOOL-76)"
 expect_out "scripts/task.sh finish <id> [who] -m" "usage lists the fused finish (TOOL-76)"
 expect_out "scripts/task.sh test-total <logfile>" "usage lists test-total (TOOL-385)"
+expect_out "scripts/task.sh cargo-test -- <args>" "usage lists cargo-test (TOOL-392)"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
 expect_no_out "set -euo pipefail" "usage does not bleed source lines"
 
@@ -2266,6 +2431,13 @@ rm -rf "$SCRATCH_TMP"
 
 # @chunk
 
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 2 of $CHUNK_COUNT: $(chunk_label 2) (sequential, --jobs 1)" >&2; fi
+
 # --------------------------------------------- done: the citations leg (TOOL-11)
 #
 # `done` runs scripts/check_citations.sh on EVERY completion (D23 item 6), so
@@ -2513,6 +2685,13 @@ expect_out "NOTHING AVAILABLE" "next says so explicitly"
 expect_out "Do NOT invent work" "next warns against inventing work"
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 3 of $CHUNK_COUNT: $(chunk_label 3) (sequential, --jobs 1)" >&2; fi
 
 section "TOOL-73: status collapses the DONE MAJORITY to one line, --full"
 echo    "restores it, and next's idle-board fallback shows no done row at all"
@@ -2906,6 +3085,13 @@ expect_no_file "$DONE_DIR/C" "an unheld breakage writes no completion marker"
 expect_claim "$SANDBOX" C "and keeps the claim"
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 4 of $CHUNK_COUNT: $(chunk_label 4) (sequential, --jobs 1)" >&2; fi
 
 section "--wait: the supported way through, and it waits on nothing else"
 
@@ -3369,6 +3555,13 @@ fi
 use_stub_cargo   # TOOL-104: the shell-leg block above was the last real-cargo one
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 5 of $CHUNK_COUNT: $(chunk_label 5) (sequential, --jobs 1)" >&2; fi
 
 # ------------------------------------------------------------------ lint
 #
@@ -4789,6 +4982,13 @@ unset AWKBOX AWK_GUARD_RANGE
 
 # @chunk
 
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 6 of $CHUNK_COUNT: $(chunk_label 6) (sequential, --jobs 1)" >&2; fi
+
 # ------------------------------------------------------------------- mint box
 #
 # TOOL-52 (promotes IDEA-148): task and idea ids were READ off the files, not
@@ -5723,6 +5923,13 @@ rm -rf "$FRAG_DIR"
 
 # @chunk
 
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 7 of $CHUNK_COUNT: $(chunk_label 7) (sequential, --jobs 1)" >&2; fi
+
 # ---------------------------------------------------------- session stats (D76)
 #
 # One telemetry row per top-level opencode session, derived read-only from the
@@ -6382,6 +6589,13 @@ fi
 
 # @chunk
 
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 8 of $CHUNK_COUNT: $(chunk_label 8) (sequential, --jobs 1)" >&2; fi
+
 # ----------------------------------------------------------------- commit box
 #
 # The box itself -- its tree, its repository, its board remote -- is built by
@@ -6534,6 +6748,13 @@ expect_in_tip "crate/src/z.rs" "and the work is at HEAD"
 fi  # git available
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 9 of $CHUNK_COUNT: $(chunk_label 9) (sequential, --jobs 1)" >&2; fi
 
 # THE boundary TOOL-107 could not cut, and TOOL-109 did: everything below
 # builds on the commit box the chapter above set up, so the cut needed that
@@ -6746,6 +6967,13 @@ fi
 fi  # git available
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 10 of $CHUNK_COUNT: $(chunk_label 10) (sequential, --jobs 1)" >&2; fi
 
 # The landing half of the old one-chapter stretch (TOOL-110): the race, the
 # conflict that stops in the tree, the resolved continue, the union merge --
@@ -7016,6 +7244,13 @@ fi  # git available
 
 # @chunk
 
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 11 of $CHUNK_COUNT: $(chunk_label 11) (sequential, --jobs 1)" >&2; fi
+
 # TOOL-255: `file` refuses to write a row anywhere but the live claim's
 # workspace. The workspace chapter proves a workspace CAN be built and a
 # filing carried; this one proves the write-time guard that made the
@@ -7097,6 +7332,13 @@ cgit worktree remove --force "$WS_N255" >/dev/null 2>&1 || true
 fi  # git available
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 12 of $CHUNK_COUNT: $(chunk_label 12) (sequential, --jobs 1)" >&2; fi
 
 # The reclamation chapter: remove's three refusals and its success, and the
 # sweep, over trees in every keep-state at once. Run as a chunk of its own
@@ -7238,6 +7480,13 @@ fi
 fi  # git available
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 13 of $CHUNK_COUNT: $(chunk_label 13) (sequential, --jobs 1)" >&2; fi
 
 # A chunk of its own (TOOL-109): the twenty-workspace acceptance and the
 # ten-agent land soak are the two heaviest stretches left, they need no state
@@ -7396,6 +7645,13 @@ printf '%s\n' "$OUT" | awk '/^(done|land):/ {print "        soak  " $0}'
 fi  # git available
 
 # @chunk
+
+# Sequential-run position (TOOL-392): one TTY-gated stderr line per chunk,
+# printed as the chunk is entered. chunk_label reads THIS chunk's own first
+# section header, so the name can never drift from what the chunk runs; a
+# piped --jobs 1 run (the reference the parallel transcripts are compared
+# against) emits none of these lines.
+if selftest_progress; then echo "[selftest] chunk 14 of $CHUNK_COUNT: $(chunk_label 14) (sequential, --jobs 1)" >&2; fi
 
 # A chunk of its own (TOOL-109): the fusion cases build their own fixture rows
 # on a fresh commit box and share nothing with the soak above but the box.
@@ -7605,6 +7861,122 @@ rm -f "$COMMITBOX/.aurora/tasks.d/FT6.tsv" "$COMMITBOX/.aurora/tasks.d/FT9.tsv"
 # holds work in progress by design.
 cbox release FT2 keogram.20260809-000000-eee >/dev/null 2>&1 || true
 cbox release FT3 corona.20260809-000000-aaa >/dev/null 2>&1 || true
+
+section "progress indication (TOOL-392): the TTY gate -- a PIPED run emits"
+echo    "none of the new lines (the property the whole row exists under),"
+echo    "and AURORA_PROGRESS=1 is the seam that forces them"
+
+# The hard rule first, because everything else in the row depends on it and
+# this suite is what makes it stick: every capture this file makes (run,
+# cbox, wbox -- ~100 of them) is a pipe, so one leaked progress byte anywhere
+# upstream reddens a case that never asked about progress. The pin has two
+# halves, both cheap:
+#
+#   1. THE GATE ITSELF, exercised as a function. Sourcing task.sh would run
+#      its dispatch (`status` on the real board -- measured, a genuinely bad
+#      side effect), so the gate is asserted at its one real entry point
+#      instead: the done leg below, piped and forced, through the suite's
+#      own `run` capture.
+#   2. THE WHOLE SUITE, already piped: THIS run's combined capture is the
+#      byte-identity fixture. A single [selftest]/[aurora] byte reaching it
+#      would turn one of the ~1,400 expect_ greps in this file red without
+#      any dedicated case -- including the grep immediately below, which
+#      searches the capture of the piped green done for exactly those
+#      prefixes and finds zero.
+
+# task.sh's cargo binary counter: a green forced-on `done` on the fixture
+# crate prints it to stderr and nothing to stdout.
+reset_state
+write_crate green
+"$TASK" claim A corona >/dev/null 2>&1
+AURORA_PROGRESS=1 "$TASK" "done" A corona >"$SANDBOX/pdone.out" 2>"$SANDBOX/pdone.err"
+expect_status 0 "a forced-on done runs green"
+DONE_PROGS="$(grep -c '^\[aurora\] cargo tests:' "$SANDBOX/pdone.err" || true)"
+if [[ "$DONE_PROGS" -ge 1 ]]; then
+  pass "the cargo binary counter printed to stderr ($DONE_PROGS line(s))"
+else
+  fail "the cargo binary counter printed to stderr (none found)"
+fi
+expect_eq "$(grep -c '^\[aurora\]' "$SANDBOX/pdone.out")" "0"   "and nothing of it on stdout, where 'DONE A' and the totals live"
+
+# The piped half of the same leg: the identical green done WITHOUT the
+# override (this capture is a pipe) emits no counter at all.
+reset_state
+"$TASK" claim A corona >/dev/null 2>&1
+run "done" A corona
+expect_status 0 "the piped green done also completes"
+expect_eq "$(printf '%s\n' "$OUT" | grep -c '^\[aurora\]')" "0"   "and emits not one [aurora] progress byte into the piped capture"
+reset_state
+
+# The cargo-test pass-through entry point (what test:core:quiet now calls):
+# piped, its byte stream IS cargo's. Two runs differ in their volatile lines
+# (timings, durations, target-dir hashes), so the comparison filters exactly
+# those -- everything else must be identical, byte for byte.
+(
+  cd "$SANDBOX/crate" || exit 1
+  cargo test --manifest-path Cargo.toml 2>&1 \
+    | grep -vE '^\s*(Finished|Running|Doc-tests)|finished in|/debug/deps/' \
+      >"$SANDBOX/direct.out" || true
+  "$TASK" cargo-test -- --manifest-path Cargo.toml 2>&1 \
+    | grep -vE '^\s*(Finished|Running|Doc-tests)|finished in|/debug/deps/' \
+      >"$SANDBOX/via.out" || true
+)
+if diff -q "$SANDBOX/direct.out" "$SANDBOX/via.out" >/dev/null; then
+  pass "piped cargo-test is byte-identical to cargo itself (volatile timing lines filtered)"
+else
+  fail "piped cargo-test is byte-identical to cargo itself (volatile timing lines filtered)"
+fi
+OUT="$(cat "$SANDBOX/via.out")"; STATUS=0
+expect_out "running 1 test" "and the stream really is the cargo run (the result lines were filtered above as volatile)"
+expect_eq "$(grep -c '^\[aurora\]' "$SANDBOX/via.out")" "0" \
+  "and a piped cargo-test adds nothing -- the counter is TTY-only"
+
+# The selftest-side machinery, unit-tested against its OWN manifest instead
+# of a 75s nested run: chunk_label names each chunk's own first section, and
+# the event printer produces the k/N shapes the user reads.
+LBL1="$(chunk_label 1)"
+expect_eq "$LBL1" "the prelude-expect_ guard fails RED on a planted call (TOOL-258)"   "chunk_label reads the suite's OWN manifest (chunk 1's first section header)"
+LBL2="$(chunk_label 2)"
+case "$LBL2" in
+  "mine / release / done accept a claim made by ANOTHER SESSION"*)
+    pass "chunk 2's label tracks its own first section ($LBL2)" ;;
+  *) fail "chunk 2's label tracks its own first section (got: $LBL2)" ;;
+esac
+expect_eq "$(chunk_label "$CHUNK_COUNT" | wc -l | tr -d ' ')" "1"   "and every label is one line (a two-line section header yields its first line)"
+
+PROG_FIX="$SANDBOX/prog-events"
+: > "$PROG_FIX"
+{
+  echo "start 3"
+  echo "done 3"
+  echo "start 7"
+} >> "$PROG_FIX"
+AURORA_PROGRESS=1 selftest_progress_print_event start 3 "$PROG_FIX" 2>"$SANDBOX/ev1.err"
+OUT="$(cat "$SANDBOX/ev1.err")"; STATUS=0
+expect_out_re "^\[selftest\] chunk 3 of $CHUNK_COUNT started: "   "a start event prints the chunk's number against the manifest count"
+AURORA_PROGRESS=1 selftest_progress_print_event "done" 3 "$PROG_FIX" 2>"$SANDBOX/ev2.err"
+OUT="$(cat "$SANDBOX/ev2.err")"; STATUS=0
+expect_out "chunk 3 of $CHUNK_COUNT finished" "a done event names the finished chunk"
+expect_out "finished 1 of $CHUNK_COUNT"   "with the snapshot counting only the events the file holds (1 done, 2 started)"
+expect_out "running: 7" "and which chunk is still in flight"
+
+# The sequential path's per-chunk lines exist at every marker -- count the
+# emission points in THIS file against the manifest's own marker count, so a
+# future chunk split that forgets one is red here, not silent in a terminal.
+MARKERS="$(grep -c '^# @chunk$' "$SELF")"
+# Chunk 1's emission site is the multi-line guard at @body-start; chunks
+# 2..N are the one-liners after each marker. Both counts are asserted rather
+# than one sum, so a deleted entry point and a deleted marker snippet fail
+# apart.
+EMIT_MARKED="$(grep -c '^if selftest_progress; then echo "\[selftest\] chunk' "$SELF")"
+expect_eq "$EMIT_MARKED" "$MARKERS" \
+  "one sequential emission point after every @chunk marker"
+EMIT_BODY="$(awk '/^if selftest_progress; then$/ { if (getline nxt && nxt ~ /chunk 1 of/) c++ } END { print c+0 }' "$SELF")"
+expect_eq "$EMIT_BODY" "1" "plus the chunk-1 entry point at @body-start"
+
+# And the two runs the outer harness already pays for assert the rest by
+# construction: THIS run's capture is piped and its ~1,400 greps stayed
+# green, which is the byte-identity property measured where it matters.
 
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"

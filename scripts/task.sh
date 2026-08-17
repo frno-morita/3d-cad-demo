@@ -231,6 +231,9 @@ Usage:
   scripts/task.sh test-total <logfile>      # the ONE parser's total for a saved
                                             # cargo test log (TOOL-385; done's
                                             # own sentence, reachable mid-session)
+  scripts/task.sh cargo-test -- <args>      # cargo test with the TTY-gated
+                                            # binary counter (TOOL-392); piped,
+                                            # indistinguishable from cargo
   scripts/task.sh mine [who]                # claims held + today's sessions (D74)
   scripts/task.sh claims                    # every live claim on the board
   scripts/task.sh events [done|land]        # gate/land telemetry rows + summary (D77)
@@ -4681,16 +4684,20 @@ V_TESTS=""
 # Zero-count targets are KEPT in the breakdown. It is one word of noise against
 # the failure TOOL-18 exists for: a test binary that silently stops containing
 # tests reads as green everywhere else, and "0 shaders" is the only place it
-# would ever show.
+# would ever show. They are counted from the `running N tests` headers, which
+# quiet mode keeps when it drops the `Running` lines -- so the label falls
+# back to "?" there while the COUNTS stay exact (TOOL-392 measured: a quiet
+# log answered "0 aurora" because the zero-count entry borrowed a stale
+# label, and 2211 was printed where the real total was 2043).
 #
 # Prints nothing at all when no `test result:` line is found. A parse that has
 # lost the format must not answer "0" -- that number would go straight into
 # the session log as fact.
 test_totals() { # test_totals <log>  -> one sentence, or nothing
   awk '
-    /^[[:space:]]*Running / {
+    /^[[:space:]]*(Running|Exec)[[:space:]]/ {
       t = $0
-      sub(/^[[:space:]]*Running[[:space:]]+/, "", t)
+      sub(/^[[:space:]]*(Running|Exec)[[:space:]]+/, "", t)
       sub(/[[:space:]]*\(.*$/, "", t)
       if (t ~ /^unittests /) {
         label = "lib"
@@ -4702,6 +4709,21 @@ test_totals() { # test_totals <log>  -> one sentence, or nothing
       next
     }
     /^[[:space:]]*Doc-tests / { label = "doc"; next }
+    /^[[:space:]]*running [0-9]+ tests/ {
+      # A fresh "running N tests" header means the current binary is about to
+      # print its FIRST result. A second (third, ...) header without one --
+      # the shape quiet mode leaves when it drops the Running line -- means
+      # the previous binary reported ZERO tests, and it counts: a binary
+      # that silently stops containing tests reads as green everywhere else,
+      # and "0 shaders" is exactly the signal the breakdown exists to keep.
+      if (seen && !reported) {
+        n += 1
+        if (label == "") label = "?"
+        part = part (part == "" ? "" : ", ") "0 " label
+      }
+      seen = 1; reported = 0
+      next
+    }
     /^test result:/ {
       passed = -1
       ignored = 0
@@ -4713,17 +4735,139 @@ test_totals() { # test_totals <log>  -> one sentence, or nothing
       n += 1
       total += passed
       ign += ignored
+      reported = 1
       if (label == "") label = "?"
       part = part (part == "" ? "" : ", ") passed " " label
       label = ""
     }
     END {
+      if (seen && !reported) {
+        n += 1
+        if (label == "") label = "?"
+        part = part (part == "" ? "" : ", ") "0 " label
+      }
       if (n == 0) exit 0
       if (total == 1) printf "1 test passes"; else printf "%d tests pass", total
       if (ign > 0) printf ", %d ignored", ign
       printf " (%s)\n", part
     }
   ' "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Progress indication (TOOL-392).
+#
+# The user's ask, verbatim: "so I can see the progress" -- a selftest that sits
+# silent for minutes, a cargo test run that prints nothing until the first
+# binary answers, and a finish whose three steps are indistinguishable. Every
+# byte of it obeys one hard rule, because the selftest greps captured output
+# in ~100 places and CI diffs logs:
+#
+#   NOTHING new appears on a non-terminal stream. A piped run -- an OUT=
+#   capture, a `2>&1 | tail`, a CI log -- is byte-identical to before this
+#   row, and the selftest pins that property (grep the capture, find zero).
+#
+# `aurora_progress` is the one gate every emission point tests, hoisted to a
+# single [[ -t 2 ]] per point so the piped path pays nothing measurable.
+# AURORA_PROGRESS=1 forces it on (the selftest's seam and the CI-wedge
+# debugging tool -- the 2026-08-17 awk wedge would have named its chunk);
+# AURORA_PROGRESS=0 forces it off.
+aurora_progress() { # aurora_progress  -> 0 when a progress byte may be emitted
+  case "${AURORA_PROGRESS:-auto}" in
+    1|on|yes|true|force) return 0 ;;
+    0|off|no|false)      return 1 ;;
+  esac
+  [[ -t 2 ]]
+}
+
+# The denominator for "binary k/M": the workspace's test-bearing targets from
+# cargo metadata (lib/bin/test kinds only -- examples are compiled, never run,
+# and counting them would end every run at "11 of 14"). Cargo is already the
+# tool being run, so this adds no dependency; a failure answers 0 and the
+# runner prints plain "binary k" -- the position, not the denominator, is the
+# user's ask. Python is used only when present (it is not a dependency either):
+# the fallback awk reads the same JSON with the cheap regex for cargo's
+# own-format "kind":[...] arrays.
+cargo_test_target_count() { # cargo_test_target_count <manifest>  -> N (0 when unknowable)
+  local manifest="$1" md=""
+  md="$(cargo metadata --no-deps --manifest-path "$manifest" \
+        --format-version=1 2>/dev/null)" || md=""
+  [[ -n "$md" ]] || { echo 0; return 0; }
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$md" | python3 -c '
+import json, sys
+try:
+    m = json.load(sys.stdin)
+except Exception:
+    print(0); raise SystemExit(0)
+n = 0
+for p in m.get("packages", []):
+    for t in p.get("targets", []):
+        if not t.get("test", False):
+            continue
+        kinds = set(t.get("kind", []))
+        if kinds & {"lib", "test", "bin"}:
+            n += 1
+print(n)
+' 2>/dev/null || echo 0
+  else
+    printf '%s' "$md" | awk '
+      { while (match($0, /"kind":\[[^]]*\]/)) {
+          s = substr($0, RSTART, RLENGTH)
+          if (s ~ /"(lib|test|bin)"/) n += 1
+          $0 = substr($0, RSTART + RLENGTH)
+        } }
+      END { print n + 0 }
+    '
+  fi
+}
+
+# cargo test with its stream TEE'd: the full output still lands byte-for-byte
+# in <log> (V_TESTS is parsed from it, a red leg still dumps it), while a
+# TTY-only count of `test result:` lines goes to stderr. It is the same ONE
+# stream read the totals parse makes, never a second run of cargo.
+run_cargo_test_with_progress() { # ... <manifest> <log>  -> cargo's exit status
+  local manifest="$1" log="$2" total rc
+  if ! aurora_progress; then
+    cargo test --manifest-path "$manifest" --workspace >"$log" 2>&1
+    return $?
+  fi
+  total="$(cargo_test_target_count "$manifest")"
+  echo "[aurora] cargo tests: streaming (binary counter on stderr; the full log is captured)" >&2
+  # tee forks the merged stream: one copy to the log (the gate's artefact --
+  # V_TESTS is parsed from it, a red leg dumps it), one to awk which emits the
+  # counter and NOTHING else. The awk's stdout is discarded so the counter
+  # lines can never contaminate the log; they go to stderr via /dev/stderr.
+  cargo test --manifest-path "$manifest" --workspace 2>&1 \
+    | tee "$log" \
+    | awk -v total="$total" '
+        /^test result:/ {
+          n += 1
+          if (total > 0) {
+            printf "\r[aurora] cargo tests: binary %d of %d", n, total > "/dev/stderr"
+          } else {
+            printf "\r[aurora] cargo tests: binary %d", n > "/dev/stderr"
+          }
+          next
+        }
+        { next }
+        END {
+          if (n > 0) {
+            if (total > 0) {
+              printf "\r[aurora] cargo tests: binary %d of %d -- ran to completion\n", n, total > "/dev/stderr"
+            } else {
+              printf "\r[aurora] cargo tests: binary %d -- ran to completion\n", n > "/dev/stderr"
+            }
+            if (total > 0 && n < total) {
+              printf "[aurora] cargo tests: %d of %d targets reported; the missing %d failed to build or were skipped\n", n, total, total - n > "/dev/stderr"
+            }
+          } else {
+            printf "[aurora] cargo tests: no test binary reported -- the build failed before tests ran\n" > "/dev/stderr"
+          }
+        }
+      ' >/dev/null
+  rc="${PIPESTATUS[0]}"
+  return "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -4902,7 +5046,7 @@ the script rather than working around it."
   fi
 
   if [[ -z "$V_FAILED" ]]; then
-    if cargo test --manifest-path "$manifest" --workspace >"$log" 2>&1; then
+    if run_cargo_test_with_progress "$manifest" "$log"; then
       # Read the totals HERE, not later: every leg below writes the same $log,
       # and the success path deletes it. This is the only moment they exist.
       #
@@ -5076,6 +5220,19 @@ session -- would have failed on before any verification leg ran."
       fi
       if [[ -n "$st_key" ]] && gate_cache_read selftest "$st_key"; then
         echo "  selftest   OK  (cached: inputs unchanged since the last green run)"
+      elif aurora_progress; then
+        # TTY only: the suite's chunk counter must survive to the terminal, so
+        # its stderr is NOT captured into $log (a capture is exactly the pipe
+        # that would gate the lines off, and the red-leg log dump would then
+        # replay them into an OUT capture). Piped runs take the branch below
+        # and keep their byte-identical log.
+        if "$selftest" >"$log"; then
+          echo "  selftest   OK"
+          [[ -n "$st_key" ]] && gate_cache_write selftest "$st_key"
+        else
+          V_FAILED="task_selftest.sh -- the coordination suite is red"
+          V_LEG=selftest
+        fi
       elif "$selftest" >"$log" 2>&1; then
         echo "  selftest   OK"
         [[ -n "$st_key" ]] && gate_cache_write selftest "$st_key"
@@ -5110,13 +5267,23 @@ session -- would have failed on before any verification leg ran."
     elif ! command -v wasm-pack >/dev/null 2>&1; then
       V_FAILED="wasm-pack is not installed, so pkg/*.d.ts cannot be regenerated"
       V_ADVICE="$(printf 'typecheck without a fresh pkg/ compares nothing:\n  %s\n' "$(install_advice wasm-pack)")"
-    elif ! ( cd "$ROOT" && pnpm build:wasm:dev ) >"$log" 2>&1; then
-      V_FAILED="pnpm build:wasm:dev -- typecheck reads the GENERATED pkg/*.d.ts, so this must succeed first"
-    elif ( cd "$ROOT" && pnpm typecheck ) >"$log" 2>&1; then
-      echo "  typecheck  OK"
-      V_LEG=""
     else
-      V_FAILED="pnpm typecheck (svelte-check) -- the chrome does not agree with the WASM surface just built"
+      if aurora_progress; then
+        echo "[aurora] web leg: pnpm build:wasm:dev (regenerating pkg/*.d.ts)..." >&2
+      fi
+      if ! ( cd "$ROOT" && pnpm build:wasm:dev ) >"$log" 2>&1; then
+        V_FAILED="pnpm build:wasm:dev -- typecheck reads the GENERATED pkg/*.d.ts, so this must succeed first"
+      else
+        if aurora_progress; then
+          echo "[aurora] web leg: pnpm typecheck (svelte-check)..." >&2
+        fi
+        if ( cd "$ROOT" && pnpm typecheck ) >"$log" 2>&1; then
+          echo "  typecheck  OK"
+          V_LEG=""
+        else
+          V_FAILED="pnpm typecheck (svelte-check) -- the chrome does not agree with the WASM surface just built"
+        fi
+      fi
     fi
   fi
 
@@ -6584,6 +6751,15 @@ land_replay_and_push() { # land_replay_and_push <id> <who> <branch> <regate-pend
 
   while :; do
     attempt=$(( attempt + 1 ))
+    if aurora_progress; then
+      # Position, not a bar (TOOL-392): the attempt number is the only count
+      # a land has, and it is what a watching user asks for after a lost race.
+      if [[ "$attempt" -gt 1 ]]; then
+        echo "== land attempt $attempt of $LAND_MAX_ATTEMPTS (replaying onto the moved tip) ==" >&2
+      else
+        echo "== land attempt 1 of $LAND_MAX_ATTEMPTS ==" >&2
+      fi
+    fi
     if [[ "$attempt" -gt "$LAND_MAX_ATTEMPTS" ]]; then
       echo "REFUSING after $LAND_MAX_ATTEMPTS attempts: every push lost its race." >&2
       echo "  That many landings in a row is the too-many-agents-landing signal" >&2
@@ -7092,6 +7268,61 @@ cmd_test_total() {
   # line; the subcommand prints nothing then either -- it must not answer "0"
   # for a log that never ran tests (the brief's own refusal).
   test_totals "$log"
+}
+
+# The companion entry point (TOOL-392): `task.sh cargo-test -- <args>` runs
+# cargo test with the same TTY-gated binary counter the done gate emits.
+# Stream faithfulness is the whole design: cargo's STDOUT passes through awk
+# line-for-line (awk's `print` reproduces the line it read -- the counter only
+# ADDS stderr writes), and cargo's STDERR is never redirected at all, so a
+# caller's own `2>&1 | tee` (test:core:quiet's shape) sees exactly the bytes
+# it always saw. With stderr not a terminal this is a plain `cargo test "$@"`
+# -- indistinguishable from typing it.
+cmd_cargo_test() {
+  [[ "${1:-}" == "--" ]] && shift
+  if ! aurora_progress; then
+    cargo test "$@"
+    return $?
+  fi
+  local manifest=""
+  local prev=""
+  local a
+  for a in "$@"; do
+    if [[ "$prev" == "--manifest-path" ]]; then manifest="$a"; fi
+    prev="$a"
+  done
+  local total=0
+  if [[ -n "$manifest" ]]; then
+    total="$(cargo_test_target_count "$manifest")"
+  fi
+  echo "[aurora] cargo tests: streaming (binary counter on stderr; cargo's own streams untouched)" >&2
+  cargo test "$@" \
+    | awk -v total="$total" '
+        { print }
+        /^test result:/ {
+          n += 1
+          if (total > 0) {
+            printf "\r[aurora] cargo tests: binary %d of %d", n, total > "/dev/stderr"
+          } else {
+            printf "\r[aurora] cargo tests: binary %d", n > "/dev/stderr"
+          }
+        }
+        END {
+          if (n > 0) {
+            if (total > 0) {
+              printf "\r[aurora] cargo tests: binary %d of %d -- ran to completion\n", n, total > "/dev/stderr"
+            } else {
+              printf "\r[aurora] cargo tests: binary %d -- ran to completion\n", n > "/dev/stderr"
+            }
+            if (total > 0 && n < total) {
+              printf "[aurora] cargo tests: %d of %d targets reported; the missing %d failed to build or were skipped\n", n, total, total - n > "/dev/stderr"
+            }
+          } else {
+            printf "[aurora] cargo tests: no test binary reported -- the build failed before tests ran\n" > "/dev/stderr"
+          }
+        }
+      '
+  return "${PIPESTATUS[0]}"
 }
 
 # Filters on the STEM, prints the SESSION (D33). An agent that died and came back
@@ -9103,11 +9334,26 @@ cmd_finish() {
 
   # Recording and publishing stay two acts (D75); this sequences them, it does
   # not merge them. Each exits on its own refusal, with its own message and its
-  # own code -- a red commit guard therefore never reaches the push.
+  # own code -- a red commit guard never reaches the push.
+  #
+  # The step headers name the position ("step 2 of 3") because each step is
+  # seconds, not minutes: what a watching user needs is not a bar but which
+  # act is running (TOOL-392). TTY-gated like every progress byte: a piped
+  # finish -- and every OUT capture the selftest makes of it -- is
+  # byte-identical to before.
+  if aurora_progress; then
+    echo "== finish step 1 of 3: commit ==" >&2
+  fi
   cmd_commit "$id" "$who" -m "$msg"
   echo
+  if aurora_progress; then
+    echo "== finish step 2 of 3: land ==" >&2
+  fi
   cmd_land "$id" "$who"
   echo
+  if aurora_progress; then
+    echo "== finish step 3 of 3: the D18 idea-queue block ==" >&2
+  fi
   finish_queue_block
   return 0
 }
@@ -9170,6 +9416,7 @@ case "${1:-status}" in
   report)  shift; exec "$ROOT/scripts/agent_report.sh" "$@" ;;
   show)    shift; cmd_show "$@" ;;
   test-total) shift; cmd_test_total "$@" ;;
+  cargo-test) shift; cmd_cargo_test "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   claims)  shift; cmd_claims "$@" ;;
   events)  shift; cmd_events "$@" ;;

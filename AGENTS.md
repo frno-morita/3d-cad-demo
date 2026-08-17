@@ -426,13 +426,13 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm dev` | Build WASM (dev) + Vite dev server |
 | `pnpm build` | Build WASM (release) + production build |
 | `pnpm test:core` | `cargo test` — the primary test suite |
-| `pnpm test:core:quiet` | The same suite, per-binary totals only, plus one final `TOTAL: <n> tests pass, …` line (TOOL-385 — the one aggregated number; grep for `^TOTAL:` instead of re-running or hand-summing the per-binary lines) — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full |
+| `pnpm test:core:quiet` | The same suite, per-binary totals only, plus one final `TOTAL: <n> tests pass, …` line (TOOL-385 — the one aggregated number; grep for `^TOTAL:` instead of re-running or hand-summing the per-binary lines) — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full. On a terminal stderr also carries a `binary k of M` counter (TOOL-392); piped it stays byte-identical |
 | `pnpm check:core` | All four Rust legs `done` runs, quiet: tests + host `clippy -D warnings` + `fmt --check` + the wasm32 clippy the host legs never read. **Run this before `done` — and any time you touch Rust** — a green `test:core:quiet` proves nothing about the clippy/fmt legs (TOOL-190's break escaped to the next session's `done`, 2026-08-14). Needs the wasm32 target installed; without it the fourth leg fails on any machine — that is `done`'s own hard refusal, not the alias being wrong |
 | `pnpm typecheck` | `svelte-check` |
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
-| `./scripts/task.sh selftest` | Run `scripts/task_selftest.sh` (the task-graph suite). **Run it backgrounded with a log, never in the foreground of a tool call** — it is minutes long by design, and a wedged fixture otherwise burns the turn to the harness timeout with nothing captured: `nohup bash scripts/task_selftest.sh > /tmp/selftest.log 2>&1 &`, then poll `kill -0 <pid> 2>/dev/null && echo running || echo done` and read the log. (Measured 2026-08-17: an awk function missing a loop variable from its local list clobbered the caller's loop counter and printed one row in an infinite loop, wedging the downstream `sort`/`cut` on a pipe that never closed.) |
+| `./scripts/task.sh selftest` | Run `scripts/task_selftest.sh` (the task-graph suite). **Run it backgrounded with a log, never in the foreground of a tool call** — it is minutes long by design, and a wedged fixture otherwise burns the turn to the harness timeout with nothing captured: `nohup bash scripts/task_selftest.sh > /tmp/selftest.log 2>&1 &`, then poll `kill -0 <pid> 2>/dev/null && echo running || echo done` and read the log. On a terminal stderr carries a `chunk k/N` counter with the chunk's own first section name (TOOL-392) — the wedge names itself; piped, the log stays byte-identical. (Measured 2026-08-17: an awk function missing a loop variable from its local list clobbered the caller's loop counter and printed one row in an infinite loop, wedging the downstream `sort`/`cut` on a pipe that never closed.) |
 | `./scripts/task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>` | File a follow-up row: mint + write row/brief + lint in one call (TOOL-98) |
 | `./scripts/task.sh start <id> <who>` | Open the session: mint + claim + workspace in one call (TOOL-76) |
 | `./scripts/task.sh finish <id> <who> -m "…"` | Close it: commit + land + the D18 queue block, in one call (TOOL-76) |
@@ -444,6 +444,18 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `cargo fmt --manifest-path Cargo.toml --all` | Reformat both members — workspace-wide is SAFE since D75: the tree is yours alone |
 
 `~/.cargo/bin` must be on `PATH`.
+
+### Progress indication (TOOL-392)
+
+On a terminal, the long gates name their position on **stderr**: the selftest
+prints one `chunk k/N` line per chunk (the chunk's own first section header,
+from its own `# @chunk` manifest), `done`'s tests leg counts cargo binaries
+(`binary k of M`, M from `cargo metadata`), and `finish`/`land` name their
+current step (`finish step 2 of 3`, `land attempt k/N`). **Piped output is
+byte-identical to before** — the selftest pins that — so CI logs and `OUT=`
+captures never change shape. `AURORA_PROGRESS=1` forces the lines on (the
+selftest's own seam, and the CI-wedge debugging tool: force it in a CI log
+and a stalled chunk names itself); `AURORA_PROGRESS=0` forces them off.
 
 ### Formatting (crate-wide since D75; the D35 leaf-file rule is superseded)
 
