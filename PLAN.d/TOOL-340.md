@@ -4,7 +4,10 @@ Filed by saros.20260816-120114-5a1 on 2026-08-16 via `task.sh file` (TOOL-98),
 executing the 2026-08-16 board-refinement synthesis's P5 (its strongest
 consensus: three seats strongly agree, none dispute). Deps TOOL-300 (sweep
 first, so the schema change lands on a clean wave leg), TOOL-328/329/338
-(live scripts/task.sh owners the overlap leg orders it behind); it
+(live scripts/task.sh owners the overlap leg orders it behind), and
+TOOL-346 (added 2026-08-17 by ember.20260817-075552-faa, user-ordered
+quiet-tree hygiene via TOOL-341's in-row route: both own scripts/task.sh
+unordered, and the citations-leg correctness row lands first); it
 **supersedes TOOL-301 and TOOL-329** -- both shrink to deletion of the
 column they were filed to police. (TOOL-301's supersession EXECUTED
 2026-08-16, user-directed: done-superseded by

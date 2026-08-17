@@ -4,7 +4,14 @@ Filed by saros.20260816-120114-5a1 on 2026-08-16 via `task.sh file` (TOOL-98),
 executing the 2026-08-16 board-refinement synthesis's delivery-seat row.
 Dep TOOL-340 (the derive-waves row): both own the status/next printing in
 scripts/task.sh, and the sort-key change lands cleanly on the derived
-wave rather than the stored column TOOL-340 deletes.
+wave rather than the stored column TOOL-340 deletes. Ordering against
+TOOL-346 settled 2026-08-17 by ember.20260817-075552-faa (user-ordered
+quiet-tree board hygiene): both rows own scripts/task.sh; the path runs
+342 -> 340 -> 346 (340's dep on 346 added in the same pass, since the
+citations-leg correctness row that blocked two unrelated `done`s --
+306, 310 -- lands before any display work). A direct 342 -> 346 edge was
+written, then removed as redundant per lint's advisory: the transitive
+path carries the ordering and this paragraph carries the intent.
 
 **The evidence.** The 2026-08-16 evaluation burst filed ~35 rows, of
 which ~15 are tooling/doc/coordination -- and they landed in the same
