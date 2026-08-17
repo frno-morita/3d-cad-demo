@@ -216,8 +216,10 @@ nothing disappears silently).
    dependency.
 7. **A row you add or edit must leave `./scripts/task.sh lint` clean.** It reads
    the coordination files and checks fields, ids, deps, waves, cycles, and that
-   every pair of rows sharing a file — a directory containing another row's file
-   included — is ordered by a transitive dependency path. Two rows over one file
+    every pair of rows sharing a file — PLAN.md excepted, whose append-only
+    edits the leg no longer orders (TOOL-328), and a directory containing
+    another row's file included — is ordered by a transitive dependency path.
+    Two rows over one file
    with nothing ordering them means two agents editing it at once, and the first
    to reach `done` compiles the other's half-written code. A clean run exits 0
    and ends each section with **`0 finding(s)`**; read that last number, not the

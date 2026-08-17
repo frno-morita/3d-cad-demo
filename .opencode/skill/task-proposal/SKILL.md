@@ -197,7 +197,9 @@ Do not check this by hand. Run the checker, after every edit to a row:
 ```
 
 `lint` (`TOOL-7`) reads the coordination files and tests **every** pair of rows
-that shares a file — including a directory containing another row's file, which
+that shares a file — PLAN.md excepted, whose append-only edits the leg no
+longer orders (TOOL-328) — including a directory containing another row's
+file, which
 no string comparison catches (`crate/src/model` against
 `crate/src/model/element.rs`) — and establishes the dependency path
 **transitively**, rather than leaving you to trace it. Direct or transitive both
