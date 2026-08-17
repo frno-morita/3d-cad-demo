@@ -64,6 +64,14 @@ A task that has become blocking needs no move under D70: the moment rows
 depend on it, its dependent count lifts it — the reorder the old file-order
 scheme did by hand happens by construction.
 
+**A doc-only row that shadows live code rows is purchasable only with the
+trade recorded in its own brief.** The recorded precedent is TOOL-300: a
+parallel doc leaf over files code rows own un-gated a correctness chain,
+and the price — the overlaps accepted, the un-gating bought, the narrowing
+plan — is written in its brief. File such a row only with the same three
+things in yours. An unrecorded shadow is a lint finding; the pattern itself
+is not forbidden.
+
 ## The normal route: one `file` call
 
 ```sh

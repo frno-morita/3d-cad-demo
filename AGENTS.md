@@ -407,6 +407,11 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
    Future-proofing that violates invariants 1-7 or the ownership rules is just a
    violation with a nicer excuse.
 
+9. **A doc-only row shadowing code rows' files is purchasable only with the
+   trade recorded in the buyer's brief** (TOOL-300 precedent): the price paid
+   (the overlaps accepted), the un-gating it buys, and the narrowing plan. An
+   unrecorded shadow is a lint finding; the pattern itself is not forbidden.
+
 ## Commands
 
 | Command | Purpose |
