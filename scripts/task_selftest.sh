@@ -2232,6 +2232,38 @@ reset_state
 reset_sessions
 wipe_namespace "$SANDBOX" sessions
 
+section "no aurora-* temp survives a command (TOOL-388): the board/verify/"
+echo    "rebase mktemps were removed at their call sites, including the exit"
+echo    "paths that used to strand the very log a refusal printed"
+
+# A PRIVATE TMPDIR per assertion set: the suite's own sandbox trap correctly
+# reaps aurora-selftest.* (that half is not the leak), so what these commands
+# leave behind in a scratch dir is exactly the board/verify/rebase class --
+# and on the pre-fix script this section is red, because every board_sync
+# leaked its fetch-error temp and every red `done` stranded the log it printed.
+# (-mindepth 1: the scratch dir's own name matches aurora-*, so a bare find
+# would count the container itself -- measured red on the FIXED script.)
+SCRATCH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aurora-tmpcheck.XXXXXX")"
+trap 'rm -rf "$SCRATCH_TMP"' EXIT
+
+# Read-only commands (each pays board_sync, the ~2-per-invocation leak).
+TMPDIR="$SCRATCH_TMP" "$TASK" status >/dev/null 2>&1 || true
+TMPDIR="$SCRATCH_TMP" "$TASK" next   >/dev/null 2>&1 || true
+TMPDIR="$SCRATCH_TMP" "$TASK" lint   >/dev/null 2>&1 || true
+expect_eq "$(find "$SCRATCH_TMP" -mindepth 1 -name 'aurora-*' | wc -l | tr -d ' ')" "0" \
+  "status/next/lint leave no aurora-* temp behind (board_sync's fetch temp)"
+
+# A RED done: the refusal path used to exit with the gate log still on disk.
+reset_state
+write_crate test_fail
+"$TASK" claim A corona >/dev/null 2>&1
+TMPDIR="$SCRATCH_TMP" "$TASK" "done" A corona >/dev/null 2>&1 || true
+expect_eq "$(find "$SCRATCH_TMP" -mindepth 1 -name 'aurora-*' | wc -l | tr -d ' ')" "0" \
+  "a refused 'done' removes the verify log its refusal printed"
+reset_state
+
+rm -rf "$SCRATCH_TMP"
+
 # @chunk
 
 # --------------------------------------------- done: the citations leg (TOOL-11)

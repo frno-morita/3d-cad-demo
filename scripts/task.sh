@@ -947,6 +947,8 @@ board_sync() {
       "+refs/heads/*:$BOARD_TRACK/heads/*" 2>"$err"; do
     tries=$(( tries + 1 ))
     if [[ "$tries" -ge 5 ]]; then
+      # board_die exits, so it removes its own evidence file first (TOOL-388).
+      rm -f "$err"
       board_die "fetch failed" "$err"
     fi
     sleep 0.4
@@ -1049,6 +1051,8 @@ board_delete_ref() { # board_delete_ref <refname>
   local err
   err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
   if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" ":$1" 2>"$err"; then
+    # board_die exits, so it removes its own evidence file first (TOOL-388).
+    rm -f "$err"
     board_die "ref delete failed" "$err"
   fi
   rm -f "$err"
@@ -1234,6 +1238,8 @@ ensure_board_branch() { # ensure_board_branch <branch>
      git -C "$ROOT" merge-base --is-ancestor "$btip" "$ltip" 2>/dev/null; then
     err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
     if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" "$ltip:refs/heads/$branch" 2>"$err"; then
+      # board_die exits, so it removes its own evidence file first (TOOL-388).
+      rm -f "$err"
       board_die "seeding branch '$branch' failed" "$err"
     fi
     rm -f "$err"
@@ -5300,11 +5306,15 @@ cmd_done() {
         echo "REFUSING to mark '$id' done -- exit 4, not your break." >&2
         record_done_event "$id" "$d_by" "$lock_owner" red foreign \
           "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
+        # The refusal printed the log already; it must not outlive the
+        # command (TOOL-388).
+        rm -f "$log"
         exit 4
       fi
       echo "REFUSING to mark '$id' done -- exit 5, red in files no live claim holds." >&2
       record_done_event "$id" "$d_by" "$lock_owner" red unheld \
         "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
+      rm -f "$log"
       exit 5
     fi
 
@@ -5313,12 +5323,14 @@ cmd_done() {
       echo "REFUSING to mark '$id' done." >&2
       record_done_event "$id" "$d_by" "$lock_owner" red own \
         "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
+      rm -f "$log"
       exit 1
     fi
     echo >&2
     echo "!! FORCED: marking '$id' done despite the failure above." >&2
     echo "!! reason: $reason" >&2
     echo "!! This is recorded in $DONE/$id and is visible in review." >&2
+    rm -f "$log"
   else
     rm -f "$log"
   fi
@@ -6481,6 +6493,8 @@ land_replay_and_push() { # land_replay_and_push <id> <who> <branch> <regate-pend
         echo "  commit, then land again." >&2
         record_land_event "$id" "$who" regate-red workspace "$attempt" \
           "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
+        # The refusal printed the log already (TOOL-388).
+        rm -f "$relog"
         exit 1
       fi
       rm -f "$relog"
@@ -6506,6 +6520,8 @@ land_replay_and_push() { # land_replay_and_push <id> <who> <branch> <regate-pend
       board_resync
       continue
     fi
+    # board_die exits, so it removes its own evidence file first (TOOL-388).
+    rm -f "$err"
     board_die "landing push failed" "$err"
   done
 
