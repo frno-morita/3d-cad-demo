@@ -4,6 +4,12 @@
 //! quadrant and tangent snaps **from this type rather than from a mesh**, and the
 //! Phase 3 note in `PLAN.md` retires `primitives.rs`'s 1% cylinder volume
 //! tolerance by rebuilding `prism` on an `Arc`.
+//!
+//! Since `TOOL-447` every trigonometric evaluation in this file routes through
+//! [`pinned`] rather than libm, so an arc's coordinates are **bit-identical on
+//! every target** — the replay-determinism contract
+//! (`crate/tests/replay_determinism.rs`) rests on it. See the [`pinned`]
+//! module header for why libm cannot give that and these kernels can.
 
 use std::f64::consts::TAU;
 
@@ -228,11 +234,11 @@ impl Arc {
             return None;
         }
         let (u, v) = (w.dot(self.x_axis), w.dot(self.y_axis));
-        let in_plane = u.hypot(v);
+        let in_plane = pinned::hypot(u, v);
         if !in_plane.is_finite() || tol.near_zero(in_plane) {
             return None;
         }
-        let raw = v.atan2(u);
+        let raw = pinned::atan2(v, u);
         let shifted = self.angles.0 + (raw - self.angles.0).rem_euclid(TAU);
         shifted.is_finite().then_some(shifted)
     }
@@ -311,16 +317,19 @@ impl ParametricCurve for Arc {
     type Vector = DVec3;
 
     fn subs(&self, t: f64) -> DVec3 {
-        self.center + (self.x_axis * t.cos() + self.y_axis * t.sin()) * self.radius
+        let (sin, cos) = pinned::sin_cos(t);
+        self.center + (self.x_axis * cos + self.y_axis * sin) * self.radius
     }
 
     fn der(&self, t: f64) -> DVec3 {
-        (self.y_axis * t.cos() - self.x_axis * t.sin()) * self.radius
+        let (sin, cos) = pinned::sin_cos(t);
+        (self.y_axis * cos - self.x_axis * sin) * self.radius
     }
 
     fn der2(&self, t: f64) -> DVec3 {
         // Points back at the centre: -(subs(t) - center).
-        (self.x_axis * t.cos() + self.y_axis * t.sin()) * -self.radius
+        let (sin, cos) = pinned::sin_cos(t);
+        (self.x_axis * cos + self.y_axis * sin) * -self.radius
     }
 
     fn parameter_range(&self) -> (f64, f64) {
@@ -378,6 +387,218 @@ impl SearchNearestParameter for Arc {
         let to_start = self.subs(start).distance_squared(point);
         let to_end = self.subs(end).distance_squared(point);
         Some(if to_start <= to_end { start } else { end })
+    }
+}
+
+/// Bit-reproducible transcendental kernels — the pinned software
+/// implementations `TOOL-447` requires, and the reason an arc evaluates to the
+/// same coordinate **bits** on every target.
+///
+/// # Why libm cannot promise this and these can
+///
+/// IEEE 754 requires exact rounding of `+`, `−`, `×`, `÷` and `sqrt` — those
+/// five operations produce identical bits on every conforming implementation,
+/// and Rust's `f64` semantics expose exactly that guarantee on x86-64 and
+/// wasm32 alike. The transcendental functions carry no such requirement:
+/// `f64::sin`/`cos`/`atan2` reach whatever libm the target links — glibc on
+/// the host, a compiled libm inside the wasm module — and those legitimately
+/// disagree in the last unit of the last place. A last-ULP divergence in an
+/// angle becomes a divergence in every coordinate derived from it, which is
+/// how "the same document replayed on host and wasm" stops being
+/// byte-comparable. The kernels here are built from the five exact operations
+/// only, so their outputs are a pure function of their input bits — the same
+/// on every target, forever, and pinned as golden bits by
+/// `crate/tests/replay_determinism.rs`.
+///
+/// **The evaluation order is part of the contract.** Reassociating a Horner
+/// chain changes the result by an ulp and breaks the golden bits, so treat
+/// every expression below as pinned, not as style.
+///
+/// # Accuracy, stated and tested
+///
+/// - [`sin_cos`]: ≤ 2 ulp for `|t| ≤ 1e6` rad (three-term Cody–Waite
+///   reduction, then the fdlibm minimax kernels on `|r| ≤ π/4`). Every arc
+///   parameter is an angle in `(−π, start + 2π]`-ish range — `Arc::new`
+///   bounds sweeps to `2π` and `wrapped_angle_of` wraps into
+///   `[start, start + 2π)` — so the domain is met with five orders of
+///   headroom. Beyond it the reduction degrades gracefully and stays
+///   deterministic; it never falls back to libm.
+/// - [`atan2`]: ≤ ~1e-15 absolute. The remainder of its Taylor kernel is
+///   provably below one ulp — see its own doc — so the error is rounding, not
+///   truncation.
+/// - [`hypot`]: ≤ 2 ulp relative, scaled like `georef.rs`'s normalisation so
+///   the squaring band above ~1e154 is not a failure mode.
+///
+/// That is orders beyond geometric need: the kernel compares coordinates at
+/// `linear = 1e-7` m and radii stay below ~1e7 m, so 1e-15-relative angles
+/// leave nine orders of margin. What the accuracy figures buy is agreement
+/// with libm well inside every existing test tolerance, so pinning changed no
+/// behaviour anything measures — only the bits libm was free to wobble.
+pub mod pinned {
+    // The constants below are fdlibm's, written with their FULL published
+    // decimal expansions: that string is the provenance, and Rust's decimal
+    // parse is correctly rounded, so the full string pins the intended bits
+    // exactly. The shortest-roundtrip spelling clippy prefers would hide
+    // where the digits came from — precision here is documentation, not
+    // excess.
+    #![allow(clippy::excessive_precision)]
+
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// π/2 split into three doubles, high bits first — fdlibm's constants.
+    /// `PIO2_1` carries the top 33 significant bits, so `k · PIO2_1` is exact
+    /// for `|k| < 2^20` (33 + 20 ≤ 53), and likewise down the chain; the
+    /// residual tail is ~8.5e-32 per unit `k`, invisible at any domain this
+    /// module admits.
+    const PIO2_1: f64 = 1.57079632673412561417e+00;
+    const PIO2_2: f64 = 6.07710050630396597660e-11;
+    const PIO2_3: f64 = 2.02226624871116645580e-21;
+
+    /// The fdlibm sine kernel coefficients: minimax for
+    /// `sin(r) ≈ r + r·z·(S1 + z·(… S6))`, `z = r²`, on `|r| ≤ π/4`.
+    const S1: f64 = -1.66666666666666324348e-01;
+    const S2: f64 = 8.33333333332248946124e-03;
+    const S3: f64 = -1.98412698298579493134e-04;
+    const S4: f64 = 2.75573137070700676789e-06;
+    const S5: f64 = -2.50507602534068634195e-08;
+    const S6: f64 = 1.58969099521155010221e-10;
+
+    /// The fdlibm cosine kernel coefficients, same shape for
+    /// `cos(r) ≈ 1 − z/2 + z²·(C1 + z·(… C6))`.
+    const C1: f64 = 4.16666666666666019037e-02;
+    const C2: f64 = -1.38888888888741095749e-03;
+    const C3: f64 = 2.48015872894767294178e-05;
+    const C4: f64 = -2.75573143513906633035e-07;
+    const C5: f64 = 2.08757232129817482790e-09;
+    const C6: f64 = -1.13596475577881948265e-11;
+
+    /// `sin` and `cos` of `t` radians, one argument reduction for both.
+    ///
+    /// Non-finite `t` propagates as `(NaN, NaN)`, which fails every
+    /// comparison downstream — the same fail-closed convention as
+    /// [`segment_distance`](crate::kernel::geom::intersect::segment_distance).
+    pub fn sin_cos(t: f64) -> (f64, f64) {
+        if !t.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        // Which quadrant: k = round(t / (π/2)), exactly representable for the
+        // admitted domain (|t| ≤ 1e6 → |k| ≤ 636 620 < 2^20).
+        let kf = (t * std::f64::consts::FRAC_2_PI).round();
+        let r = ((t - kf * PIO2_1) - kf * PIO2_2) - kf * PIO2_3;
+        let z = r * r;
+        let sin_r = r + r * z * (S1 + z * (S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)))));
+        let cos_r = 1.0 - z * (0.5 - z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6))))));
+        match (kf as i64).rem_euclid(4) {
+            0 => (sin_r, cos_r),
+            1 => (cos_r, -sin_r),
+            2 => (-sin_r, -cos_r),
+            _ => (-cos_r, sin_r),
+        }
+    }
+
+    /// `atan(w)` for `|w| ≤ tan(π/32) ≈ 0.0985`, by Taylor series to `w¹³`.
+    ///
+    /// The series for `atan` is alternating with monotonically decreasing
+    /// terms on `|w| < 1`, so the truncation error is bounded by the first
+    /// term dropped: `|w|¹⁵/15 ≤ 0.0985¹⁵/15 < 6e-17`, under one ulp of the
+    /// result. That bound is the whole proof — no minimax fit to trust.
+    fn atan_kernel(w: f64) -> f64 {
+        const T3: f64 = 1.0 / 3.0;
+        const T5: f64 = 1.0 / 5.0;
+        const T7: f64 = 1.0 / 7.0;
+        const T9: f64 = 1.0 / 9.0;
+        const T11: f64 = 1.0 / 11.0;
+        const T13: f64 = 1.0 / 13.0;
+        let z = w * w;
+        w * (1.0 - z * (T3 - z * (T5 - z * (T7 - z * (T9 - z * (T11 - z * T13))))))
+    }
+
+    /// `atan` of a non-negative finite ratio, in `[0, π/2]`.
+    ///
+    /// Reduction is by identities whose only rounding comes from the five
+    /// exact operations: `atan(q) = π/2 − atan(1/q)` folds to `q ≤ 1`, then
+    /// the half-angle identity `atan(q) = 2·atan(q / (1 + √(1 + q²)))`,
+    /// applied three times, lands the kernel's domain (`π/4 / 8 = π/32`).
+    /// The final `× 8` is a power of two — exact.
+    fn atan_positive(q: f64) -> f64 {
+        let fold = q > 1.0;
+        let mut w = if fold { 1.0 / q } else { q };
+        for _ in 0..3 {
+            w = w / (1.0 + (1.0 + w * w).sqrt());
+        }
+        let eighth = atan_kernel(w);
+        let acute = 8.0 * eighth;
+        if fold {
+            FRAC_PI_2 - acute
+        } else {
+            acute
+        }
+    }
+
+    /// `atan2(y, x)` with the standard quadrant and signed-zero conventions,
+    /// bit-reproducibly.
+    ///
+    /// The special-value ladder matches libm's documented behaviour — signed
+    /// zeros pick `±0`/`±π` by `y`'s sign bit, infinities land on the axis
+    /// and diagonal multiples of `π/4` — so this is a drop-in for
+    /// `f64::atan2` wherever bits must not depend on the target. `copysign`
+    /// is a sign-bit transfer, not a libm call.
+    pub fn atan2(y: f64, x: f64) -> f64 {
+        if x.is_nan() || y.is_nan() {
+            return f64::NAN;
+        }
+        if y == 0.0 {
+            // ±0 keeps y's sign bit; the branch is on x's SIGN BIT, not its
+            // comparison with zero, so atan2(±0, −0) is ±π as IEEE says.
+            return if x.is_sign_positive() {
+                y
+            } else {
+                PI.copysign(y)
+            };
+        }
+        if x == 0.0 {
+            return FRAC_PI_2.copysign(y);
+        }
+        if x.is_infinite() {
+            return match (x.is_sign_positive(), y.is_infinite()) {
+                (true, false) => 0.0f64.copysign(y),
+                (true, true) => FRAC_PI_4.copysign(y),
+                (false, false) => PI.copysign(y),
+                (false, true) => (3.0 * FRAC_PI_4).copysign(y),
+            };
+        }
+        if y.is_infinite() {
+            return FRAC_PI_2.copysign(y);
+        }
+        let acute = atan_positive((y / x).abs());
+        if x.is_sign_positive() {
+            acute.copysign(y)
+        } else {
+            (PI - acute).copysign(y)
+        }
+    }
+
+    /// `√(x² + y²)`, scaled so the squaring never leaves the finite range —
+    /// `georef.rs` documents why the naive form loses the band above ~1e154.
+    ///
+    /// `abs` and `max` are sign-bit and comparison operations, `sqrt` is
+    /// exactly rounded: every step is target-invariant. The special ladder is
+    /// IEEE's: an infinite leg wins even over a `NaN` partner, so this stays
+    /// a drop-in for `f64::hypot`.
+    pub fn hypot(x: f64, y: f64) -> f64 {
+        if x.is_infinite() || y.is_infinite() {
+            return f64::INFINITY;
+        }
+        if x.is_nan() || y.is_nan() {
+            return f64::NAN;
+        }
+        let (ax, ay) = (x.abs(), y.abs());
+        let m = ax.max(ay);
+        if m == 0.0 {
+            return 0.0;
+        }
+        let (p, q) = (ax / m, ay / m);
+        m * (p * p + q * q).sqrt()
     }
 }
 
@@ -1037,5 +1258,162 @@ mod tests {
             &t
         )
         .is_none());
+    }
+
+    // ---- the pinned kernels (TOOL-447) ----
+
+    /// The pinned sine and cosine sit within ~2 ulp of libm across the whole
+    /// admitted domain, and satisfy the circle identity to rounding. The
+    /// libm comparison is deliberately loose enough (1e-15 absolute) to hold
+    /// under any conforming libm, so this test is target-portable even
+    /// though the *bits* it checks against differ per target — the bits are
+    /// pinned by `crate/tests/replay_determinism.rs`, not here.
+    #[test]
+    fn pinned_sin_cos_tracks_libm_and_the_circle_identity() {
+        let mut checked = 0usize;
+        let mut sample = |t: f64| {
+            let (s, c) = pinned::sin_cos(t);
+            assert!((s - t.sin()).abs() <= 1.0e-15, "sin({t}) drifted: {s}");
+            assert!((c - t.cos()).abs() <= 1.0e-15, "cos({t}) drifted: {c}");
+            assert!(
+                (s * s + c * c - 1.0).abs() <= 5.0e-16,
+                "identity broke at {t}"
+            );
+            checked += 1;
+        };
+        for i in 0..=14_000 {
+            sample(-7.0 + f64::from(i) * 1.0e-3);
+        }
+        for magnitude in [1.0e3, 1.0e4, 1.0e5, 1.0e6] {
+            for offset in [0.0, 0.25, 1.0 / 3.0, 0.5, 0.999] {
+                sample(magnitude + offset);
+                sample(-magnitude - offset);
+            }
+        }
+        assert!(checked > 14_000);
+        let (s, c) = pinned::sin_cos(f64::NAN);
+        assert!(s.is_nan() && c.is_nan());
+    }
+
+    /// The pinned `atan2` tracks libm inside 2e-15 over all four quadrants
+    /// and reproduces the IEEE special-value ladder exactly — signed zeros,
+    /// axes, infinities and the diagonals.
+    #[test]
+    fn pinned_atan2_tracks_libm_and_its_conventions() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        for i in 0..=120 {
+            for j in 0..=120 {
+                let (y, x) = (-3.0 + f64::from(i) * 0.05, -3.0 + f64::from(j) * 0.05);
+                if y == 0.0 && x == 0.0 {
+                    continue;
+                }
+                let got = pinned::atan2(y, x);
+                assert!(
+                    (got - y.atan2(x)).abs() <= 2.0e-15,
+                    "atan2({y}, {x}) drifted: {got}"
+                );
+            }
+        }
+        // The ratio-magnitude extremes: far off both axes in scale.
+        for (y, x) in [
+            (1.0e-300, 1.0),
+            (1.0e300, 1.0),
+            (3.0, 1.0e-8),
+            (1.0e-8, -7.0),
+        ] {
+            assert!((pinned::atan2(y, x) - y.atan2(x)).abs() <= 2.0e-15);
+        }
+        // Signed zeros: the sign BIT decides, exactly as libm's ladder does.
+        assert_eq!(pinned::atan2(0.0, 1.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(pinned::atan2(-0.0, 1.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(pinned::atan2(0.0, -1.0), PI);
+        assert_eq!(pinned::atan2(-0.0, -1.0), -PI);
+        assert_eq!(pinned::atan2(0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(pinned::atan2(-0.0, -0.0), -PI);
+        assert_eq!(pinned::atan2(2.0, 0.0), FRAC_PI_2);
+        assert_eq!(pinned::atan2(-2.0, -0.0), -FRAC_PI_2);
+        // Infinities: axes and diagonals.
+        assert_eq!(pinned::atan2(1.0, f64::INFINITY), 0.0);
+        assert_eq!(
+            pinned::atan2(-1.0, f64::INFINITY).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(pinned::atan2(1.0, f64::NEG_INFINITY), PI);
+        assert_eq!(pinned::atan2(f64::INFINITY, -3.0), FRAC_PI_2);
+        assert_eq!(pinned::atan2(f64::INFINITY, f64::INFINITY), FRAC_PI_4);
+        assert_eq!(
+            pinned::atan2(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            -3.0 * FRAC_PI_4
+        );
+        assert!(pinned::atan2(f64::NAN, 1.0).is_nan());
+        assert!(pinned::atan2(1.0, f64::NAN).is_nan());
+    }
+
+    /// The pinned `hypot` matches libm to ~2 ulp relative, keeps the band
+    /// above 1e154 that naive squaring loses, and follows IEEE's ladder —
+    /// an infinite leg wins even over `NaN`.
+    #[test]
+    fn pinned_hypot_matches_libm_and_survives_the_squaring_band() {
+        for (x, y) in [
+            (3.0, 4.0),
+            (-3.0, 4.0),
+            (1.0e-8, 2.0e-8),
+            (6.0e5, -1.0),
+            (1.0e-320, 0.0),
+        ] {
+            let got = pinned::hypot(x, y);
+            let want = x.hypot(y);
+            assert!(
+                (got - want).abs() <= 4.0e-16 * want.max(f64::MIN_POSITIVE),
+                "hypot({x}, {y}) drifted: {got} vs {want}"
+            );
+        }
+        let big = pinned::hypot(1.0e200, 1.0e200);
+        assert!(big.is_finite() && (big - 1.0e200 * std::f64::consts::SQRT_2).abs() <= 1.0e185);
+        assert_eq!(pinned::hypot(0.0, -0.0), 0.0);
+        assert_eq!(pinned::hypot(f64::INFINITY, f64::NAN), f64::INFINITY);
+        assert!(pinned::hypot(f64::NAN, 1.0).is_nan());
+    }
+
+    /// The evaluators route through the pinned kernels: `subs`, `der` and
+    /// `der2` reproduce the pinned recomputation **bit for bit** at every
+    /// sample. Wherever libm happens to agree with the pinned kernels the
+    /// assertion is vacuous; wherever it does not — and on every glibc
+    /// measured it does not, at many parameters — this is the proof the
+    /// routing held. The assertion itself is target-portable either way.
+    #[test]
+    fn the_arc_evaluators_route_through_the_pinned_kernels() {
+        let arc = Arc::new(
+            DVec3::new(12.5, -3.75, 40.0),
+            7.25,
+            DVec3::new(1.0, 0.4, 0.0),
+            DVec3::new(0.1, -0.2, 1.0),
+            (0.3, 0.3 + 1.9 * PI),
+            &tol(),
+        )
+        .expect("a valid arc");
+        for i in 0..=997 {
+            let t = 0.3 + 1.9 * PI * f64::from(i) / 997.0;
+            let (sin, cos) = pinned::sin_cos(t);
+            let by_hand = arc.center() + (arc.x_axis() * cos + arc.y_axis() * sin) * arc.radius();
+            let subs = arc.subs(t);
+            for axis in 0..3 {
+                assert_eq!(
+                    subs.to_array()[axis].to_bits(),
+                    by_hand.to_array()[axis].to_bits(),
+                    "subs({t}) axis {axis} left the pinned route"
+                );
+            }
+            let der_hand = (arc.y_axis() * cos - arc.x_axis() * sin) * arc.radius();
+            let der2_hand = (arc.x_axis() * cos + arc.y_axis() * sin) * -arc.radius();
+            assert_eq!(
+                arc.der(t).to_array().map(f64::to_bits),
+                der_hand.to_array().map(f64::to_bits)
+            );
+            assert_eq!(
+                arc.der2(t).to_array().map(f64::to_bits),
+                der2_hand.to_array().map(f64::to_bits)
+            );
+        }
     }
 }
