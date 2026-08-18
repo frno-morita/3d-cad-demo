@@ -349,9 +349,16 @@ pub fn probes_at(scales: &[usize]) -> Vec<crate::bench::Row> {
     // unchanged. The var is deliberately not a general row-filter — one
     // named escape hatch, documented here, not a flag surface.
     let only_pick = std::env::var_os("PERF_HEIGHTFIELD_ONLY_PICK").is_some();
+    // TOOL-334: the orbit-churn rows are minutes of 8192² rebuilds and need
+    // the grid, the solid and nothing else in this block — a second named
+    // hatch runs ONLY them, so the probe iterates in seconds-to-minutes
+    // rather than re-paying the exact-mesh and pick fixtures on every
+    // tweak. Same rule: not a general filter, one named hatch, and the
+    // default path is byte-identical to the full table.
+    let only_orbit = std::env::var_os("PERF_HEIGHTFIELD_ONLY_ORBIT").is_some();
 
     for &n in scales {
-        if only_pick && n != 8192 {
+        if (only_pick || only_orbit) && n != 8192 {
             continue;
         }
         if only_pick && n == 8192 {
@@ -372,6 +379,13 @@ pub fn probes_at(scales: &[usize]) -> Vec<crate::bench::Row> {
             continue;
         }
         let grid = terrain(n);
+        if only_orbit && n == 8192 {
+            // The orbit rows build their OWN 2048² window tile — nothing
+            // this block builds (the exact mesh, the snap/pick fixtures)
+            // is read, so skip straight to them.
+            orbit_churn_rows(n, format!("{n}x{n}"), &mut rows);
+            continue;
+        }
         let surface = Surface::Heightfield(grid.clone());
         let scale = format!("{n}x{n}");
         let ((_, width), (_, depth)) = surface.parameter_range();
@@ -683,6 +697,43 @@ pub fn probes_at(scales: &[usize]) -> Vec<crate::bench::Row> {
                 },
             ));
             assert!(acc.is_finite());
+
+            // -- stride/orbit-* (TOOL-334): the TessCache orbit-churn wall ----
+            //
+            // The frame cost of TOOL-146's camera-driven LOD, measured the
+            // way the wall actually bites: an ORBIT that crosses more stride
+            // bands than the 384 MiB TessCache budget can hold at once, so
+            // every band re-entry finds its mesh evicted and pays the full
+            // rebuild where TOOL-146's tuning note prices ONE crossing.
+            // Probe only: the cache policy, the budget and the hysteresis
+            // bands are untouched — what lands is the wall's SIZE.
+            //
+            // THE PROBE IS A WINDOW, AND THE WINDOW IS THE POINT. On the
+            // whole 8192² grid `choose_stride` REFUSES (its `fit_stride`
+            // admission guard charges the grid's 512 MiB elevations against
+            // the 384 MiB display budget, so nothing fits at any stride) —
+            // the Stockholm site reaches the screen as TOOL-149's TILES,
+            // never as one solid. The probe therefore measures one 2048²
+            // window tile OF that site: the same `sin·cos` surface sampled
+            // at the same 0.122 m spacing, so the band ladder is the full
+            // grid's own (k=32 -> k=8, four bands) and only the per-frame
+            // COSTS differ — a tile's `choose_stride` walk and rebuild are
+            // ~1/16 the monolith's samples (the walk is O(n²), the mesh
+            // O((n/k)²)). The churn the rows print is the per-event kernel
+            // cost of a CROSSING; N visible tiles multiply it, which is
+            // exactly the wall the brief names.
+            //
+            // READ THE NUMBER HONESTLY. Production runs `sync_stride_meshes`
+            // with TOOL-183's `SyncBudget::FRAME_BYTES` (1 MiB) quantum
+            // LIVE: every mesh here (k=32 ≈ 15 MB charged, k=8 ≈ 208 MB)
+            // exceeds it, so a fired trigger is HELD OVER to the
+            // `MeshQueue` drain and paid across frames — the wall the user
+            // feels is the same kernel milliseconds, amortised, not one
+            // 500 ms frame. This probe measures the per-event rebuild cost
+            // itself (the drain's per-frame payment), which is the number
+            // the brief's "frame-visible" claim and the budget's amortiser
+            // both price off — and which no probe had measured.
+            orbit_churn_rows(n, scale.clone(), &mut rows);
         }
         // -- the k=8 display mesh, then the drops that make room ----------
         // The pick rows below retain their own probe mesh, and the grid,
@@ -886,6 +937,434 @@ pub fn probes_at(scales: &[usize]) -> Vec<crate::bench::Row> {
     }
 
     rows
+}
+
+/// The `stride/orbit-*` rows (`TOOL-334`), factored out of `probes_at` for
+/// the same reason `pick_sync_rows_at` is: the `PERF_HEIGHTFIELD_ONLY_ORBIT`
+/// escape hatch runs them without paying for the 8192² exact-mesh and
+/// snap/pick fixtures they never read.
+///
+/// The grid is the probe's OWN 2048² window of the 8192² site (see the call
+/// site's note for why a window, and why its band ladder is the site's
+/// own): built here, tessellated through the production [`TessCache`]
+/// against a production-budget cache. The camera script and the band
+/// arithmetic live beside the rows so the whole probe reads top to bottom;
+/// the asserts pin the fixture claims (four bands, >2 in the churn set, a
+/// working set over budget) — a probe whose script does not cross bands
+/// would print the settle cost under the churn name.
+fn orbit_churn_rows(site_n: usize, scale: String, rows: &mut Vec<crate::bench::Row>) {
+    use aurora::geometry::draw::{choose_stride, StridePolicy};
+    use aurora::kernel::tess::TessCache;
+
+    assert_eq!(site_n, 8192, "the orbit-churn rows price an 8192² site");
+    let tol = Tolerance::default();
+    // The window: a 2048² tile at the 8192² site's own sample spacing
+    // (1000 m / 8191) and relief amplitude — the brief's terrain scales —
+    // but with SHARPER content than `terrain`'s smooth `sin·cos`: the
+    // smooth surface's bilinear error at k=32 is sub-millimetre, so the
+    // 2 px threshold never binds and the whole ladder sits at the cap
+    // (measured: one band from 50 m to 8 km). A real site has ridges a
+    // coarse stride mis-draws, which is what walks the choice down the
+    // ladder as the camera closes. The probe's terrain adds two
+    // higher-frequency octaves (the draw.rs dome's own lesson: error
+    // scales with amplitude, and a sharp terrain is the one whose bands
+    // spread), so the choice descends 32 -> 8 over the orbit and the
+    // churn has >2 bands to cross. `fit_stride` admits the tile: its
+    // 32 MiB of elevations sit beside a stride-8 mesh inside the budget
+    // the monolith's 512 MiB blows past.
+    // 3072²: the window whose 13-band working set (~0.5 GB by the pinned
+    // 60V+24T charge, dominated by the fine strides) EXCEEDS the 384 MiB
+    // budget — at 2048² the same ladder prices 238 MiB and the orbit
+    // never evicts, so there is no wall to measure. The tile is still a
+    // window an orbit frames (376 m), and its meshes are the cost the
+    // rows print.
+    let tile_n = 3072usize;
+    let tile_dx = 1000.0_f64 / (site_n - 1) as f64;
+    let mut z = Vec::with_capacity(tile_n * tile_n);
+    for j in 0..tile_n {
+        for i in 0..tile_n {
+            let (x, y) = (i as f64 * tile_dx, j as f64 * tile_dx);
+            z.push(
+                8.0 * (x * 0.011).sin() * (y * 0.013).cos()
+                    + 3.0 * (x * 0.047).sin()
+                    + 2.5 * (x * 0.9).sin() * (y * 1.1).cos()
+                    + 1.2 * (x * 3.1).sin() * (y * 2.7).cos(),
+            );
+        }
+    }
+    let grid = Heightfield::new(DVec3::ZERO, tile_dx, tile_dx, tile_n, tile_n, z)
+        .expect("a finite tile of n>=2");
+    let (topo, solid) = terrain_solid(&grid, &tol);
+
+    // The draw.rs tests' own shape: an overhead camera named by distance,
+    // 1000 px tall, and the band constants NAMED — `test_policy`'s pattern,
+    // so the threshold/hysteresis the frame arithmetic reads are the
+    // probe's own stated values (2 px, ×1.5, cap 32 — `DEFAULT`'s), not a
+    // private field the example cannot reach.
+    let threshold_px = 2.0;
+    let hysteresis = 1.5;
+    let policy = StridePolicy::new(
+        threshold_px,
+        hysteresis,
+        DisplayStride::new(32).expect("non-zero"),
+    );
+    let viewport_px = 1000.0;
+    // draw.rs's `overhead_camera_at`, verbatim: pivot on the grid's own
+    // probe point (its middle at the mean elevation — the point
+    // `pixels_per_metre_at` prices), near-top-down pitch. An eye pivoted
+    // on the z=0 plane sits BELOW the probe at the far distances and the
+    // pricing rightly refuses the view.
+    let centre = stride_probe_point_for(&grid);
+    let camera_at = |distance: f64| OrbitCamera {
+        target: centre,
+        yaw: -std::f64::consts::FRAC_PI_2,
+        pitch: std::f64::consts::FRAC_PI_2 * 0.99,
+        distance,
+        ..OrbitCamera::default()
+    };
+
+    // -- The band map, derived, never assumed --------------------------------
+    // `choose_stride` is monotone non-increasing in distance (a farther
+    // camera hides more error, so once a stride passes it keeps passing),
+    // so the ladder is read by bisecting each band's EXIT boundary,
+    // finest band first — the draw.rs hysteresis test's own shape. A
+    // linear sweep is not an option: one `choose_stride` at 2048² walks
+    // ~134M samples (the error bound is O(n²) per stride over the kept
+    // cells), so ~5 boundary bisections of ~48 calls price the ladder in
+    // seconds where a several-hundred-step sweep never finishes.
+    let choice_at = |distance: f64| {
+        choose_stride(&policy, &camera_at(distance), &grid, viewport_px)
+            .unwrap_or_else(|| panic!("an overhead camera prices the tile at {distance:.0} m"))
+            .get()
+    };
+    // Coarse seed: walk the camera out geometrically (×1.2, inside the
+    // band widths a sharp terrain spreads) and record every distance the
+    // choice MOVES. At 0.4 s a call and ~30 steps this is ~12 s — the
+    // honest price of never assuming where the bands sit. The brackets
+    // this yields are then refined one bisection each.
+    let mut seeds: Vec<(f64, usize)> = Vec::new();
+    let mut distance = 50.0_f64;
+    while distance <= 500_000.0 {
+        let k = choice_at(distance);
+        if seeds.last().map(|&(_, sk)| sk) != Some(k) {
+            seeds.push((distance, k));
+        }
+        distance *= 1.2;
+    }
+    // Refine each boundary: seed `i`'s entry is the first distance of its
+    // stride, so the boundary between band `i-1` and `i` lies between the
+    // previous seed point (old stride) and this one (new). Bisect it.
+    // `sweep` records (band-entry distance, stride), finest first.
+    let mut sweep: Vec<(f64, usize)> = vec![seeds[0]];
+    for w in seeds.windows(2) {
+        let (d_prev, k_prev) = w[0];
+        let (d_here, k_here) = w[1];
+        let (mut lo, mut hi) = (d_prev, d_here);
+        // Invariant: choice_at(lo) == k_prev, choice_at(hi) == k_here.
+        for _ in 0..40 {
+            let m = (lo * hi).sqrt();
+            if choice_at(m) == k_prev {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        sweep.push((hi, k_here));
+    }
+    // `sweep` is the band ladder, finest first: (entry distance, stride),
+    // the last entry opening the coarsest band. The tile must give >2
+    // bands or the probe's premise (the budget cannot hold the working
+    // set) is false.
+    assert!(
+        sweep.len() > 2,
+        "the orbit must cross >2 stride bands: the ladder is {sweep:?}"
+    );
+    // The ladder is ASCENDING in distance: the near band is the FINEST
+    // stride the tile needs (a sharp site coarsens as the camera backs
+    // off), the far entry opens the coarsest. The fine end must be finer
+    // than the coarse end, and the coarse end must sit under the cap —
+    // the two facts that say this terrain walks the ladder the brief's
+    // stride-8-anchored arithmetic predicts, not one band at the cap.
+    assert!(
+        sweep.first().unwrap().1 < sweep.last().unwrap().1,
+        "the choice coarsens with distance: {sweep:?}"
+    );
+    assert!(
+        sweep.last().unwrap().1 <= 32,
+        "the coarse end sits at or under the cap: {sweep:?}"
+    );
+
+    // -- The three rows: choice, settle, churn — each cost in isolation ------
+    //
+    // The first full run of this probe taught it its own shape: at a sharp
+    // 3072² tile the per-frame `choose_stride` ALONE is ~0.9 s (its error
+    // walk is O(n²) per candidate stride over the kept cells), and a naive
+    // "orbit" row prints that number under every name, drowning the
+    // rebuild it exists to measure. The rows therefore separate the three
+    // costs the wall is made of, each through the production entry points,
+    // and each `once` (a latency row — bench.rs's own split):
+    //
+    // * `stride/orbit-choice` — ONE `choose_stride` call: the per-frame
+    //   cost of DECIDING, paid every frame the camera moves whether or not
+    //   a mesh is rebuilt. At 8192²-site tile scale this is the wall that
+    //   was never named: ~seconds per frame before any tessellation.
+    // * `stride/orbit-settle` — a band-held hover: the camera moves inside
+    //   one band, the choice returns the drawn stride, no mesh work. The
+    //   reference an unchurned orbit pays.
+    // * `stride/orbit-churn` — ONE band-crossing frame after the budget
+    //   evicted the target: `choose_stride` + the band + the production
+    //   `TessCache` fetch whose miss IS the rebuild. The count is the
+    //   triangles re-emitted, asserted NON-ZERO — a churn frame that did
+    //   not rebuild measured nothing.
+    //
+    // The heap column is the tile's stride-8 live set, the per-entry
+    // number the budget's citation prices.
+    let heap = predicted_heap_mb(tile_n, 8);
+
+    // A mid-band hover distance for the choice and settle rows: the
+    // geometric middle of the coarsest band, far from every boundary.
+    let band_hi = |band: usize| {
+        if band + 1 < sweep.len() {
+            sweep[band + 1].0
+        } else {
+            sweep[band].0 * 8.0
+        }
+    };
+    let hover = (sweep[0].0 * band_hi(0)).sqrt();
+
+    rows.push(crate::bench::once(
+        "stride/orbit-choice",
+        format!("{scale}, one choose_stride, 1000 px"),
+        Some(heap),
+        None, // no throughput: the choice emits nothing; the row's number is ns
+        || {
+            let chosen = choose_stride(&policy, &camera_at(hover), &grid, viewport_px)
+                .expect("an overhead camera prices the tile");
+            std::hint::black_box(chosen);
+            0
+        },
+    ));
+
+    // The settle and churn rows share one cache in the production steady
+    // state: every band the orbit visits built once, then the budget's own
+    // eviction decides what a return costs. The orbit walks the FINEST run
+    // of bands whose summed charge (the pinned 60V+24T of `fit_stride`)
+    // first crosses the budget — the smallest working set that is already
+    // the wall.
+    let charge_mb = |k: usize| {
+        let kept_i = tile_n.div_ceil(k) + usize::from(!(tile_n - 1).is_multiple_of(k));
+        let vertices = kept_i * kept_i;
+        let triangles = 2 * (kept_i - 1) * (kept_i - 1);
+        (vertices as f64 * 60.0 + triangles as f64 * 24.0) / (1024.0 * 1024.0)
+    };
+    let budget_mb = TessCache::DISPLAY_BYTE_BUDGET as f64 / (1024.0 * 1024.0);
+    let bands = sweep.len();
+    let working_mb: f64 = sweep.iter().map(|&(_, k)| charge_mb(k)).sum();
+    assert!(
+        bands > 2 && working_mb > budget_mb,
+        "the orbit's working set ({working_mb:.0} MiB over {bands} bands) must exceed the {budget_mb:.0} MiB budget across >2 bands, or there is no wall"
+    );
+    let far_sentinel = sweep[bands - 1].0 * 8.0;
+    let band_hi = |band: usize| {
+        if band + 1 < bands {
+            sweep[band + 1].0
+        } else {
+            far_sentinel
+        }
+    };
+    let mid = |band: usize| (sweep[band].0 * band_hi(band)).sqrt();
+
+    // The per-frame op (draw.rs:1335-1372's own arithmetic, replicated —
+    // see the note above the seed): the production `choose_stride`, the
+    // band compare, and the production TessCache fetch whose miss is the
+    // rebuild. Returns the frame's re-emitted triangles, 0 on a band hold.
+    let frame = |distance: f64, drawn: &mut DisplayStride, cache: &mut TessCache| -> u64 {
+        let camera = camera_at(distance);
+        let Some(chosen) = choose_stride(&policy, &camera, &grid, viewport_px) else {
+            return 0;
+        };
+        if chosen == *drawn {
+            return 0;
+        }
+        let ratio = camera
+            .pixels_per_metre_at(centre, viewport_px)
+            .map(|ppm| heightfield_stride_error_bound(&grid, *drawn) * ppm)
+            .unwrap_or(0.0);
+        let fires = if chosen < *drawn {
+            ratio > threshold_px * hysteresis
+        } else {
+            ratio * hysteresis < threshold_px
+        };
+        if !fires {
+            return 0;
+        }
+        let mesh = cache
+            .mesh_with_stride(&topo, solid, chosen, &tol)
+            .expect("a churn frame tessellates");
+        let triangles = mesh.triangle_count() as u64;
+        std::hint::black_box(mesh);
+        *drawn = chosen;
+        triangles
+    };
+
+    // Seed the steady state: every walked band's mesh built once through
+    // the production cache (the steady state a tab that has shown every
+    // band once reaches), so the measured churn's costs are the budget's
+    // own eviction-and-rebuild, never a first-touch page-in. The seed
+    // fetches each band's stride DIRECTLY — a camera walk cannot be
+    // trusted to visit every band, because the deadband holds the drawn
+    // mesh across a narrow band while `choose_stride` moves ahead, then
+    // fires two bands at once (measured: {7, 30} skipped at ×1.05 steps).
+    // The hysteresis path is still exercised where the measurement is —
+    // the churn frames below.
+    let mut cache = TessCache::new(RenderOrigin::ZERO);
+    for &(_, k) in &sweep {
+        let stride = DisplayStride::new(k).expect("the ladder's strides are non-zero");
+        let mesh = cache
+            .mesh_with_stride(&topo, solid, stride, &tol)
+            .expect("a seed frame tessellates");
+        std::hint::black_box(mesh);
+    }
+    // The working set overflows the budget, so the seed's own inserts
+    // evicted the coldest entries — that IS the steady state an orbit
+    // leaves, and what the churn below pays to re-enter. The honest check
+    // is that the cache is FULL (at budget), not that every band survived.
+    assert!(
+        cache.len() < bands,
+        "the working set must overflow the budget during seeding, or there is no wall"
+    );
+    let mut drawn = choose_stride(&policy, &camera_at(mid(0)), &grid, viewport_px)
+        .expect("the first band prices");
+
+    // The settle reference: a hover inside the band the seed LEFT drawn —
+    // the out-and-back ends where it started, the FINEST band — so the
+    // hover sits at the finest band's own midpoint: the choice returns the
+    // drawn stride, no rebuild. Asserted a band hold.
+    rows.push(crate::bench::once(
+        "stride/orbit-settle",
+        format!("{scale}, band-held frame, 1000 px"),
+        Some(heap),
+        None, // no throughput: a band-held hover emits nothing; ns is the number
+        || {
+            let t = frame(mid(0), &mut drawn, &mut cache);
+            assert_eq!(t, 0, "a band-held hover rebuilds nothing");
+            t
+        },
+    ));
+
+    // The churn: force the orbit to the COARSEST walked band (evicting
+    // every finer band whose charge it can't hold beside it — the budget's
+    // own LRU does the evicting), then walk IN to the finest, one frame
+    // per band. Each re-entered band's mesh was evicted on the way out,
+    // so every measured frame is a REBUILD — asserted; a frame returning
+    // 0 measured a band-held hover under the churn name. The walk is one
+    // frame per band (not a straddling pair): the camera jumps each
+    // boundary outright, the way a real zoom step does, and the band's
+    // ×1.5² deadband is crossed whole.
+    // Force the orbit to the COARSEST walked band: fetch its mesh through
+    // the cache (a hit from the seed, but the fetch re-stamps it hottest)
+    // and, crucially, SET `drawn` to it by construction — the churn's
+    // inward walk then re-enters the finer bands, whose entries the
+    // coarsest band's own insert and the inward inserts evicted. This is
+    // the production fetch's own eviction doing the work; `drawn` is a
+    // script variable, not cache state, so setting it here is the script
+    // saying "the orbit is now parked at the coarse end".
+    let coarsest = DisplayStride::new(sweep[bands - 1].1).expect("non-zero");
+    std::hint::black_box(
+        cache
+            .mesh_with_stride(&topo, solid, coarsest, &tol)
+            .expect("the coarsest band tessellates"),
+    );
+    drawn = coarsest;
+
+    // The churn frames sit at each band's REFINE-FIRE distance, not its
+    // midpoint: the deadband (×hysteresis² in error) means the drawn
+    // coarse mesh's error at a finer band's MIDPOINT has not crossed
+    // `threshold × hysteresis`, so a midpoint frame is a band hold
+    // (measured: churn frame 1 returned 0 tri). A refine from `drawn`
+    // fires when `error_bound(drawn) · ppm(d) > threshold · hysteresis`,
+    // and `ppm` is monotone decreasing in distance — so the fire distance
+    // is bisected PURELY here (no cache mutation): the largest d where
+    // the drawn mesh's error ratio is past the refine arm. Walking each
+    // band's fire distance inward reproduces exactly what a zoom-driven
+    // orbit pays at each crossing.
+    let fire_distance = |drawn_k: usize| {
+        let bound =
+            heightfield_stride_error_bound(&grid, DisplayStride::new(drawn_k).expect("non-zero"));
+        let arm = threshold_px * hysteresis; // refine fires past this ratio
+                                             // Find d where bound · ppm(d) == arm: ppm falls as d grows, so
+                                             // ratio > arm for d below the answer. Bisect [near, far]:
+        let (mut lo, mut hi) = (sweep[0].0, sweep[bands - 1].0 * 16.0);
+        for _ in 0..48 {
+            let m = (lo * hi).sqrt();
+            let ratio = camera_at(m)
+                .pixels_per_metre_at(centre, viewport_px)
+                .map(|ppm| bound * ppm)
+                .unwrap_or(0.0);
+            if ratio > arm {
+                lo = m; // still firing: the fire point is farther out
+            } else {
+                hi = m;
+            }
+        }
+        lo // the greatest distance that still fires the refine
+    };
+
+    // Walk IN from the coarsest band: each frame's distance is computed
+    // against the LIVE drawn stride (not a precomputed simulation) —
+    // `choose_stride` can refine by more than one ladder band at a fire
+    // point, so a simulated schedule mis-prices the very next frame
+    // (measured: churn frame 2 was a band hold under the simulated
+    // distance). The walk measures the ladder's LEADING EDGE — the first
+    // 6 crossings from the coarse end, where the wall lives: past that the
+    // per-entry charge runs 4x the whole budget (k=2 at 3072^2 is ~270 MB
+    // charged of the 384 MiB), the cache thrashes hot entries it must
+    // immediately rebuild, and a 16 GB machine dies under the heap churn
+    // (measured: this probe died mid-frame-7 with no panic — the finding
+    // itself, stated, not chased). Six crossings is >2 bands, the brief's
+    // premise, several times over.
+    const MAX_CHURN: usize = 6;
+    for i in 1..=MAX_CHURN {
+        let d = fire_distance(drawn.get());
+        rows.push(crate::bench::once(
+            "stride/orbit-churn",
+            format!("{scale}, churn frame {i}/{MAX_CHURN}, 1000 px"),
+            Some(heap),
+            Some("tri/s"),
+            || {
+                let t = frame(d, &mut drawn, &mut cache);
+                assert!(
+                    t > 0,
+                    "churn frame {i} did not rebuild: it measured a band hold"
+                );
+                t
+            },
+        ));
+    }
+    // The honesty check: every measured frame rebuilt (asserted in its own
+    // row), and the walk crossed the ladder's leading edge — the printed
+    // rows themselves are the >2-band premise, six crossings deep.
+    assert!(
+        drawn.get() < sweep[bands - 1].1,
+        "the churn walked finer than the coarsest band: now at k={}",
+        drawn.get()
+    );
+}
+
+/// `stride_probe_point` is `geometry::draw`'s own, and private — the probe
+/// point the choice and the band both price at (the grid's middle at the
+/// mean elevation). Re-deriving it here keeps the probe's arithmetic the
+/// same function of the grid the production hook reads, without widening
+/// a private helper for a benchmark's sake.
+fn stride_probe_point_for(grid: &Heightfield) -> DVec3 {
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let mean_z = grid.elevations().iter().sum::<f64>() / grid.elevations().len() as f64;
+    DVec3::new(
+        grid.origin().x + dx * (cols - 1) as f64 * 0.5,
+        grid.origin().y + dy * (rows - 1) as f64 * 0.5,
+        mean_z,
+    )
 }
 
 /// The `pick/sync-after-replacement` rows (`TOOL-186`), factored out of

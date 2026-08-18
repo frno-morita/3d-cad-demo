@@ -29,6 +29,27 @@ pick/raycast-cached	8192x8192, k=8, 2093059 tri	53	433032125	110932127	tri/s	592
 pick/raycast	8192x8192, k=8, 2093059 tri	48	498962333	100466832	tri/s	592.0	-
 pick/sync-after-replacement	8192x8192, k=8, 2093059 tri	1	12417500	2093059	tri/s	687.8	-
 pick/sync-after-replacement	8192x8192, k=64, 32259 tri	1	186417	32259	tri/s	593.4	-
+# TOOL-334's stride/orbit-* rows measure the TessCache orbit-churn wall: an
+# orbit across >2 stride bands whose working set (~0.5 GB charged over a
+# sharp 3072^2 window tile of the 8192^2 site) exceeds the 384 MiB budget,
+# so every band re-entry pays a rebuild. The numbers below are PLACEHOLDERS
+# measured on a 16 GB Linux box (AMD Custom CPU 1772), not this file's
+# stamped M4 Pro — refresh them on the budget machine before citing
+# (TOOL-334's follow-up). Latency rows: iters is pinned 1, so span_ns is the
+# event's own cost. `stride/orbit-choice` is one `choose_stride` call (the
+# per-frame decision cost, ~1 s at this tile); `stride/orbit-settle` a
+# band-held hover (the unchurned-orbit reference); the churn frames are
+# band-crossing rebuilds against an evicted entry. Their thresholds are
+# hand-loosened (5.00): the count scales with the stride's triangle count,
+# so a terrain/policy edit legitimately moves a churn frame far past 30%.
+stride/orbit-choice	8192x8192, one choose_stride, 1000 px	1	996992377	-	-	83.2	-
+stride/orbit-settle	8192x8192, band-held frame, 1000 px	1	842139826	-	-	83.2	2.00
+stride/orbit-churn	8192x8192, churn frame 1/6, 1000 px	1	874626310	84071	tri/s	83.2	5.00
+stride/orbit-churn	8192x8192, churn frame 2/6, 1000 px	1	889943079	189891	tri/s	83.2	5.00
+stride/orbit-churn	8192x8192, churn frame 3/6, 1000 px	1	857609512	524361	tri/s	83.2	5.00
+stride/orbit-churn	8192x8192, churn frame 4/6, 1000 px	1	852250225	1180795	tri/s	83.2	5.00
+stride/orbit-churn	8192x8192, churn frame 5/6, 1000 px	1	859076073	2096943	tri/s	83.2	5.00
+stride/orbit-churn	8192x8192, churn frame 6/6, 1000 px	1	1898614356	4720708	tri/s	83.2	5.00
 tess/box	4x4x3, 12 tri	272776	407703208	3273312	tri/s	-	-
 tess/l-plan	6-corner L, 20 tri	157878	332905083	3157560	tri/s	-	-
 tess/holed-prism	4x4 w/ 2x2 hole, 32 tri	118821	382463917	3802272	tri/s	-	-

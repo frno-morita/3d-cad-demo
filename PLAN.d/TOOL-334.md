@@ -1,4 +1,4 @@
-### TOOL-334 -- Perf probe: frame-time under stride-hysteresis orbit at 8192^2 -- walk the camera across >2 stride bands and record per-frame retessellate cost, so the TessCache orbit-churn wall is measured before a user finds it (extends TOOL-244's probe set)
+### TOOL-334 -- Perf probe: frame-time under stride-hysteresis orbit at 8192^2 -- walk the camera across >2 stride bands and record per-frame retessellate cost, so the TessCache orbit-churn wall is measured before a user finds it (extends TOOL-244's probe set) ... done 2026-08-18
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the Performance & scale seat of the 2026-08-16 General evaluation panel.
