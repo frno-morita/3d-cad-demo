@@ -1,4 +1,4 @@
-### TOOL-412 -- Viewport look 3: directional sun shadow map, single cascade with PCF, rendered and received in render space (mesh.wgsl) -- buildings cast real shadows from the existing light_dir sun
+### TOOL-412 -- Viewport look 3: directional sun shadow map, single cascade with PCF, rendered and received in render space (mesh.wgsl) -- buildings cast real shadows from the existing light_dir sun ... done 2026-08-18
 
 Filed by glacier.20260817-194528-0c0 on 2026-08-17 via `task.sh file` (TOOL-98).
 User-ordered (the "look less ass" session); tier 3, after TOOL-411. Also the

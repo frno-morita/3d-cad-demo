@@ -98,7 +98,17 @@ pub struct Globals {
     pub view_proj: [[f32; 4]; 4],
     /// `xyz` = eye position **in render space**; `w` padding.
     pub camera_pos: [f32; 4],
-    /// `xyz` = normalized direction toward the light; `w` padding.
+    /// `xyz` = normalized direction toward the light. `w` = the shadow
+    /// map's **NDC depth per texel**, arrived at as the fitted frustum's
+    /// depth span over [`SHADOW_MAP_SIZE`] (`TOOL-412`):
+    /// [`Globals::with_light`] sets it, and `mesh.wgsl` multiplies its
+    /// texel-denominated bias by it. Because NDC depth spans `[0, 1]` over
+    /// exactly that fitted span, span/size IS one texel in NDC units — so
+    /// the multiply lands the bias in the shader's own depth space, which
+    /// is the one place the conversion can live without a second constant
+    /// crossing the boundary. `0.0` when no light is fitted; the unfitted
+    /// frame never reaches the bias multiply, so it reads as no bias
+    /// rather than NaN.
     pub light_dir: [f32; 4],
     /// `x` minor spacing (m), `y` major spacing (m), `z` fade start, `w` fade end.
     pub grid: [f32; 4],
@@ -166,6 +176,23 @@ pub struct Globals {
     /// offset, so the five WGSL declarations and `crate-wasm/tests/shaders.rs`'s
     /// size assertion move in one mechanical edit.
     pub inv_view_proj: [[f32; 4]; 4],
+    /// **Render** space -> light clip space for the sun shadow map (`TOOL-412`):
+    /// the orthographic light frustum [`light_view_projection`] fitted to the
+    /// frame's visible bounds by [`Globals::with_light`]. `mesh.wgsl` projects
+    /// each fragment through it to sample the shadow map; the shadow depth
+    /// pass draws with it.
+    ///
+    /// Composed and fitted in **f64** — the bounds it wraps are render-space
+    /// f64, and the frustum's extent (up to kilometres along the light axis)
+    /// is exactly the scale at which composing in f32 would shave millimetres
+    /// off the far plane — narrowed once at upload, `view_proj`'s own rule.
+    /// Identity when [`Globals::new`] runs: [`Globals::with_light`] is the
+    /// builder that replaces it, so a caller that never sets a light uploads
+    /// a frame whose shadows read as fully lit rather than garbage — see the
+    /// field's consumer note in `mesh.wgsl`.
+    ///
+    /// Last field for `clip_plane`'s reason, one row later.
+    pub light_view_proj: [[f32; 4]; 4],
 }
 
 impl Globals {
@@ -253,7 +280,39 @@ impl Globals {
             clip_plane,
             contour: [0.0; 4],
             inv_view_proj: inv_view_proj.as_mat4().to_cols_array_2d(),
+            // No shadow until `with_light` fits one: identity maps the render
+            // origin to the light clip origin, where `textureSampleCompare`
+            // against a CLEARED-TO-1.0 map reads fully lit (mesh.wgsl's
+            // outside-frustum early-out does not even fire: NDC 0 is inside
+            // the cube). The map is cleared to far every frame, so an
+            // unfitted frame is lit everywhere, never dark.
+            light_view_proj: DMat4::IDENTITY.as_mat4().to_cols_array_2d(),
         }
+    }
+
+    /// Fit the sun's orthographic shadow frustum to the frame's visible
+    /// bounds and upload it (`TOOL-412`).
+    ///
+    /// `light_dir` is the **toward-the-light** direction (the same
+    /// `Globals::light_dir` convention), `bounds` the visible scene's
+    /// render-space `(min, max)` — the drawn set's AABBs, which the renderer
+    /// already computes for culling. The fit is [`light_view_projection`]'s;
+    /// this builder only narrows and stores, for [`Globals::with_contour`]'s
+    /// reason: `Globals::new` keeps its signature and its callers.
+    ///
+    /// A degenerate input (non-finite direction or bounds, an inside-out box)
+    /// leaves the identity in place — the constructor's fully-lit state —
+    /// rather than uploading a NaN matrix that would blacken the frame.
+    pub fn with_light(mut self, light_dir: DVec3, bounds: (DVec3, DVec3)) -> Self {
+        if let Some(frustum) = light_frustum(light_dir, bounds) {
+            self.light_view_proj = frustum.view_proj.as_mat4().to_cols_array_2d();
+            // The texel the bias counts in, in metres of light-space depth.
+            // It rides the padding lane of `light_dir` — the direction's w —
+            // because that field is already per-frame sun state and the block
+            // grows no wider for it.
+            self.light_dir[3] = frustum.depth_per_texel as f32;
+        }
+        self
     }
 
     /// Set the terrain contour display (`TOOL-410`): `interval_m` metres
@@ -284,6 +343,163 @@ impl Globals {
         self.contour = [interval, every, 0.0, 0.0];
         self
     }
+}
+
+/// The sun's orthographic shadow frustum: **render** space -> light clip
+/// space, fitted to the visible scene bounds (`TOOL-412`).
+///
+/// A pure function of the **toward-the-light** direction (the
+/// `Globals::light_dir` convention — `TOOL-415`'s solar position feeds the
+/// same value, so nothing here moves when it lands) and the render-space
+/// bounds of what may cast or receive. That is the whole signature: deriving
+/// the sun frame from `light_dir` alone, with no eye position to invent, is
+/// what makes the fit a pure function a host test can drive.
+///
+/// Construction, all in f64 (invariant 2):
+///
+/// * The light frame's `z` axis **is** `light_dir`, so light space's `-z`
+///   looks away from the sun into the scene — `look_to_rh`'s viewing
+///   direction. `x = z × up_hint` and `y = z × x` complete a right-handed
+///   frame; the hint is +Z, the world's up, falling back to +Y when the sun
+///   is near-vertical (a degenerate cross product, not a modelling
+///   statement). Any frame with `z = light_dir` is equally correct — the
+///   frustum fit below absorbs the rotation around the axis — so the hint is
+///   only ever a stabiliser.
+/// * Each of the bounds' 8 corners is mapped into light space; the enclosing
+///   box of those is the frustum: `left/right/bottom/top` its `x`/`y`
+///   extents. The near/far span the `z` extent **padded by the max xy
+///   extent**: receivers outside the fitted xy rect read as lit (mesh.wgsl's
+///   frustum test), so the pad exists only to keep casters just outside the
+///   view from being clipped off the map — the classic moving-shadow-edge
+///   artefact. The pad is data-derived (the scene's own size), not a guess.
+/// * `DMat4::orthographic_rh` maps light space into WebGPU's clip cube (z
+///   in `[0, 1]` — glam's own convention, matching `camera.rs`'s use of the
+///   same constructor at line 365). Because light space's `-z` is the view
+///   direction, **larger** light-space `z` is **nearer** the sun, so the
+///   constructor's `near` argument is the corner box's **minimum** z (far
+///   side) and `far` its maximum — the one sign the tests below pin.
+///
+/// `None` when the direction cannot normalise or the box is degenerate or
+/// non-finite: [`Globals::with_light`] leaves the fully-lit identity in
+/// place for those, rather than uploading a matrix that would shadow the
+/// whole frame or scatter NaNs.
+///
+/// # The extension this leaves room for (D12)
+///
+/// Cascade count. The fit is the `k = 1` case of "split the camera frustum's
+/// depth range into `k` bands and fit each": everything below is already a
+/// function of `(light_dir, bounds)`, so a second cascade for kilometre sites
+/// is a caller that invokes this once per band and a `light_view_proj` array
+/// — an addition, not a rewrite. Do not build it now (the brief: single
+/// fitted cascade, PCF, done).
+pub fn light_view_projection(light_dir: DVec3, bounds: (DVec3, DVec3)) -> Option<DMat4> {
+    light_frustum(light_dir, bounds).map(|frustum| frustum.view_proj)
+}
+
+/// The fitted frustum [`light_view_projection`] uploads, plus the depth
+/// resolution the receiver's bias is denominated in (`TOOL-412`).
+///
+/// A struct rather than a second `Option` out-parameter because the two
+/// values are one derivation: the texel size is the frustum's own span
+/// divided by the map's resolution, and a caller reading one without the
+/// other is the bias-in-metres defect `mesh.wgsl`'s header names.
+pub struct LightFrustum {
+    /// Render space -> light clip space.
+    pub view_proj: DMat4,
+    /// The fitted depth span (padding included — that is the span the map
+    /// actually resolves) divided by [`SHADOW_MAP_SIZE`]. Numerically this
+    /// is both metres of light-space depth per texel AND NDC depth per
+    /// texel, because NDC depth spans `[0, 1]` over exactly the fitted
+    /// span — `mesh.wgsl` uses it as the latter, multiplying its
+    /// texel-denominated bias by it.
+    pub depth_per_texel: f64,
+}
+
+/// The shadow map's square resolution (`TOOL-412`): 2048 to start, the
+/// brief's named constant. One constant serves both sides of the boundary —
+/// `renderer.rs` sizes the texture with it and the fit derives the texel
+/// size from it — so the two can never disagree about what a texel is.
+pub const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// The shared fit: [`light_view_projection`] narrows this to the matrix
+/// alone; [`Globals::with_light`] also keeps the texel size.
+fn light_frustum(light_dir: DVec3, bounds: (DVec3, DVec3)) -> Option<LightFrustum> {
+    let z_axis = light_dir.normalize_or_zero();
+    if z_axis.length_squared() == 0.0 || !z_axis.is_finite() {
+        return None;
+    }
+    let (min, max) = bounds;
+    if !min.is_finite() || !max.is_finite() || min.cmpgt(max).any() {
+        return None;
+    }
+    // The up hint: world +Z, unless the light is near-vertical — then the
+    // cross product degenerates and +Y (never parallel to a near-vertical
+    // light within this fallback's own tolerance) stabilises the frame.
+    let up_hint = if z_axis.z.abs() > 0.95 {
+        DVec3::Y
+    } else {
+        DVec3::Z
+    };
+    let x_axis = z_axis.cross(up_hint).normalize_or_zero();
+    if x_axis.length_squared() == 0.0 {
+        return None;
+    }
+    let y_axis = z_axis.cross(x_axis);
+
+    // The bounds' corners in light space: the component along each axis is a
+    // dot product, which is exactly what the view matrix's rows compute —
+    // projecting here rather than building the matrix first keeps the two
+    // derivations from existing side by side.
+    let mut lmin = DVec3::splat(f64::INFINITY);
+    let mut lmax = DVec3::splat(f64::NEG_INFINITY);
+    for i in 0..8 {
+        let corner = DVec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        );
+        let light = DVec3::new(x_axis.dot(corner), y_axis.dot(corner), z_axis.dot(corner));
+        lmin = lmin.min(light);
+        lmax = lmax.max(light);
+    }
+
+    // Pad the depth span by the xy diagonal: casters sitting just outside the
+    // fitted rect (off-screen, or outside the culled set by a rounding) must
+    // still reach the map, or their shadows pop at the map's edge. The pad
+    // scales with the scene — a 4 m house needs metres, a site needs its own
+    // extent — and a zero-extent box (a point scene) still gets a usable
+    // span through the `max(1.0)` floor.
+    let xy_extent = (lmax.x - lmin.x).max(lmax.y - lmin.y).max(1.0);
+    // Light space's -z is the view direction, so LARGER z is NEARER the sun:
+    // glam's orthographic_rh(near, far) wants the near distance first, which
+    // is the corner box's MINIMUM z — the far side of the scene, from the
+    // sun's viewpoint looking down -z. Swapping these is the classic
+    // empty-map defect, and the tests below pin it with a geometry whose two
+    // orderings genuinely differ.
+    let near = lmin.z - xy_extent;
+    let far = lmax.z + xy_extent;
+    // The view matrix maps render -> light space, so each output component is
+    // a dot with one axis: the axes are its ROWS. `from_cols` builds the
+    // transpose of that (its columns are the images of the basis vectors —
+    // the inverse map, light -> render), so it is transposed here. Getting
+    // this backwards is the classic "shadows mirrored across the map" defect;
+    // `the_light_frustum_contains_the_fitted_bounds` refuses it.
+    let view = DMat4::from_cols(
+        x_axis.extend(0.0),
+        y_axis.extend(0.0),
+        z_axis.extend(0.0),
+        DVec3::ZERO.extend(1.0),
+    )
+    .transpose();
+    let proj = DMat4::orthographic_rh(lmin.x, lmax.x, lmin.y, lmax.y, near, far);
+    // The depth span the map resolves, padding included — the pad is what the
+    // far plane actually covers, so the texel the bias counts in is the
+    // padded one. NDC depth spans [0, 1] over `far - near`.
+    let depth_per_texel = (far - near) / f64::from(SHADOW_MAP_SIZE);
+    Some(LightFrustum {
+        view_proj: proj * view,
+        depth_per_texel,
+    })
 }
 
 /// Per-object data, bound at [`OBJECT_BLOCK`] through a dynamic offset.
@@ -419,10 +635,9 @@ pub const UNIFORM_BLOCKS: [UniformBlock; 2] = [GLOBALS_BLOCK, OBJECT_BLOCK];
 /// naga type *shape* rather than by name — texture and sampler types are
 /// anonymous on the WGSL side, so a name field would compare nothing.
 ///
-/// Three variants because the AO chain binds exactly these three shapes; a
-/// later consumer adds what it needs (a comparison sampler for TOOL-412's
-/// shadow receive is the named next tenant) — adding a variant is
-/// backwards-compatible, so D12 does not ask for one early.
+/// Three variants because the AO chain binds exactly these three shapes, plus
+/// the one `TOOL-412` added; a later consumer adds what it needs — adding a
+/// variant is backwards-compatible, so D12 does not ask for one early.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     /// `texture_depth_2d`, sampled (not multisampled).
@@ -431,6 +646,9 @@ pub enum ResourceKind {
     ColorTexture,
     /// `sampler` (filtering, never comparison).
     FilteringSampler,
+    /// `sampler_comparison` (`TOOL-412`): the shadow map's depth-comparison
+    /// sampler — `textureSampleCompare`'s hardware PCF tap.
+    ComparisonSampler,
 }
 
 /// One bound non-buffer resource: what it is and where every pipeline that
@@ -500,17 +718,43 @@ pub const AO_MAP_BINDING: ResourceBinding = ResourceBinding {
     },
 };
 
+/// The sun shadow map the mesh shader receives with (`TOOL-412`): the
+/// depth-only pass's target, sampled through [`SHADOW_SAMPLER_BINDING]'s
+/// comparison sampler. Group 2 beside the AO map — the same one-group-per-
+/// post-effect construction — so grid and overlay keep shadows off
+/// themselves by never declaring the group, exactly the AO map's pattern.
+pub const SHADOW_MAP_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::DepthTexture,
+    slot: BindSlot {
+        group: 3,
+        binding: 0,
+    },
+};
+
+/// The shadow map's comparison sampler (`TOOL-412`):
+/// `textureSampleCompare` runs the depth test in hardware and returns the
+/// lit fraction of the 2x2 footprint — the first PCF tap for free.
+pub const SHADOW_SAMPLER_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::ComparisonSampler,
+    slot: BindSlot {
+        group: 3,
+        binding: 1,
+    },
+};
+
 /// Every bound non-buffer resource, the [`UNIFORM_BLOCKS`] contract one shape
 /// over (`TOOL-411`): every texture or sampler a shader declares must appear
 /// here with the same kind at the same slot. `renderer.rs` builds its AO bind
 /// group layouts from these constants; `crate-wasm/tests/shaders.rs` compares
 /// every shader against them.
-pub const RESOURCE_BINDINGS: [ResourceBinding; 5] = [
+pub const RESOURCE_BINDINGS: [ResourceBinding; 7] = [
     AO_PREPASS_DEPTH_BINDING,
     AO_PREPASS_NORMAL_BINDING,
     AO_RAW_BINDING,
     AO_SAMPLER_BINDING,
     AO_MAP_BINDING,
+    SHADOW_MAP_BINDING,
+    SHADOW_SAMPLER_BINDING,
 ];
 
 /// How many bind groups the widest pipeline layout declares.
@@ -808,8 +1052,9 @@ mod tests {
         }
         // Derived, so this is the check that it derives the value the widest
         // pipeline layout must have rather than merely some value: the AO map
-        // at group 2 is what takes it past the two uniform groups (TOOL-411).
-        assert_eq!(BIND_GROUP_COUNT, 3);
+        // at group 2 took it past the two uniform groups (TOOL-411), and the
+        // shadow map at group 3 is the new widest (TOOL-412).
+        assert_eq!(BIND_GROUP_COUNT, 4);
     }
 
     #[test]
@@ -823,8 +1068,8 @@ mod tests {
 
     #[test]
     fn uniform_sizes_are_as_expected() {
-        // 2 4x4 matrices + 6 vec4 = 128 + 96 = 224 bytes.
-        assert_eq!(std::mem::size_of::<Globals>(), 224);
+        // 3 4x4 matrices + 6 vec4 = 192 + 96 = 288 bytes.
+        assert_eq!(std::mem::size_of::<Globals>(), 288);
         // 4x4 matrix + 2 vec4 = 64 + 32 = 96 bytes.
         assert_eq!(std::mem::size_of::<ObjectData>(), 96);
     }
@@ -982,7 +1227,9 @@ mod tests {
         );
         let length = (globals.light_dir[0].powi(2) + globals.light_dir[1].powi(2)).sqrt();
         assert!((length - 1.0).abs() < 1e-6, "light length was {length}");
-        // `w` is padding and must stay zero: the shader reads it as a direction.
+        // `w` is the shadow texel size (TOOL-412) and must stay zero until a
+        // light is fitted: the unfitted frame never reaches the bias
+        // multiply, and a stale value there would read as a bias of nothing.
         assert_eq!(globals.light_dir[3], 0.0);
     }
 
@@ -1224,5 +1471,254 @@ mod tests {
             "narrowing lost {error} m, more than f32 does"
         );
         assert!(data.model.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    // --- The sun shadow frustum (`TOOL-412`) ---
+    //
+    // Everything below reads `light_view_projection`'s OUTPUT as the shader
+    // will: project a render-space point, divide by w, and ask where in the
+    // light clip cube it landed. WebGPU depth is [0, 1], x/y are [-1, 1].
+
+    /// Project `p` through `m` as the vertex stage does, returning NDC.
+    fn ndc(m: DMat4, p: DVec3) -> DVec3 {
+        let clip = m * p.extend(1.0);
+        clip.truncate() / clip.w
+    }
+
+    #[test]
+    fn the_light_frustum_contains_the_fitted_bounds() {
+        // A house-sized box under the default key light: every one of its
+        // corners must land INSIDE the clip cube (x/y in [-1, 1] exactly —
+        // the fit touches the edges; z in (0, 1) — the depth pad keeps the
+        // box itself off both planes). An ordering slip in the orthographic
+        // call puts the whole box outside one face, which is what makes this
+        // more than a smoke test.
+        let light = DVec3::new(0.35, -0.55, 0.75);
+        let bounds = (DVec3::ZERO, DVec3::new(12.0, 9.0, 4.5));
+        let vp = light_view_projection(light, bounds).expect("a fit exists");
+        for i in 0..8 {
+            let corner = DVec3::new(
+                if i & 1 == 0 { bounds.0.x } else { bounds.1.x },
+                if i & 2 == 0 { bounds.0.y } else { bounds.1.y },
+                if i & 4 == 0 { bounds.0.z } else { bounds.1.z },
+            );
+            let n = ndc(vp, corner);
+            assert!(
+                n.x.abs() <= 1.0 + 1.0e-12 && n.y.abs() <= 1.0 + 1.0e-12,
+                "corner {corner:?} left the map's xy at {n:?}"
+            );
+            assert!(
+                n.z > 0.0 && n.z < 1.0,
+                "corner {corner:?} sits on a depth plane at {n:?} -- the pad failed"
+            );
+        }
+        // The fit must be TIGHT: at least one corner touches each xy edge, or
+        // the map is wasting resolution the brief sized it against.
+        let mut touched = [false; 4];
+        for i in 0..8 {
+            let corner = DVec3::new(
+                if i & 1 == 0 { bounds.0.x } else { bounds.1.x },
+                if i & 2 == 0 { bounds.0.y } else { bounds.1.y },
+                if i & 4 == 0 { bounds.0.z } else { bounds.1.z },
+            );
+            let n = ndc(vp, corner);
+            if (n.x + 1.0).abs() < 1.0e-9 {
+                touched[0] = true;
+            }
+            if (n.x - 1.0).abs() < 1.0e-9 {
+                touched[1] = true;
+            }
+            if (n.y + 1.0).abs() < 1.0e-9 {
+                touched[2] = true;
+            }
+            if (n.y - 1.0).abs() < 1.0e-9 {
+                touched[3] = true;
+            }
+        }
+        assert!(touched.iter().all(|t| *t), "the fit is slack: {touched:?}");
+    }
+
+    #[test]
+    fn the_light_frustum_depth_runs_toward_the_sun() {
+        // The sign the whole construction hangs on: a point NEARER the sun
+        // (along the toward-the-light direction) must read a SMALLER depth
+        // than one farther along the scene, because the shadow map's
+        // `LessEqual` comparison asks "is anything between me and the sun".
+        // Getting this backwards compiles, validates, and blacks out every
+        // receiver — the mutation this test exists to refuse.
+        let light = DVec3::new(0.35, -0.55, 0.75).normalize();
+        let bounds = (DVec3::ZERO, DVec3::new(12.0, 9.0, 4.5));
+        let vp = light_view_projection(light, bounds).expect("a fit exists");
+        let base = DVec3::new(6.0, 4.5, 2.0);
+        let nearer_sun = base + light * 1.0;
+        let farther = base - light * 1.0;
+        assert!(
+            ndc(vp, nearer_sun).z < ndc(vp, base).z,
+            "toward the sun must read smaller depth"
+        );
+        assert!(
+            ndc(vp, farther).z > ndc(vp, base).z,
+            "away from the sun must read larger depth"
+        );
+    }
+
+    #[test]
+    fn the_light_frustum_accepts_an_off_axis_box() {
+        // A bounds box nowhere near the origin — the fit is over the DRAWN
+        // set's render-space AABB, which is wherever the camera is looking,
+        // not around the origin. A construction that only works centred would
+        // shadow the wrong place the moment the user pans.
+        let light = DVec3::new(0.35, -0.55, 0.75);
+        let bounds = (
+            DVec3::new(300.0, -180.0, 20.0),
+            DVec3::new(340.0, -150.0, 35.0),
+        );
+        let vp = light_view_projection(light, bounds).expect("a fit exists");
+        let centre = (bounds.0 + bounds.1) * 0.5;
+        let n = ndc(vp, centre);
+        assert!(
+            n.x.abs() < 1.0 && n.y.abs() < 1.0,
+            "the centre of the fitted box must land inside the map: {n:?}"
+        );
+    }
+
+    #[test]
+    fn the_light_frame_survives_a_vertical_sun() {
+        // The up-hint fallback: a sun straight up degenerates `z × +Z`, and a
+        // NaN here propagates into every fragment. Noon in the tropics is a
+        // real input, not a pathology.
+        let bounds = (DVec3::ZERO, DVec3::new(12.0, 9.0, 4.5));
+        for light in [DVec3::Z, -DVec3::Z, DVec3::new(0.0, 0.0, 0.999)] {
+            let vp = light_view_projection(light, bounds).expect("a vertical light still fits");
+            assert!(
+                vp.to_cols_array().iter().all(|v| v.is_finite()),
+                "light {light:?} produced a non-finite matrix"
+            );
+        }
+    }
+
+    #[test]
+    fn degenerate_light_fits_are_refused() {
+        let bounds = (DVec3::ZERO, DVec3::ONE);
+        // A direction that cannot normalise.
+        assert!(light_view_projection(DVec3::ZERO, bounds).is_none());
+        assert!(light_view_projection(DVec3::splat(f64::NAN), bounds).is_none());
+        // A box that is non-finite or inside-out.
+        assert!(
+            light_view_projection(DVec3::Z, (DVec3::splat(f64::INFINITY), DVec3::ONE)).is_none()
+        );
+        assert!(light_view_projection(DVec3::Z, (DVec3::ONE, DVec3::ZERO)).is_none());
+    }
+
+    #[test]
+    fn an_unfitted_frame_uploads_the_identity_and_stays_lit() {
+        // `Globals::new` without `with_light`: the matrix is the identity,
+        // the render origin lands at light clip origin (inside the cube), and
+        // the shadow map is cleared to far — so the frame reads fully lit,
+        // never black. This is the state every non-shadow caller and every
+        // degenerate-`with_light` fallback uploads.
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            None,
+        );
+        assert_eq!(
+            globals.light_view_proj,
+            DMat4::IDENTITY.as_mat4().to_cols_array_2d()
+        );
+        // The identity maps the origin to NDC 0, which passes mesh.wgsl's
+        // outside-the-frustum test — the shader samples, and the cleared map
+        // answers "lit".
+        let n = ndc(DMat4::IDENTITY, DVec3::ZERO);
+        assert!(n.x.abs() <= 1.0 && n.y.abs() <= 1.0 && (0.0..=1.0).contains(&n.z));
+
+        // A degenerate `with_light` leaves exactly that state in place.
+        let still_lit = globals.with_light(DVec3::ZERO, (DVec3::ZERO, DVec3::ONE));
+        assert_eq!(
+            still_lit.light_view_proj,
+            DMat4::IDENTITY.as_mat4().to_cols_array_2d()
+        );
+    }
+
+    #[test]
+    fn the_fitted_frame_uploads_its_texel_size_for_the_bias() {
+        // `light_dir.w` is the one quantity mesh.wgsl's texel-denominated
+        // bias cannot derive: depth metres per map texel. It must be the
+        // fitted span — padding included — over the map size, and it must
+        // scale with the scene (the header's house-vs-site argument).
+        let light = DVec3::new(0.35, -0.55, 0.75);
+        let bounds = (DVec3::ZERO, DVec3::new(12.0, 9.0, 4.5));
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            light,
+            [0.0; 4],
+            None,
+        )
+        .with_light(light, bounds);
+        let texel_m = f64::from(globals.light_dir[3]);
+        assert!(texel_m.is_finite() && texel_m > 0.0);
+        // Order-of-magnitude, not an exact span: a ~15 m-extent box padded by
+        // its own xy extent spans tens of metres, so at 2048² the texel is
+        // centimetric — and a 100x larger scene must upload a ~100x larger
+        // texel, or the bias would be denominated wrong at site scale.
+        assert!(
+            texel_m > 0.005 && texel_m < 0.5,
+            "a house-scale texel is centimetric, got {texel_m} m"
+        );
+        let big = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            light,
+            [0.0; 4],
+            None,
+        )
+        .with_light(light, (DVec3::ZERO, DVec3::new(1200.0, 900.0, 450.0)));
+        let big_texel = f64::from(big.light_dir[3]);
+        let ratio = big_texel / texel_m;
+        assert!(
+            ratio > 20.0 && ratio < 500.0,
+            "the texel size must scale with the fitted span: {ratio}x"
+        );
+    }
+
+    #[test]
+    fn the_uploaded_light_matrix_is_the_fitted_one_narrowed_once() {
+        // `with_light` narrows `light_view_projection`'s f64 product exactly
+        // the way `view_proj` narrows the camera's: one narrowing, at the
+        // boundary. The comparison is run through the f32 upload as the
+        // shader would see it, so a second composition anywhere shows here.
+        let light = DVec3::new(0.35, -0.55, 0.75);
+        let bounds = (DVec3::ZERO, DVec3::new(12.0, 9.0, 4.5));
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            light,
+            [0.0; 4],
+            None,
+        )
+        .with_light(light, bounds);
+        let uploaded = Mat4::from_cols_array_2d(&globals.light_view_proj);
+        let truth = light_view_projection(light, bounds).expect("a fit exists");
+        // A corner through both: f64 truth against the f32 upload, at house
+        // scale, where the single narrowing costs ~1e-6.
+        let corner = DVec3::new(12.0, 0.0, 4.5);
+        let expected = ndc(truth, corner).as_vec3();
+        let actual = (uploaded * corner.as_vec3().extend(1.0)).truncate();
+        assert!(
+            (actual - expected).abs().max_element() < 1.0e-4,
+            "the upload is not the fit: {actual:?} vs {expected:?}"
+        );
+        assert!(globals
+            .light_view_proj
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite()));
     }
 }

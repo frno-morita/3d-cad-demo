@@ -76,6 +76,10 @@ struct Globals {
     // today. Must match the Rust `Globals` byte for byte
     // (crate-wasm/tests/shaders.rs).
     inv_view_proj: mat4x4<f32>,
+    // The sun shadow frustum (TOOL-412), declared unused: AO estimates
+    // occlusion from the prepass pair and reads no shadow map. The block
+    // must match the Rust `Globals` byte for byte, size included.
+    light_view_proj: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;

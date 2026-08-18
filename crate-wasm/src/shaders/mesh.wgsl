@@ -61,6 +61,71 @@ const CONTOUR_INDEX_STRENGTH: f32 = 0.62;
 const CONTOUR_CROWD_START: f32 = 0.25;
 const CONTOUR_CROWD_END: f32 = 0.5;
 
+// --- Sun shadow receive (TOOL-412) ---
+//
+// A single fitted cascade, a comparison sampler, and a 3x3 PCF over it —
+// the brief's whole shadow rig. The map is shadow.wgsl's depth pass; this
+// shader is its only reader. The bias is in TEXELS of the map, not metres:
+// the fitted frustum's texel footprint scales with the drawn set (a house's
+// texel is millimetres, a site's is decimetres), so a constant metre bias
+// would over-detach a small scene and under-detach a large one. The texel
+// size in metres arrives in `light_dir.w`, uploaded by Globals::with_light.
+//
+// The constant term covers depth-map quantization on faces well-aligned
+// with the light; the slope-scaled term covers grazing faces, whose depth
+// changes fastest per texel — the classic acne/peter-panning trade, tuned
+// so flat roofs stay clean at the default sun without contact gaps opening
+// at wall/ground junctions.
+const SHADOW_BIAS_CONST_TEXELS: f32 = 1.0;
+const SHADOW_BIAS_SLOPE_TEXELS: f32 = 2.5;
+
+// The fraction of the sun reaching `world_position`: 1.0 fully lit, 0.0
+// fully shadowed. 3x3 PCF — nine hardware-comparison taps, each itself a
+// 2x2 footprint estimate — which at the map's fitted texel size softens the
+// stair-step a single tap leaves on every shadow edge.
+//
+// A face turned AWAY from the sun never reaches this function (the caller's
+// ndotl test): it is in shade by its own orientation — the diffuse term is
+// already zero there — and sampling would read the surface's own depth,
+// which is self-shadow acne no bias can tune away.
+fn sun_shadow(world_position: vec3<f32>, ndotl: f32) -> f32 {
+    let light_clip = globals.light_view_proj * vec4<f32>(world_position, 1.0);
+    // Orthographic: w is 1.0, but divide anyway — the unfitted identity
+    // matrix and any later perspective light both come out right.
+    let light_ndc = light_clip.xyz / light_clip.w;
+    // Outside the fitted frustum there is no map to consult. NDC x/y outside
+    // [-1, 1] is off the fitted rect; z outside [0, 1] is beyond the depth
+    // span. Both read LIT, not shadowed: the alternative darkens everything
+    // the fit excluded, which is the whole scene whenever the camera looks
+    // at empty ground beside the model. The unfitted identity frame lands
+    // here too — NDC 0 is inside the cube — samples the cleared map, and
+    // reads lit for the same reason.
+    if (any(light_ndc.xy < vec2<f32>(-1.0)) || any(light_ndc.xy > vec2<f32>(1.0)) ||
+        light_ndc.z < 0.0 || light_ndc.z > 1.0) {
+        return 1.0;
+    }
+    // NDC [-1, 1] -> uv [0, 1], flipping y: NDC +y is up, texture v grows
+    // down. The shadow pass rasterised with the same convention, so this is
+    // the one place the flip lives.
+    let uv = vec2<f32>(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
+    // Slope-scaled bias, texels -> NDC depth: light_dir.w is the fitted
+    // span over the map size, which is exactly one texel in NDC units (NDC
+    // depth spans [0, 1] over the fitted span). Grazing faces get the
+    // larger push toward the light — their depth changes fastest per texel.
+    let texel_ndc = globals.light_dir.w;
+    let bias = (SHADOW_BIAS_CONST_TEXELS + SHADOW_BIAS_SLOPE_TEXELS * (1.0 - ndotl)) * texel_ndc;
+    let depth = light_ndc.z - bias;
+    let texel_uv = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    var lit = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let offset = vec2<f32>(f32(dx), f32(dy)) * texel_uv;
+            lit = lit + textureSampleCompare(shadow_map, shadow_sampler, uv + offset, depth);
+        }
+    }
+    return lit / 9.0;
+}
+
 // Coverage of the nearest iso-elevation line at `spacing` metres, `width`
 // pixels wide, anti-aliased to ~1 px and faded out where lines crowd.
 // grid.wgsl#fn grid_coverage is the recipe this follows.
@@ -115,6 +180,13 @@ struct Globals {
     // consumer — but the block must match the Rust `Globals` byte for byte,
     // size included (crate-wasm/tests/shaders.rs).
     inv_view_proj: mat4x4<f32>,
+    // Render space -> the sun's shadow-map clip space (TOOL-412): the
+    // orthographic frustum fitted per frame to the drawn set by
+    // uniforms.rs#light_view_projection. This shader is its consumer — both
+    // sampling the map below and, in the shadow depth pass's sibling
+    // (shadow.wgsl), drawing with it. Identity when no light was fitted;
+    // the receive below then samples a cleared map and reads fully lit.
+    light_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {
@@ -135,6 +207,13 @@ struct ObjectData {
 // declare this group, which is what keeps AO off the reference grid and the
 // UI overlay by construction.
 @group(2) @binding(0) var ao_map: texture_2d<f32>;
+// The sun shadow map and its comparison sampler (TOOL-412), at
+// uniforms.rs's SHADOW_*_BINDING slots. Group 3 beside the AO map — the
+// same one-group-per-post-effect construction — so grid and overlay keep
+// shadows off themselves by never declaring the group, which is what the
+// brief's "the grid quad neither casts nor receives" compiles down to.
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -187,12 +266,26 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let diffuse = max(dot(n, l), 0.0);
 
+    // The sun shadow (TOOL-412): the direct sun is the ONLY term it gates.
+    // The hemispheric fill is sky light, which no building occludes from
+    // above; AO already covers contact darkening. Gating the ambient half
+    // would double-darken — the mud the brief's "no visible acne" line is
+    // really about. Faces turned away from the sun skip the map entirely:
+    // their diffuse is already zero, and sampling there reads the surface's
+    // own depth — self-shadow acne no bias can tune away (see sun_shadow).
+    var shadow = 1.0;
+    if (diffuse > 0.0) {
+        shadow = sun_shadow(in.world_position, diffuse);
+    }
+
     let h = normalize(l + v);
     let specular = pow(max(dot(n, h), 0.0), SPECULAR_POWER) * SPECULAR_STRENGTH;
 
     // Both the diffuse key and its highlight carry the key's warm tint; the
-    // fill carries the sky's cool one. See the rig header.
-    var lit = in.color * (hemi * ao + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
+    // fill carries the sky's cool one. See the rig header. The shadow factor
+    // multiplies the sun's whole contribution — diffuse AND specular, since a
+    // highlight in shadow is a light leak — and nothing else.
+    var lit = in.color * (hemi * ao + diffuse * shadow * KEY_STRENGTH * KEY_COLOR) + specular * shadow * KEY_COLOR;
 
     // Terrain contour rings (TOOL-410): derived per fragment from the mesh
     // being drawn, so they cannot go stale, and gated on data -- the object's

@@ -36,6 +36,10 @@ struct Globals {
     // one-buffer reason: the SSAO pass consumes it, and overlay lines are UI
     // — they neither occlude nor receive ambient occlusion.
     inv_view_proj: mat4x4<f32>,
+    // The sun shadow frustum (TOOL-412), declared unused for the same
+    // one-buffer reason: UI is unlit by design, and unlit UI casts and
+    // receives no shadow.
+    light_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {

@@ -437,10 +437,11 @@ struct BindCheck {
 /// `UNIFORM_BLOCKS` instead (`TOOL-411`).
 ///
 /// Anything image- or sampler-shaped the table has no kind for **panics**
-/// rather than returning `None`: a storage texture, an arrayed or
-/// multisampled binding, or a comparison sampler (TOOL-412's named tenant)
-/// falling through to the uniform path would be reported as an anonymous
-/// struct mismatch, which is a nonsense message for a real defect.
+/// rather than returning `None`: a storage texture, or an arrayed or
+/// multisampled binding falling through to the uniform path would be
+/// reported as an anonymous struct mismatch, which is a nonsense message
+/// for a real defect. The comparison sampler arrived with `TOOL-412`'s
+/// shadow receive, the tenant this match's old panic message named.
 fn resource_kind(
     name: &str,
     module: &Module,
@@ -463,11 +464,7 @@ fn resource_kind(
             ),
         },
         TypeInner::Sampler { comparison: false } => Some(ResourceKind::FilteringSampler),
-        TypeInner::Sampler { comparison: true } => panic!(
-            "{name}: comparison samplers have no `ResourceKind` arm yet -- \
-             TOOL-412's shadow receive is the named tenant; extend the table \
-             in uniforms.rs and this match together"
-        ),
+        TypeInner::Sampler { comparison: true } => Some(ResourceKind::ComparisonSampler),
         TypeInner::Image { .. } => panic!(
             "{name}: a non-2d or arrayed image binding has no `ResourceKind` \
              arm -- extend uniforms.rs's table and this match together"
@@ -579,8 +576,10 @@ fn bound_vertex_layout(name: &str) -> &'static VertexLayout {
         "overlay.wgsl" => &OVERLAY_VERTEX_LAYOUT,
         // The AO prepass re-draws the mesh pipeline's own vertex buffer
         // (TOOL-411), so it answers to the same layout — colour included,
-        // declared there and unused.
-        "mesh.wgsl" | "grid.wgsl" | "ssao_prepass.wgsl" => &MESH_VERTEX_LAYOUT,
+        // declared there and unused. The shadow depth pass binds the same
+        // buffer for its own reason (TOOL-412): the map must be the same
+        // vertices the camera sees.
+        "mesh.wgsl" | "grid.wgsl" | "ssao_prepass.wgsl" | "shadow.wgsl" => &MESH_VERTEX_LAYOUT,
         unknown => panic!(
             "{unknown} is reached by a pipeline (the pairing test proves it) but \
              this test does not know which vertex buffer that pipeline binds. \
@@ -735,7 +734,7 @@ fn every_shader_declares_the_entry_points_the_renderer_asks_for() {
 fn declared_uniform_blocks(name: &str) -> &'static [&'static str] {
     match name {
         "background.wgsl" | "ssao_blur.wgsl" => &[],
-        "mesh.wgsl" | "grid.wgsl" | "overlay.wgsl" | "ssao_prepass.wgsl" => {
+        "mesh.wgsl" | "grid.wgsl" | "overlay.wgsl" | "ssao_prepass.wgsl" | "shadow.wgsl" => {
             &["Globals", "ObjectData"]
         }
         "ssao.wgsl" => &["Globals"],
@@ -770,6 +769,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
                 ("clip_plane", offset_of!(Globals, clip_plane)),
                 ("contour", offset_of!(Globals, contour)),
                 ("inv_view_proj", offset_of!(Globals, inv_view_proj)),
+                ("light_view_proj", offset_of!(Globals, light_view_proj)),
             ],
         },
         UniformLayout {
@@ -842,13 +842,13 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
         }
     }
 
-    // Anti-vacuity: mesh, grid, overlay and the AO prepass declare both
-    // blocks; the SSAO pass declares `Globals` alone (TOOL-411). If
-    // `shader_sources` or the declaration scan ever went quiet, this is the
-    // line that says so.
+    // Anti-vacuity: mesh, grid, overlay, the AO prepass and the shadow pass
+    // declare both blocks; the SSAO pass declares `Globals` alone (TOOL-411,
+    // TOOL-412). If `shader_sources` or the declaration scan ever went
+    // quiet, this is the line that says so.
     assert_eq!(
-        compared, 9,
-        "expected to compare 9 uniform struct declarations across the shaders, \
+        compared, 11,
+        "expected to compare 11 uniform struct declarations across the shaders, \
          compared {compared}"
     );
 }
@@ -877,14 +877,14 @@ fn wgsl_vertex_inputs_match_the_vertex_layout_the_pipeline_binds() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: eleven attributes across mesh/grid/overlay plus the AO
-    // prepass (TOOL-411), and none in the fullscreen passes (their pipelines
-    // bind no buffer, and `attribute_findings` against the empty table
-    // refuses any input they grew). A check that compared nothing reports
-    // clean forever.
+    // Anti-vacuity: three attributes per buffer-fed shader — mesh, grid,
+    // overlay, the AO prepass and the shadow pass (TOOL-411, TOOL-412) —
+    // and none in the fullscreen passes (their pipelines bind no buffer,
+    // and `attribute_findings` against the empty table refuses any input
+    // they grew). A check that compared nothing reports clean forever.
     assert_eq!(
-        compared, 11,
-        "expected to compare 11 vertex attributes across the buffer-fed shaders, \
+        compared, 14,
+        "expected to compare 14 vertex attributes across the buffer-fed shaders, \
          compared {compared}"
     );
 }
@@ -916,14 +916,15 @@ fn wgsl_bind_slots_match_the_pipeline_layout() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: mesh binds both blocks plus the AO map; grid and overlay
-    // bind both blocks; the AO prepass binds both blocks; the SSAO pass binds
-    // globals plus the prepass pair; the blur binds its input and sampler
-    // (TOOL-411). Background binds nothing (empty pipeline layout, pinned by
-    // the uniform-structs test).
+    // Anti-vacuity: mesh binds both blocks plus the AO map and the shadow
+    // map/sampler pair; grid and overlay bind both blocks; the AO prepass
+    // binds both blocks; the SSAO pass binds globals plus the prepass pair;
+    // the blur binds its input and sampler (TOOL-411); the shadow pass
+    // binds both blocks (TOOL-412). Background binds nothing (empty
+    // pipeline layout, pinned by the uniform-structs test).
     assert_eq!(
-        bound, 14,
-        "expected 14 bound resources across the shaders, found {bound}"
+        bound, 18,
+        "expected 18 bound resources across the shaders, found {bound}"
     );
 }
 
@@ -1014,25 +1015,30 @@ fn a_bind_slot_the_pipeline_layout_does_not_provide_is_a_finding() {
 #[test]
 fn a_texture_or_sampler_off_the_resource_table_is_a_finding() {
     // Clean: the SSAO chain's own shape (TOOL-411) — the prepass pair at
-    // AO_PREPASS_*_BINDING's slots, the blur sampler at AO_SAMPLER_BINDING's.
+    // AO_PREPASS_*_BINDING's slots, the blur sampler at AO_SAMPLER_BINDING's
+    // — plus the shadow map and its comparison sampler at the
+    // SHADOW_*_BINDING slots (TOOL-412).
     let clean = parse_fixture(
         "@group(1) @binding(1) var d: texture_depth_2d;
 @group(1) @binding(2) var n: texture_2d<f32>;
 @group(0) @binding(2) var s: sampler;
+@group(3) @binding(0) var m: texture_depth_2d;
+@group(3) @binding(1) var c: sampler_comparison;
 ",
     );
     let check = bind_slot_findings("clean.wgsl", &clean);
-    assert_eq!(check.bound, 3);
+    assert_eq!(check.bound, 5);
     assert!(check.findings.is_empty(), "{:?}", check.findings);
 
     // Direction one: a texture at a slot no table declares. Nothing on the
     // Rust side corresponds, so pipeline creation fails in the browser —
-    // exactly the uniform-block failure, one resource class over.
-    let stray = parse_fixture("@group(3) @binding(0) var t: texture_2d<f32>;");
+    // exactly the uniform-block failure, one resource class over. (Group 3
+    // is the shadow map's since TOOL-412, so the stray goes to group 4.)
+    let stray = parse_fixture("@group(4) @binding(0) var t: texture_2d<f32>;");
     let findings = bind_slot_findings("stray.wgsl", &stray).findings;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].contains("@group(3) @binding(0)") && findings[0].contains("no resource"),
+        findings[0].contains("@group(4) @binding(0)") && findings[0].contains("no resource"),
         "{findings:?}"
     );
 

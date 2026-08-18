@@ -30,6 +30,9 @@ struct Globals {
     // Unused here; declared because the block must match the Rust `Globals`
     // byte for byte (crate-wasm/tests/shaders.rs), size included.
     inv_view_proj: mat4x4<f32>,
+    // The sun shadow frustum (TOOL-412), unused here for inv_view_proj's
+    // reason: the prepass feeds AO alone; shadow.wgsl is the depth pass.
+    light_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {

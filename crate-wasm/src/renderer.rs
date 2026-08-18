@@ -62,7 +62,8 @@ use aurora::kernel::tess::RenderOrigin;
 use aurora::uniforms::{
     align_to, Globals, ObjectData, ResourceBinding, ResourceKind, AO_MAP_BINDING,
     AO_PREPASS_DEPTH_BINDING, AO_PREPASS_NORMAL_BINDING, AO_RAW_BINDING, AO_SAMPLER_BINDING,
-    BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK, OVERLAY_VERTEX_LAYOUT,
+    BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK, OVERLAY_VERTEX_LAYOUT, SHADOW_MAP_BINDING,
+    SHADOW_MAP_SIZE, SHADOW_SAMPLER_BINDING,
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -221,6 +222,25 @@ pub struct Renderer {
     prepass_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     ao_blur_pipeline: wgpu::RenderPipeline,
+    /// The sun shadow pass (`TOOL-412`): the opaque walk drawn from the
+    /// sun's fitted orthographic frame, depth-only (no colour target) into
+    /// [`Renderer::shadow_map_view`]. Runs after the AO chain and before the
+    /// main pass, over the same `drawn` list — the one-list construction
+    /// every depth-class pass shares, so nothing the camera sees casts a
+    /// shadow from a different lod of itself.
+    shadow_pipeline: wgpu::RenderPipeline,
+    /// The map itself: fixed [`SHADOW_MAP_SIZE`]², 1x (the brief: MSAA of
+    /// the main pass untouched; the shadow map is its own depth target),
+    /// cleared to far every frame so the unfitted-identity state reads lit.
+    /// Fixed size, so it lives beside the pipelines rather than in
+    /// [`AoResources`], which `resize` rebuilds.
+    shadow_map_view: wgpu::TextureView,
+    /// Group 3's bind group: the map plus the comparison sampler, at the
+    /// slots `uniforms::SHADOW_*_BINDING` declare. The layout that produced
+    /// it and the sampler it holds reach the pipeline layout and the bind
+    /// group in `new` and are never rebuilt — the bind group keeps both
+    /// alive, so only it is state.
+    shadow_bind_group: wgpu::BindGroup,
     /// The blur's bilinear sampler. Size-independent, so it lives beside the
     /// pipelines rather than in [`AoResources`], which `resize` rebuilds.
     ao_sampler: wgpu::Sampler,
@@ -549,6 +569,48 @@ impl Renderer {
             entries: &[resource_layout_entry(&AO_MAP_BINDING)],
         });
 
+        // --- The shadow map and its bind group (`TOOL-412`) ---
+        //
+        // Fixed-size state: unlike the AO chain the map does not track the
+        // surface (it is the sun's view, not the camera's), so it is built
+        // once here and `resize` never touches it.
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurora-shadow-layout"),
+            entries: &[
+                resource_layout_entry(&SHADOW_MAP_BINDING),
+                resource_layout_entry(&SHADOW_SAMPLER_BINDING),
+            ],
+        });
+        let shadow_map_view = create_shadow_map_view(&device);
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aurora-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            // The comparison the hardware runs per tap: `textureSampleCompare`
+            // returns the lit fraction of the 2x2 footprint — the first PCF
+            // tap free. `LessEqual` rather than `Less`: a surface exactly at
+            // the stored depth (a coplanar re-read after the bias) is lit,
+            // which is what keeps the bias's own landing zone clean.
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aurora-shadow-bind-group"),
+            layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: SHADOW_MAP_BINDING.slot.binding,
+                    resource: wgpu::BindingResource::TextureView(&shadow_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: SHADOW_SAMPLER_BINDING.slot.binding,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
         // --- Pipelines ---
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aurora-mesh-shader"),
@@ -576,6 +638,10 @@ impl Renderer {
         // mesh.wgsl reads it, grid/overlay simply never declare the group —
         // which is what keeps AO off the grid and the UI by construction.
         bind_group_layouts[AO_MAP_BINDING.slot.group as usize] = Some(&mesh_ao_layout);
+        // The shadow map at its own group for the AO map's reason
+        // (`TOOL-412`): only mesh.wgsl declares group 3, which is what keeps
+        // shadows off the grid and the UI by the same construction.
+        bind_group_layouts[SHADOW_MAP_BINDING.slot.group as usize] = Some(&shadow_layout);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurora-pipeline-layout"),
@@ -731,6 +797,25 @@ impl Renderer {
             include_str!("shaders/ssao_blur.wgsl"),
             AO_FORMAT,
         );
+        // The shadow depth pass (`TOOL-412`): the mesh pipeline's geometry
+        // premises exactly — same vertex buffer, same cull, same depth test
+        // — writing depth alone. It binds only the two uniform groups: no
+        // post-effect map exists when it runs, the prepass's own argument
+        // for a two-entry layout.
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurora-shadow-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow.wgsl").into()),
+        });
+        let shadow_group_layouts: [Option<&wgpu::BindGroupLayout>; 2] =
+            [Some(&globals_layout), Some(&object_bind_group_layout)];
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("aurora-shadow-layout-pipeline"),
+                bind_group_layouts: &shadow_group_layouts,
+                immediate_size: 0,
+            });
+        let shadow_pipeline =
+            create_shadow_pipeline(&device, &shadow_pipeline_layout, &shadow_shader);
         let ao_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("aurora-ao-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -771,6 +856,9 @@ impl Renderer {
             prepass_pipeline,
             ssao_pipeline,
             ao_blur_pipeline,
+            shadow_pipeline,
+            shadow_map_view,
+            shadow_bind_group,
             ao_sampler,
             ssao_inputs_layout,
             blur_inputs_layout,
@@ -985,42 +1073,6 @@ impl Renderer {
         let object_count = scene.object_count() as u64 + FIRST_OBJECT_SLOT;
         self.ensure_object_capacity(object_count);
 
-        // Model space in, render space out: `Globals::new` folds `origin` into
-        // the matrix and the eye, and carries the offset itself for `grid.wgsl`.
-        // Composing there rather than here is what puts the arithmetic somewhere
-        // `cargo test` can reach — see the module header and `crate/tests/gate.rs`.
-        let globals = Globals::new(
-            camera.view_projection(aspect),
-            origin,
-            camera.eye(),
-            // Key light from above and to one side.
-            DVec3::new(0.35, -0.55, 0.75),
-            [
-                GRID_MINOR_M,
-                GRID_MAJOR_M,
-                // Grid fade radii are shader parameters, not model coordinates,
-                // so they narrow here rather than travelling as f64.
-                (camera.distance * 4.0) as f32,
-                (camera.distance * 14.0) as f32,
-            ],
-            // The live section cut, folded into the block by the same
-            // constructor that folds the offset — so the viewport's plane and
-            // the DXF drawing's plane are the one model-space derivation
-            // (`TOOL-204`), narrowed in the one place invariant 2 allows.
-            self.active_clip,
-        )
-        // The terrain contour display (`TOOL-410`): 0 is the off state, so
-        // one field serves both. The interval narrows here beside the fade
-        // radii — a shader parameter compared against render-relative z,
-        // never a model coordinate.
-        .with_contour(
-            if self.contours_on {
-                self.contour_interval as f32
-            } else {
-                0.0
-            },
-            CONTOUR_INDEX_EVERY,
-        );
         // Fresh frame: the counters answer "what did THIS frame cost" from the
         // loop that drew it (`TOOL-134`). An early return below (transient
         // surface state) leaves them at zero, which is the honest answer for a
@@ -1063,6 +1115,13 @@ impl Renderer {
         // and the draw loop enumerate one list and cannot disagree about
         // either.
         let mut drawn: Vec<(&GpuMesh, u64, RenderPlacement, [f32; 4])> = Vec::new();
+        // The drawn set's union AABB, accumulated in the same walk
+        // (`TOOL-412`): the sun's shadow frustum is fitted to it, so a
+        // camera move that changes what is visible refits the map, and a
+        // culled object never stretches it. `None` until the first object
+        // survives the cull; an empty frame fits no light and uploads the
+        // constructor's fully-lit identity.
+        let mut drawn_bounds: Option<(DVec3, DVec3)> = None;
         for (ordinal, (_, object, mesh)) in scene.draw_order().enumerate() {
             let (lo, hi) = mesh.bounds();
             let mut bmin = DVec3::splat(f64::INFINITY);
@@ -1081,6 +1140,10 @@ impl Renderer {
                 bmax = bmax.max(world);
             }
             if aabb_intersects_frustum(cull_vp, bmin, bmax) {
+                drawn_bounds = Some(match drawn_bounds {
+                    Some((umin, umax)) => (umin.min(bmin), umax.max(bmax)),
+                    None => (bmin, bmax),
+                });
                 drawn.push((
                     mesh,
                     ordinal as u64,
@@ -1090,6 +1153,56 @@ impl Renderer {
             }
         }
         self.frame_objects_culled = (scene.draw_order().count() - drawn.len()) as u64;
+
+        // Model space in, render space out: `Globals::new` folds `origin` into
+        // the matrix and the eye, and carries the offset itself for `grid.wgsl`.
+        // Composing there rather than here is what puts the arithmetic somewhere
+        // `cargo test` can reach — see the module header and `crate/tests/gate.rs`.
+        //
+        // Built AFTER the cull: `with_light` fits the sun's frustum to the
+        // drawn set's bounds, which only this walk knows (`TOOL-412`). An
+        // empty frame (nothing survived the cull) fits no light and uploads
+        // the constructor's identity — fully lit, per the field's doc.
+        let globals = Globals::new(
+            camera.view_projection(aspect),
+            origin,
+            camera.eye(),
+            // Key light from above and to one side.
+            DVec3::new(0.35, -0.55, 0.75),
+            [
+                GRID_MINOR_M,
+                GRID_MAJOR_M,
+                // Grid fade radii are shader parameters, not model coordinates,
+                // so they narrow here rather than travelling as f64.
+                (camera.distance * 4.0) as f32,
+                (camera.distance * 14.0) as f32,
+            ],
+            // The live section cut, folded into the block by the same
+            // constructor that folds the offset — so the viewport's plane and
+            // the DXF drawing's plane are the one model-space derivation
+            // (`TOOL-204`), narrowed in the one place invariant 2 allows.
+            self.active_clip,
+        )
+        // The terrain contour display (`TOOL-410`): 0 is the off state, so
+        // one field serves both. The interval narrows here beside the fade
+        // radii — a shader parameter compared against render-relative z,
+        // never a model coordinate.
+        .with_contour(
+            if self.contours_on {
+                self.contour_interval as f32
+            } else {
+                0.0
+            },
+            CONTOUR_INDEX_EVERY,
+        )
+        // The sun shadow (`TOOL-412`): the same toward-the-light direction
+        // as the key above — the sun IS the key light — and the drawn set's
+        // bounds. The fit itself is pure and host-tested
+        // (`uniforms::light_view_projection`); this call only hands it data.
+        .with_light(
+            DVec3::new(0.35, -0.55, 0.75),
+            drawn_bounds.unwrap_or((DVec3::ZERO, DVec3::ZERO)),
+        );
 
         self.frame_upload_bytes += std::mem::size_of::<Globals>() as u64;
         self.queue
@@ -1341,6 +1454,49 @@ impl Renderer {
             draw_calls += 1;
         }
 
+        // --- The sun shadow pass (`TOOL-412`): the drawn set from the sun's
+        // frame, depth-only, into the shadow map ---
+        //
+        // The SAME culled walk the main pass draws, the one-list
+        // construction every depth-class pass shares — the map must be
+        // exactly what the camera sees or shadows arrive from geometry the
+        // frame hid (the brief's ghost-shadow line, one pass over). The
+        // ground quad and the overlays are NOT in `drawn`: the grid quad
+        // neither casts nor receives (it is blended reference linework; a
+        // shadowed grid reads as a rendering bug), and unlit UI casts
+        // nothing. Terrain casts like any solid — it is in the walk.
+        //
+        // Cleared to far (1.0) so the unfitted-identity frame and every
+        // texel no caster reached both read lit, per `Globals::light_view_proj`'s
+        // doc.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurora-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
+            for (mesh, ordinal, _, _) in &drawn {
+                let slot = ((ordinal + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+                pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                draw_calls += 1;
+            }
+        }
+
         {
             // With MSAA we render into the multisampled target and resolve into
             // the surface; without it we draw to the surface directly.
@@ -1385,6 +1541,10 @@ impl Renderer {
             // shared layout carries it for every pipeline after the backdrop,
             // and only mesh.wgsl declares — so reads — the group.
             pass.set_bind_group(AO_MAP_BINDING.slot.group, &self.ao.mesh_ao, &[]);
+            // The shadow map and its comparison sampler (`TOOL-412`), the
+            // AO map's construction one group over: set once, and only
+            // mesh.wgsl declares group 3.
+            pass.set_bind_group(SHADOW_MAP_BINDING.slot.group, &self.shadow_bind_group, &[]);
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
@@ -1618,6 +1778,11 @@ fn resource_layout_entry(resource: &ResourceBinding) -> wgpu::BindGroupLayoutEnt
         ResourceKind::FilteringSampler => {
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
         }
+        // The shadow map's depth-comparison sampler (`TOOL-412`):
+        // `textureSampleCompare`'s hardware PCF tap.
+        ResourceKind::ComparisonSampler => {
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
+        }
     };
     wgpu::BindGroupLayoutEntry {
         binding: resource.slot.binding,
@@ -1784,6 +1949,86 @@ fn create_fullscreen_pipeline(
             conservative: false,
         },
         depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The sun shadow map (`TOOL-412`): a fixed [`SHADOW_MAP_SIZE`]² depth
+/// texture, 1x by design (the main pass's MSAA is untouched; this is its own
+/// target). `RENDER_ATTACHMENT` to be drawn into by the shadow pass,
+/// `TEXTURE_BINDING` to be read by `mesh.wgsl` in the same frame — the two
+/// usages are in different passes, which is what makes one texture legal
+/// for both.
+fn create_shadow_map_view(device: &wgpu::Device) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("aurora-shadow-map"),
+        size: wgpu::Extent3d {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The shadow depth pass's pipeline (`TOOL-412`). Not [`create_pipeline`]:
+/// that helper's contract is a colour target plus a depth attachment, and
+/// this pass has no colour target at all — a depth-only pipeline, whose
+/// fragment stage writes nothing (shadow.wgsl's `fs_main` exists only for
+/// the clip-plane discard). The geometry premises are the mesh pipeline's
+/// exactly: same vertex buffer, same back-face cull, `Less` depth — a
+/// caster the camera pass would hide behind another is hidden here too.
+fn create_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aurora-shadow-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(vertex_layout())],
+            compilation_options: Default::default(),
+        },
+        // No fragment targets: depth-only. The fragment entry point still
+        // runs (its clip-plane discard is the section-cut correctness the
+        // brief names); it simply writes to nothing.
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState {
             count: 1,
             mask: !0,

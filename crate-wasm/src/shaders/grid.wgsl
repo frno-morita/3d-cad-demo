@@ -75,6 +75,10 @@ struct Globals {
     // the SSAO pass consumes it, and the grid is deliberately outside the AO
     // chain — blended reference geometry neither occludes nor receives.
     inv_view_proj: mat4x4<f32>,
+    // The sun shadow frustum (TOOL-412), declared unused for the same reason:
+    // mesh.wgsl receives with it, and the grid neither casts nor receives —
+    // a shadowed reference plane reads as a rendering bug, the brief's words.
+    light_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {
