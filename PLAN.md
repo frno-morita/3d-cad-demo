@@ -66,19 +66,29 @@ so concurrent agents meet only at the landing rebase; "Collision risk" under
 What to work on next is the board's call, not this section's: `next`'s topmost
 row is the pick.
 
-The repo is a working v0 drawing tool, typed-first like Rhino: six drawing
-commands (`Line`, `Polyline`, `Rectangle`, `Circle`, `Box`, `ExtrudeCrv`) with
-osnaps, Ortho/Planar constraints and rubber-band preview; click selection with
-a gumball whose drag moves, saves and undoes (`4.3`); undo/redo,
-typed and chorded, plus per-object `Delete`/`Hide`/`Show` since `2.5`;
-save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
-solid — the starter scene included — is a typed document element, so what is
-on screen is what exports and what a save round-trips. Since `3.10` those six
-commands are also a **Draw** row of buttons under the toolbar, so the tools are
-findable without knowing their names first — and since `4.12` a **Transform**
-group beside them carries `Move` and `Copy`, which is where `Rotate`, `Scale`,
-`Mirror` and `Array` join as they land. What it is *not* yet: any Phase 5-7
-modelling beyond extrusion.
+The repo is a working v0 modelling tool, typed-first like Rhino. The drawing
+commands now run well past the original six: `Line`, `Polyline`, `Rectangle`,
+`Circle`, `Box` and `ExtrudeCrv` are joined by `Wall`, `Door` and `Window`
+(hosted openings that bool-cut their wall), by `Offset`, `Trim` and `Extend`
+on curves, and by `Move`/`Copy`/`Rotate` on a selection — all with osnaps,
+Ortho/Planar constraints and rubber-band preview. Site work is in too:
+`SiteLocation` pins the georeference, `ImportTerrain` builds a DEM heightfield
+`Site`, `Contour` and `ContourLabel` read it back, and `Drape` lays a curve on
+it. `Levels` and `CPlane` carry the vertical and the working plane;
+`Section` stores a named cut; click selection with a gumball whose drag
+moves, saves and undoes (`4.3`); undo/redo, typed and chorded, plus per-object
+`Delete`/`Hide`/`Show` since `2.5`; save/load/autosave with recovery. Import
+is DXF (2-D drawings) and DEM (terrain); export is glTF/OBJ/STL plus DXF and
+IFC. Since `F4c` every solid — the starter scene included — is a typed
+document element, so what is on screen is what exports and what a save
+round-trips; since `TOOL-365` the default document demonstrates the surface
+directly, seeding a heightfield `Site`, a `Wall` hosting `Door`/`Window`
+boolean cuts and named `Levels` beside the three starter masses. The toolbar
+mirrors the grammar: a **Draw** row (`3.10`), a **Transform** group (`4.12`)
+that carries `Move`, `Copy` and `Rotate`, and a **Modify** group for `Trim`
+and `Extend`. What it is *not* yet: boolean union/intersection (only
+subtract, as hosted openings), arcs in profiles, `Scale`/`Mirror`/`Array`,
+and annotation/dimensions.
 
 Everything the renderer receives is now in **render space**: vertices from
 `tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
