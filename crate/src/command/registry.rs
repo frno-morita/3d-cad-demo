@@ -121,9 +121,18 @@ pub enum AliasPromise {
 /// or alias reaching for it hits the registry's duplicate guard — the loud
 /// direction — and the reason rides along so a refusal can say why.
 ///
-/// The one live reservation:
+/// The live reservations:
 ///
 /// - `x` — held for the future Explode (D25).
+/// - `Param` — held for the document-parameter verb family (`TOOL-449`).
+///   `TOOL-448` spells the `RecipeEdit` half of the committee's parametric
+///   grammar; the `Param add/set/list` half has no model until that row lands,
+///   and the 2026-08-18 committee's recorded fallback for exactly this case is
+///   to version-reserve the spelling so `TOOL-297`'s grammar freeze ships
+///   without waiting on it. Reserving the whole word — not a prefix — means a
+///   script that reaches for `Param` gets the registry's "reserved" answer
+///   rather than a silent unknown-command, and `TOOL-449` claims the token by
+///   removing this line the day the model exists.
 ///
 /// `ex` *was* here, withdrawn from `ExtrudeCrv` so Extend could take the
 /// token deliberately rather than silently — and `TOOL-277` is Extend
@@ -132,7 +141,13 @@ pub enum AliasPromise {
 /// would be ambiguous with `ExtrudeCrv`, the exact collision the
 /// reservation was filed against), and the taught `ExtrudeCrv` form
 /// stays `extr`.
-pub const RESERVED_TOKENS: &[(&str, &str)] = &[("x", "reserved for Explode (D25)")];
+pub const RESERVED_TOKENS: &[(&str, &str)] = &[
+    ("x", "reserved for Explode (D25)"),
+    (
+        "Param",
+        "reserved for the document-parameter verbs (TOOL-449)",
+    ),
+];
 
 /// Why a command could not be registered.
 #[derive(Clone, Debug, PartialEq, Eq)]

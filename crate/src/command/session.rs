@@ -597,7 +597,7 @@ struct Active {
 /// defaulted.
 ///
 /// Order is the boundary's registration order, for a reader diffing the two.
-const SCRIPT_RUNNABLE: [&str; 20] = [
+const SCRIPT_RUNNABLE: [&str; 21] = [
     "Line",
     "Polyline",
     "Rectangle",
@@ -618,6 +618,7 @@ const SCRIPT_RUNNABLE: [&str; 20] = [
     "Distance",
     "Trim",
     "Extend",
+    "RecipeEdit",
 ];
 
 /// The modal command line.
@@ -3195,13 +3196,13 @@ mod tests {
                 .insert(CommandSpec::new(name).option("Name"))
                 .expect("a performed spec with options");
         }
-        // The twenty tools, registered exactly as the boundary registers them
+        // The twenty-one tools, registered exactly as the boundary registers them
         // — the gate's `the_alias_plan_application_is_silent_over_the_products_table`
         // holds the same list and proves the plan applies clean over it.
         use crate::command::tools::{
             BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Extend,
-            ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Polyline, Rectangle, RotateTool, Trim,
-            WallTool, Window,
+            ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Polyline, RecipeEditTool, Rectangle,
+            RotateTool, Trim, WallTool, Window,
         };
         runner.register::<Line>(&mut registry).expect("Line");
         runner
@@ -3245,6 +3246,9 @@ mod tests {
             .expect("Distance");
         runner.register::<Trim>(&mut registry).expect("Trim");
         runner.register::<Extend>(&mut registry).expect("Extend");
+        runner
+            .register::<RecipeEditTool>(&mut registry)
+            .expect("RecipeEdit");
         apply_alias_plan_and_reservations(&mut registry, &mut |refusal| {
             panic!("the product table must apply clean: {refusal}");
         });

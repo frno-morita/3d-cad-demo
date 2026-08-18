@@ -77,6 +77,7 @@ pub mod offset;
 pub mod opening;
 pub mod polyline;
 pub mod properties;
+pub mod recipe_edit;
 pub mod rectangle;
 pub mod runner;
 pub mod transform;
@@ -97,6 +98,7 @@ pub use offset::Offset;
 pub use opening::{Door, OpeningKind, OpeningTool, Window};
 pub use polyline::Polyline;
 pub use properties::SetPropertyTool;
+pub use recipe_edit::RecipeEditTool;
 pub use rectangle::Rectangle;
 pub use runner::{
     apply_alias_plan_and_reservations, BuildRefusal, Outcome, ToolContext, ToolRunner,
@@ -119,7 +121,7 @@ use crate::kernel::ops::offset::OffsetError;
 use crate::kernel::ops::subtract::SubtractError;
 use crate::kernel::ops::transform::TransformError;
 use crate::kernel::tol::Tolerance;
-use crate::model::{CurveError, DrawnCurveId, ElementId};
+use crate::model::{CurveError, DrawnCurveId, ElementId, RegenError};
 use std::fmt;
 
 /// What was selected when a run started, handed to the tool by
@@ -714,6 +716,16 @@ pub enum ToolError {
     /// involved ("corner 2 lies outside the surveyed tile (40 m × 40 m)"),
     /// which is the diagnosis the user re-draws from.
     Drape(DrapeError),
+    /// The rebuild a recipe edit asked for was refused. Task `TOOL-448`.
+    ///
+    /// Carried whole, on [`Extrude`](ToolError::Extrude)'s precedent:
+    /// [`RegenError`]'s variants are the sentence a user who edited a
+    /// parameter into an illegal value has to read — "the curve this element
+    /// was derived from is gone", "the rebuilt solid has N defect(s)" — and
+    /// flattening them would re-derive what the model already measured. The
+    /// element is untouched either way (`7.3`'s totality), which is the
+    /// refusal's own shape: nothing was recorded, so nothing needs undoing.
+    Regen(RegenError),
     /// The document holds no terrain to drape onto. Task `TOOL-153`.
     ///
     /// Distinct from [`Drape`](ToolError::Drape)'s kernel refusals: this one
@@ -927,6 +939,7 @@ impl fmt::Display for ToolError {
             Self::Subtract(error) => error.fmt(f),
             Self::Offset(error) => error.fmt(f),
             Self::Drape(error) => error.fmt(f),
+            Self::Regen(error) => error.fmt(f),
             Self::NoTerrain => write!(
                 f,
                 "there is no terrain to drape onto; import one with ImportTerrain first"
@@ -1029,6 +1042,12 @@ impl From<DrapeError> for ToolError {
 impl From<TransformError> for ToolError {
     fn from(error: TransformError) -> Self {
         Self::Transform(error)
+    }
+}
+
+impl From<RegenError> for ToolError {
+    fn from(error: RegenError) -> Self {
+        Self::Regen(error)
     }
 }
 

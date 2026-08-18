@@ -92,8 +92,8 @@ use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
     apply_alias_plan_and_reservations, BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool,
     Distance, Door, Drape, Effect, Extend, ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome,
-    Polyline, Rectangle, RotateTool, Selection, SetPropertyTool, ToolContext, ToolRunner, Trim,
-    WallTool, Window,
+    Polyline, RecipeEditTool, Rectangle, RotateTool, Selection, SetPropertyTool, ToolContext,
+    ToolRunner, Trim, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -771,6 +771,13 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // No alias: `SetP` resolves by unique prefix today (`Section` shares
         // only `Se`), and the D12 argument is `SiteLocation`'s.
         runner.register::<SetPropertyTool>(&mut registry),
+        // `TOOL-448`'s `RecipeEdit`: the typed twin of the ObjectPanel's
+        // parametric edit (`Name=` the derived element, `Height=` the new
+        // sweep z), one undo record through `Document::replace_recipe`, a
+        // refusal relayed whole from `RegenError`. One-shot and
+        // options-driven, `SetProperty`'s shape. No alias: `R` reaches
+        // nothing today, and the D12 argument is `Rectangle`'s.
+        runner.register::<RecipeEditTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
