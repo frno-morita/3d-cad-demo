@@ -56,6 +56,26 @@
 //! order: a broken solid usually has several, and fixing them one round trip at a
 //! time is how a rebuild loop turns into an afternoon.
 //!
+//! # The degenerate-edge refusals, and their completeness (TOOL-325)
+//!
+//! This module holds one of the kernel's **two** degenerate-edge refusal sites:
+//! [`validate_solid`] reports [`Defect::DegenerateCurve`] through
+//! [`Curve::is_degenerate`](super::carrier::Curve::is_degenerate) — a refusal at
+//! *adoption*, so no solid built by any route can carry a degenerate edge. The
+//! other is extrude's [`ring_corners`](crate::kernel::ops::extrude), a refusal
+//! at *construction*: producers refuse when an edge is minted, the validator
+//! re-fuses when a solid is adopted, and both run the **same** `linear` band —
+//! note the exception it makes to this module's one tolerance rule above: the
+//! degenerate-curve check is a `linear` question (`line.rs`'s `is_degenerate`
+//! has no `join` form), not a joining one. Three secondary gates run the same
+//! predicate on their own intermediate geometry — transform's `plan_edge`
+//! (refuses a transformed curve that collapsed), and subtract's and section's
+//! `check_chords` (refuse a degenerate 2D chord) — and a producer joining the
+//! kernel must add itself to this inventory. The 2026-08-16 math-soundness
+//! panel (Operations & guarantees seat, chair-verified) audited every channel by
+//! which a segment can reach either refusal and concluded no unmeasured channel
+//! exists; this paragraph is where the tree records it.
+//!
 //! # What is **not** checked, and why it is written down
 //!
 //! The **shell** containment checks are *vertex sampled*: they ask whether the

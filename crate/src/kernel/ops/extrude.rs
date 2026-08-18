@@ -60,6 +60,25 @@
 //! generational arena — a freed slot bumps its generation — so the only way to
 //! keep a failed operation invisible is to fail before starting.
 //!
+//! # The degenerate-edge refusals, and their completeness (TOOL-325)
+//!
+//! This module holds one of the kernel's **two** degenerate-edge refusal sites:
+//! `ring_corners` refuses a profile edge whose line
+//! [`is_degenerate`](crate::kernel::geom::Line3::is_degenerate) on the `linear`
+//! band. The other is [`validate_solid`](crate::kernel::topo::validate::validate_solid),
+//! which re-refuses at adoption through
+//! [`Curve::is_degenerate`](crate::kernel::topo::carrier::Curve::is_degenerate) —
+//! the *same* `linear` band, by the producer/consumer split: producers refuse at
+//! construction, the validator re-fuses at adoption, so no solid built by any
+//! route can carry a degenerate edge. Three secondary gates run the same
+//! predicate on their own intermediate geometry — transform's `plan_edge`
+//! (refuses a transformed curve that collapsed), and subtract's and section's
+//! `check_chords` (refuse a degenerate 2D chord) — and a producer joining the
+//! kernel must add itself to this inventory. The 2026-08-16 math-soundness
+//! panel (Operations & guarantees seat, chair-verified) audited every channel by
+//! which a segment can reach either refusal and concluded no unmeasured channel
+//! exists; this paragraph is where the tree records it.
+//!
 //! [`Solid`]: crate::kernel::topo::Solid
 
 use crate::kernel::geom::contain::{ring_contains, Containment};
