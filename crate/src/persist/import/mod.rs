@@ -20,10 +20,13 @@
 //! shared abstraction over two instances would be the guessed-at coupling the
 //! reservation above refused to build early.
 //!
-//! Nothing here is wired to anything: no boundary, no drag-drop, no
-//! `History::push`. The DXF app hook follows `F2`'s surface; the DEM's is
-//! `F9d`'s wasm seam. Both rows are explicit that this layer is the pure
-//! parser only.
+//! The wiring lives one crate out, in the boundary (`crate-wasm`): `F7a`'s
+//! `importDxf` export routes DXF bytes through [`import_dxf`] and adopts the
+//! drawing with one `History::push`, `F9d`'s `importDem` does the same for a
+//! DEM, and the chrome hands both their bytes — the File-menu entries beside
+//! each other and drag-drop routed by extension. This layer stays the pure
+//! parser it was written as: hostile bytes in, typed refusals out, nothing
+//! here naming the GPU/DOM stack (invariant 1).
 
 mod dem;
 mod dxf;

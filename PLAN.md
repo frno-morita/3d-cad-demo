@@ -448,14 +448,16 @@ and nothing allocates on a count it read out of the file."* That is a category
 difference, not an increment — an imported model you can snap to, cut, and
 export exactly, rather than one you can only look at.
 
-**The precondition is the app hook, and it is why this is not a row yet.** The
-DXF importer's own header records that
-`crate/src/persist/import/mod.rs#Nothing here is wired to anything` — no
-boundary, no drag-drop, no `History::push` — and that the app hook follows `F2`'s
-surface as a separate filing. A second importer landing before the first one is
-reachable from the running app would double the unwired surface rather than
-deliver anything. Wire DXF-in first; IFC-in is then an importer beside it, on a
-seam that has been exercised.
+**The precondition — the app hook — has landed.** `F7a` (2026-08-11) wired the
+DXF importer into the running app: the `importDxf` export routes bytes to
+`import_dxf`, adopts the parsed drawing with one `History::push` (one undo
+record), the File menu carries an Import DXF entry, and drag-drop sniffs `.dxf`
+by extension. (TOOL-343 filed the hook on 2026-08-16 against this section's
+stale citation of the module doc — five days after `F7a` shipped it — and the
+2026-08-16 usability evaluation found no residue; the citation is corrected
+here and in `crate/src/persist/import/mod.rs`'s header.) IFC-in is an importer
+beside it, on the seam `F7a` exercised: sniff-by-extension, a one-call door,
+`History::push` adoption.
 
 Out of scope, unchanged from D25: multi-discipline (MEP, structural analysis,
 rebar), phasing, design options, worksharing. An IFC that carries those lands

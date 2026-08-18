@@ -1,4 +1,4 @@
-### TOOL-343 -- Import DXF from the app: File-menu entry + drag-drop routing the F7 parser through History::push
+### TOOL-343 -- Import DXF from the app: File-menu entry + drag-drop routing the F7 parser through History::push … settled 2026-08-18 (deliverable verified landed as F7a; no residue found — the session corrected the stale prose that mis-filed the row: `crate/src/persist/import/mod.rs`'s module doc and PLAN.md's IFC precondition paragraph)
 
 **STALE — the deliverable landed five days before this row was filed**
 (amended in-row by vega.20260816-203208-f20 on 2026-08-16, the TOOL-305
