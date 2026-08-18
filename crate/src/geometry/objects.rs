@@ -711,12 +711,16 @@ impl<M: DrawableMesh> ObjectStore<M> {
 
     /// The objects a frame draws, in the order it draws them.
     ///
-    /// **One walk, one order, and the position in it is the GPU slot.** The
-    /// per-object uniform buffer is addressed by dynamic offset, so the offsets
-    /// have to be dense; arena iteration is *sparse* the moment anything is
-    /// removed, so an offset derived from the arena index would leave holes and
-    /// reserve capacity for every id ever issued. Enumerating this instead makes
-    /// the buffer cost the live object count.
+    /// **One walk, one order, and the position in this FULL walk is the GPU
+    /// slot** (`TOOL-466`). The per-object uniform buffer is addressed by
+    /// dynamic offset, so the offsets have to be dense in this walk; arena
+    /// iteration is *sparse* the moment anything is removed, so an offset
+    /// derived from the arena index would leave holes and reserve capacity
+    /// for every id ever issued. Enumerating this instead makes the buffer
+    /// cost the live object count. Culling filters the *draws*, never the
+    /// numbering: a culled object keeps its slot, so the persistent uniform
+    /// buffer's cache (whose key has no camera leg) never reads a survivor
+    /// through its predecessor's slot.
     ///
     /// Both of `renderer.rs`'s loops — the uniform write and the draw call —
     /// consume this, which is the point: a filter applied to one and not the

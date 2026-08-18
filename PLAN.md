@@ -275,7 +275,7 @@ so this list is a map, not a schedule:
   (TOOL-448..452, TOOL-482, TOOL-483, TOOL-485), agent harness (TOOL-487),
   generative search (TOOL-494). Solver loops never enter the tape.
 - **Presence** — the Enscape-asymmetric programme: D101's pass chain plus
-  the engine ladder (TOOL-466 slot fix, TOOL-467 damage gating,
+  the engine ladder (TOOL-466 slot fix — done 2026-08-18, TOOL-467 damage gating,
   TOOL-472..477 bundles/instancing/arena/BVH/headless CI), vegetation
   (TOOL-492), tiled terrain (TOOL-493). Performance-first in a browser,
   not a photoreal chase; live GI is a later declared mechanism.

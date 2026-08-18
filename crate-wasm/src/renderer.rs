@@ -117,6 +117,18 @@ const OVERLAY_SLOT: u64 = 1;
 /// slot is the object's *ordinal* in `Scene::draw_order`, and that one walk
 /// feeds both the uniform write and the draw call: an object filtered out of one
 /// and not the other would misalign every offset after it.
+///
+/// # The ordinal is the FULL walk's, culling aside (`TOOL-466`)
+///
+/// The culling filter (`TOOL-148`) removes objects from the *draw* list, never
+/// from the numbering: a culled object keeps its slot, and the uniform write
+/// skips it exactly as the draw does. Numbering by the culled list instead
+/// re-slots every survivor after the first gap while the cache key
+/// (`PERF-1`) still matches — the camera is no input to it — so the frame
+/// draws each survivor with its predecessor's placement, colour and terrain
+/// flag left in the slot it moved into. Capacity is already sized by
+/// `object_count`, the full walk's length, so holding a culled object's slot
+/// costs nothing.
 const FIRST_OBJECT_SLOT: u64 = 2;
 /// How many overlay line vertices fit before the buffer grows. Two per segment;
 /// the wireframe of a 12-edge box is 48, so this covers a modest scene without
@@ -1024,13 +1036,13 @@ impl Renderer {
         let cull_vp = camera.render_view_projection(aspect, origin);
 
         // **One walk, one cull, one drawn set.** The uniform write and the
-        // draw call both consume `drawn` below, enumerated — so the slot is
-        // the position in *this* list, and a culled object takes no slot in
-        // either loop. The two loops agreeing by both enumerating the same
-        // list is the same construction `draw_order`'s doc demands, one filter
-        // later: two loops each re-running the filter would have to agree on
-        // it, which is precisely the divergence the single walk exists to
-        // prevent.
+        // draw call both consume `drawn` below — so the slot is the stable
+        // `draw_order` ordinal each entry carries, and a culled object keeps
+        // its slot while its draw is skipped. The two loops agreeing by both
+        // reading the same list is the same construction `draw_order`'s doc
+        // demands, one filter later: two loops each re-running the filter
+        // would have to agree on it, which is precisely the divergence the
+        // single walk exists to prevent.
         //
         // The test is each object's **render-space** AABB: the mesh's local
         // bounds pushed through its placement and re-enclosed, exactly as
@@ -1045,11 +1057,13 @@ impl Renderer {
         // feeding the cull back into `draw_order` would unpick off-screen
         // geometry, and that edit belongs to a reviewer, not to this row.
         //
-        // One entry per drawn object: the mesh to draw, and the uniform slot's
-        // contents — placement and colour — so the write loop and the draw
-        // loop enumerate one list and cannot disagree about either.
-        let mut drawn: Vec<(&GpuMesh, RenderPlacement, [f32; 4])> = Vec::new();
-        for (_, object, mesh) in scene.draw_order() {
+        // One entry per drawn object: the mesh to draw, its stable
+        // `draw_order` ordinal (its uniform slot — see `FIRST_OBJECT_SLOT`),
+        // and the slot's contents — placement and colour — so the write loop
+        // and the draw loop enumerate one list and cannot disagree about
+        // either.
+        let mut drawn: Vec<(&GpuMesh, u64, RenderPlacement, [f32; 4])> = Vec::new();
+        for (ordinal, (_, object, mesh)) in scene.draw_order().enumerate() {
             let (lo, hi) = mesh.bounds();
             let mut bmin = DVec3::splat(f64::INFINITY);
             let mut bmax = DVec3::splat(f64::NEG_INFINITY);
@@ -1067,7 +1081,12 @@ impl Renderer {
                 bmax = bmax.max(world);
             }
             if aabb_intersects_frustum(cull_vp, bmin, bmax) {
-                drawn.push((mesh, object.placement, object.display.color()));
+                drawn.push((
+                    mesh,
+                    ordinal as u64,
+                    object.placement,
+                    object.display.color(),
+                ));
             }
         }
         self.frame_objects_culled = (scene.draw_order().count() - drawn.len()) as u64;
@@ -1101,24 +1120,24 @@ impl Renderer {
                 OVERLAY_SLOT * self.object_stride,
                 bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
             );
-            // Slot = position in the *culled* walk (`TOOL-148`); see
-            // `FIRST_OBJECT_SLOT` and the `drawn` list above, whose enumeration
-            // the draw loop shares — the two agree because both read this one
-            // list, not because two filters happen to skip the same objects.
+            // Slot = position in the full `draw_order` walk (`TOOL-466`); see
+            // `FIRST_OBJECT_SLOT` and the `drawn` list above, whose entries
+            // carry that ordinal — the write loop and the draw loop agree
+            // because both read this one list, and a culled object keeps its
+            // slot rather than renumbering every survivor after it.
             //
             // The camera is not in `uniform_key`: a pure camera move changes
-            // which slots *exist* (a panned-out object frees its slot for the
-            // next drawn one) but not what any drawn slot holds — placements
-            // and colours are camera-independent — and the persistent buffer
-            // still holds last frame's writes. So an orbit rewrites nothing
-            // here, which is exactly what `PERF-1` bought; the slot each drawn
-            // object lands on may shift, and the value it reads there is the
-            // same one any earlier tenant with the same placement left.
-            for (position, (mesh, placement, color)) in drawn.iter().enumerate() {
+            // *which* slots are drawn but not what any drawn slot holds —
+            // placements and colours are camera-independent — and the
+            // persistent buffer still holds last frame's writes. So an orbit
+            // rewrites nothing here, which is exactly what `PERF-1` bought;
+            // an object that orbits back into the frustum reads the slot its
+            // own ordinal wrote, never a neighbour's.
+            for (mesh, ordinal, placement, color) in &drawn {
                 // Already a render-space placement; see the module header. The
                 // colour rode along in `drawn` from the same object, so the
                 // two cannot come from different tenants of one slot.
-                let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
+                let slot = (ordinal + FIRST_OBJECT_SLOT) * self.object_stride;
                 self.frame_upload_bytes += std::mem::size_of::<ObjectData>() as u64;
                 self.queue.write_buffer(
                     &self.object_buffer,
@@ -1259,8 +1278,8 @@ impl Renderer {
             });
             pass.set_pipeline(&self.prepass_pipeline);
             pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
-            for (position, (mesh, _, _)) in drawn.iter().enumerate() {
-                let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+            for (mesh, ordinal, _, _) in &drawn {
+                let slot = ((ordinal + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
                 pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1369,13 +1388,13 @@ impl Renderer {
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
-            // The same culled walk that wrote the uniforms above, enumerated
-            // the same way, so `position` names the same slot in both loops —
+            // The same culled walk that wrote the uniforms above, read off the
+            // same entries, so `ordinal` names the same slot in both loops —
             // by construction (`drawn` is one list), which is the property
             // `draw_order`'s doc has demanded of every pair of consumers since
             // `2.1`.
-            for (position, (mesh, _, _)) in drawn.iter().enumerate() {
-                let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+            for (mesh, ordinal, _, _) in &drawn {
+                let slot = ((ordinal + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
                 pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
