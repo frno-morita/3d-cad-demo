@@ -1107,6 +1107,11 @@ fn check_hole_containment(
 /// [`Containment`] carries the measured distance because [`ExtrudeError`] has to
 /// tell the user *how close*, which is why this call site reads the three-valued
 /// enum rather than `Option<bool>`.
+///
+/// The ring is read as its **chord polygon**: an arc bulging across a boundary
+/// between corners is invisible to this predicate — an arc-serving caller must
+/// build `FlatEdge::Arc` first (the preconditions checklist at
+/// [`kernel::geom::intersect`](crate::kernel::geom::intersect)).
 fn ring_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
     ring_contains(ring, p, tol)
 }

@@ -2096,6 +2096,11 @@ pub(crate) fn flatten(ring: &[DVec3], flat: impl Fn(DVec3) -> DVec2) -> Vec<DVec
 /// and it imports this name, beside [`frame`] and [`Body`], rather than reaching
 /// into `geom` itself, because what `section` wants is *the predicate this
 /// module's [`Body::covers`] uses*, not a second opinion about a ring.
+///
+/// The ring is read as its **chord polygon**: an arc bulging across a boundary
+/// between corners is invisible to this predicate — an arc-serving caller must
+/// build `FlatEdge::Arc` first (the preconditions checklist at
+/// [`kernel::geom::intersect`](crate::kernel::geom::intersect)).
 pub(crate) fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
     contain::ring_contains(ring, p, tol)
 }
