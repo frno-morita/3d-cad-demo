@@ -1,6 +1,7 @@
-//! Aurora's headless validation and conversion service. Task `TOOL-115`.
+//! Aurora's headless validation, conversion and replay service. Task `TOOL-115`
+//! (the service); [`run`] is `TOOL-295`.
 //!
-//! Two operations over the pure kernel, and a third property that is not an
+//! Three operations over the pure kernel, and a fourth property that is not an
 //! operation at all:
 //!
 //! 1. [`validate`] — decode an uploaded file, run the kernel's own validators
@@ -9,7 +10,12 @@
 //! 2. [`convert`] — decode, check, and re-emit through one of `persist`'s
 //!    writers: `.aurora` (re-encoded canonically), glTF binary, IFC, OBJ, STL or
 //!    plan DXF.
-//! 3. **The version gate is carried honestly.** A file written by a newer Aurora
+//! 3. [`run`] — replay a typed command script (the seat's own command language)
+//!    over a document through the real `Session` coroutine, and hand back the
+//!    re-run document or a typed refusal naming the failing line. A script
+//!    cannot produce a state the app cannot: there is one parser, one session
+//!    and one runner, and both seats share them.
+//! 4. **The version gate is carried honestly.** A file written by a newer Aurora
 //!    is [`Refusal::SchemaTooNew`], not structural confusion — see "Two version
 //!    gates" below.
 //!
@@ -87,6 +93,7 @@ mod json;
 mod refusal;
 mod report;
 mod request;
+mod run;
 mod validate;
 
 pub use convert::{convert, convert_with, Conversion, ConvertOptions};
@@ -94,4 +101,5 @@ pub use format::{sniff, InputFormat, OutputFormat};
 pub use refusal::Refusal;
 pub use report::{Finding, FindingKind, Outcome, Report, Summary};
 pub use request::{Request, MAX_INPUT_BYTES};
+pub use run::{run, RunError, RunOutcome, MAX_SCRIPT_BYTES};
 pub use validate::validate;

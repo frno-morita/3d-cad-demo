@@ -579,6 +579,47 @@ struct Active {
     options: Vec<CommandOption>,
 }
 
+/// The commands a headless driver may let a script start (`TOOL-295`), by
+/// canonical name: exactly the tools the boundary's `command_registry`
+/// registers (`register::<T>`), and **none of the performed specs** it inserts
+/// beside them (`Undo`, `SelAll`, `ImportTerrain`, `Contour`, `Units`, …),
+/// which no handler exists for outside the browser.
+///
+/// **Written here, beside the rule that consumes it, for the gate's own
+/// reason.** The boundary's table is the one `TOOL-50`'s gate scans; this is
+/// the same list read from the driver side, and the two are kept from
+/// diverging by `crate/tests/registry_reachability.rs` — which builds the
+/// boundary's registry *reproduced on the host* and asserts it applies clean —
+/// and by the tests in this module, which assert every name here resolves to a
+/// tool there and every performed name does not. A tool added to the product
+/// is not script-runnable until this list names it, which is deliberate: the
+/// list is the review point where "can be driven headlessly" is decided, not
+/// defaulted.
+///
+/// Order is the boundary's registration order, for a reader diffing the two.
+const SCRIPT_RUNNABLE: [&str; 20] = [
+    "Line",
+    "Polyline",
+    "Rectangle",
+    "Circle",
+    "Box",
+    "ExtrudeCrv",
+    "Move",
+    "Copy",
+    "Rotate",
+    "CPlane",
+    "Offset",
+    "Drape",
+    "ContourLabel",
+    "Wall",
+    "Door",
+    "Window",
+    "Levels",
+    "Distance",
+    "Trim",
+    "Extend",
+];
+
 /// The modal command line.
 ///
 /// Owns the registry, the active construction plane, the last point, the
@@ -720,6 +761,36 @@ impl Session {
     /// The registry this session resolves against.
     pub const fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// What a headless host may let a script start (`TOOL-295`).
+    ///
+    /// **The session refuses nothing here; it advertises.** A headless driver
+    /// — `aurora-service run` — holds no `App`, so the commands the boundary
+    /// performs by method call (`Undo`, `SelAll`, `ImportTerrain`, `Contour`,
+    /// `Units`, …) have no handler behind them, and a script line naming one
+    /// would hang the coroutine: the session `Started` it, no tool answers, and
+    /// the script stalls waiting for a prompt that never comes. The honest
+    /// answer is given *before* the line is started, and this is the one place
+    /// the boundary's own table is named beside the rule, so a command added
+    /// there and not here is caught by the tests in this file, not by a stalled
+    /// script.
+    ///
+    /// The rule is the runner's, restated: **a command is script-runnable iff a
+    /// tool answers to it.** Everything else the registry resolves — the
+    /// performed specs the boundary's `command_registry` inserts beside its
+    /// `register::<T>` calls — is seat-only, and a driver refuses it by name
+    /// rather than discovering the stall. The two seats each keep their half:
+    /// the boundary keeps refusing to register a spec with no tool behind it
+    /// (its "a name becomes typeable" rule), and this seam keeps a script from
+    /// starting a performed command that looks, from the registry alone, like
+    /// any other.
+    pub fn script_runnable(&self, id: CommandId) -> bool {
+        SCRIPT_RUNNABLE.iter().any(|name| {
+            self.registry
+                .get(id)
+                .is_some_and(|spec| spec.name() == *name)
+        })
     }
 
     /// The active construction plane.
@@ -3080,5 +3151,129 @@ mod tests {
         assert!(((end - start).length() - 5.0).abs() <= 1e-12);
         assert_eq!(session.last_point(), Some(end));
         assert_eq!(session.mode(), Mode::Idle);
+    }
+
+    // -- the script-runnable seam (`TOOL-295`) ------------------------------
+
+    /// The boundary's performed commands — the specs `command_registry`
+    /// inserts *without* a tool behind them — as the reachability gate's
+    /// host-side reproduction registers them. Kept beside the runnable list so
+    /// a reader sees both halves of the rule in one place: a script may start
+    /// exactly what a tool answers to.
+    const SCRIPT_REFUSED: [&str; 11] = [
+        "ZoomExtents",
+        "Delete",
+        "Hide",
+        "Show",
+        "SelAll",
+        "SelNone",
+        "Undo",
+        "Redo",
+        "Units",
+        "Level",
+        "SiteLocation",
+        // `ImportTerrain`, `Contour`, `Section`, `Commands` need option-bearing
+        // specs; registered below, by name.
+    ];
+
+    /// Every name the seam advertises is real, and every performed command is
+    /// not on it — the two halves of the no-drift rule, checked against a
+    /// registry built the way the boundary builds its own (the reachability
+    /// gate's reproduced table, alias plan and reservations applied).
+    #[test]
+    fn the_script_runnable_list_matches_the_boundary_table() {
+        use crate::command::tools::{apply_alias_plan_and_reservations, ToolRunner};
+        let mut registry = Registry::new();
+        let mut runner = ToolRunner::new();
+        for name in SCRIPT_REFUSED {
+            registry
+                .insert(CommandSpec::new(name))
+                .expect("a performed spec");
+        }
+        for name in ["ImportTerrain", "Contour", "Section", "Commands"] {
+            registry
+                .insert(CommandSpec::new(name).option("Name"))
+                .expect("a performed spec with options");
+        }
+        // The twenty tools, registered exactly as the boundary registers them
+        // — the gate's `the_alias_plan_application_is_silent_over_the_products_table`
+        // holds the same list and proves the plan applies clean over it.
+        use crate::command::tools::{
+            BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Extend,
+            ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Polyline, Rectangle, RotateTool, Trim,
+            WallTool, Window,
+        };
+        runner.register::<Line>(&mut registry).expect("Line");
+        runner
+            .register::<Polyline>(&mut registry)
+            .expect("Polyline");
+        runner
+            .register::<Rectangle>(&mut registry)
+            .expect("Rectangle");
+        runner.register::<Circle>(&mut registry).expect("Circle");
+        runner.register::<BoxTool>(&mut registry).expect("BoxTool");
+        runner
+            .register::<ExtrudeCrv>(&mut registry)
+            .expect("ExtrudeCrv");
+        runner
+            .register::<MoveTool>(&mut registry)
+            .expect("MoveTool");
+        runner
+            .register::<CopyTool>(&mut registry)
+            .expect("CopyTool");
+        runner
+            .register::<RotateTool>(&mut registry)
+            .expect("RotateTool");
+        runner
+            .register::<CPlaneTool>(&mut registry)
+            .expect("CPlaneTool");
+        runner.register::<Offset>(&mut registry).expect("Offset");
+        runner.register::<Drape>(&mut registry).expect("Drape");
+        runner
+            .register::<ContourLabelTool>(&mut registry)
+            .expect("ContourLabelTool");
+        runner
+            .register::<WallTool>(&mut registry)
+            .expect("WallTool");
+        runner.register::<Door>(&mut registry).expect("Door");
+        runner.register::<Window>(&mut registry).expect("Window");
+        runner
+            .register::<LevelTool>(&mut registry)
+            .expect("LevelTool");
+        runner
+            .register::<Distance>(&mut registry)
+            .expect("Distance");
+        runner.register::<Trim>(&mut registry).expect("Trim");
+        runner.register::<Extend>(&mut registry).expect("Extend");
+        apply_alias_plan_and_reservations(&mut registry, &mut |refusal| {
+            panic!("the product table must apply clean: {refusal}");
+        });
+
+        let session = Session::new(registry);
+        let mut runnable = 0;
+        for (id, spec) in session.registry().iter() {
+            let expected = SCRIPT_RUNNABLE.contains(&spec.name());
+            assert_eq!(
+                session.script_runnable(id),
+                expected,
+                "`{}` is {}script-runnable",
+                spec.name(),
+                if expected { "not " } else { "" }
+            );
+            runnable += usize::from(expected);
+        }
+        assert_eq!(
+            runnable,
+            SCRIPT_RUNNABLE.len(),
+            "every advertised name resolved to a distinct registered command"
+        );
+        // And the refused half is present to be refused: the list above is not
+        // a filter that happens to match nothing.
+        for name in SCRIPT_REFUSED {
+            assert!(
+                session.registry().iter().any(|(_, s)| s.name() == name),
+                "{name} should be registered (performed) and refused to scripts"
+            );
+        }
     }
 }

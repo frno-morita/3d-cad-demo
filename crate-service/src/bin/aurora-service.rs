@@ -1,18 +1,20 @@
 //! `aurora-service` — the reference transport: a body on standard input, a
-//! response on standard output. Task `TOOL-115`.
+//! response on standard output. Task `TOOL-115`; the `run` verb is `TOOL-295`.
 //!
 //! ```text
 //! aurora-service validate < model.aurora
 //! aurora-service validate --format dxf --join 1e-5 < site.dxf
 //! aurora-service convert --to glb < model.aurora > model.glb
+//! aurora-service run doc.aurora script.txt > out.aurora
 //! ```
 //!
 //! **This is a driver, not the interface.** The service is
-//! [`aurora_service::validate`] and [`aurora_service::convert`], two pure
-//! functions from bytes to a value; an HTTP handler or a queue worker calls
-//! exactly the same pair and owns its own socket. What this file adds is the
-//! smallest transport that can be deployed and scripted without one — which is
-//! also the one a container's `HEALTHCHECK` and a CI step can use.
+//! [`aurora_service::validate`], [`aurora_service::convert`] and
+//! [`aurora_service::run`], pure functions from bytes to a value; an HTTP
+//! handler or a queue worker calls exactly the same three and owns its own
+//! socket. What this file adds is the smallest transport that can be deployed
+//! and scripted without one — which is also the one a container's
+//! `HEALTHCHECK` and a CI step can use.
 //!
 //! A `[[bin]]` rather than an example, unlike `crate/examples/check.rs`: that
 //! tool is a shell convenience inside the kernel's own package, and a service
@@ -22,11 +24,12 @@
 //!
 //! | code | meaning |
 //! | --- | --- |
-//! | 0 | the body was read and every check passed; a conversion was written |
+//! | 0 | the body was read and every check passed; a conversion was written; a script ran |
 //! | 1 | standard input could not be read, or standard output could not be written |
 //! | 2 | wrong arguments |
 //! | 3 | the body was refused, or the report has findings |
 //! | 4 | the document is sound and the writer refused it |
+//! | 5 | the script was refused: the report on standard error names the line |
 //!
 //! The numbers are `check.rs`'s numbers on purpose: 1 and 2 mean what they mean
 //! in both tools, and 3 and 4 stay separate because a finding means the model is
@@ -40,10 +43,12 @@
 //! compatibility surface (invariant 8), so the accepted forms are deliberately
 //! narrow — adding one later is compatible, removing one is not:
 //!
-//! - Exactly one operation, positional, first.
+//! - Exactly one operation, positional, first. `run` takes two positionals:
+//!   the document and the script, in that order (the thing it runs *over*,
+//!   then the thing it runs).
 //! - `--flag value` only. `--flag=value` is reserved, not accepted.
-//! - `convert` requires `--to`; `validate` refuses it, rather than ignoring a
-//!   flag somebody expected to do something.
+//! - `convert` requires `--to`; `validate` and `run` refuse it, rather than
+//!   ignoring a flag somebody expected to do something.
 //! - A binary conversion is **never** written to a terminal. Redirect it.
 
 use std::ffi::{OsStr, OsString};
@@ -53,7 +58,7 @@ use std::process::ExitCode;
 
 use aurora::kernel::tol::Tolerance;
 use aurora_service::{
-    convert_with, validate, ConvertOptions, InputFormat, OutputFormat, Refusal, Request,
+    convert_with, run, validate, ConvertOptions, InputFormat, OutputFormat, Refusal, Request,
     MAX_INPUT_BYTES,
 };
 
@@ -66,6 +71,14 @@ fn main() -> ExitCode {
             return ExitCode::from(WRONG_ARGUMENTS);
         }
     };
+
+    // `run` reads its two positionals from the filesystem rather than the
+    // body: the transport's stdin is one stream, and a run has two inputs.
+    // Both are read before either is sized, so a missing script is the
+    // refusal that prints rather than an unreadable-document one.
+    if let Operation::Run = invocation.operation {
+        return run_verb(&invocation);
+    }
 
     // The size limit is read BEFORE the body is buffered, which is what the
     // constant is for: one more byte than the limit is enough to know the body
@@ -127,7 +140,90 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // Handled above, before the body is read: `run` has two inputs and
+        // stdin is one stream. The arm is unreachable and stays written
+        // because `Operation` is this file's own enum.
+        Operation::Run => unreachable!("run is handled before the body is read"),
     }
+}
+
+/// The `run` verb: two paths in, one document (or a refusal report) out.
+///
+/// The document goes to standard output on success — it is the run's product,
+/// as the converted bytes are `convert`'s. The **report** goes to standard
+/// error always: a replay log is a side-channel, and a pipeline that wants
+/// only the document is not made to parse around it. On a refusal the report
+/// names the line, and standard output stays empty, so a consumer never
+/// mistakes a failure for a document.
+fn run_verb(invocation: &Invocation) -> ExitCode {
+    let (document_path, script_path) = match (&invocation.document, &invocation.script) {
+        (Some(document), Some(script)) => (document, script),
+        _ => {
+            // `parse` enforces this; the arm is here so the failure is a
+            // sentence and not a panic if the grammar ever widens.
+            eprintln!("run wants a document and a script, in that order");
+            eprintln!("{USAGE}");
+            return ExitCode::from(WRONG_ARGUMENTS);
+        }
+    };
+    let body = match std::fs::read(document_path) {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!(
+                "cannot read the document {}: {error}",
+                document_path.display()
+            );
+            return ExitCode::from(UNREADABLE);
+        }
+    };
+    let script = match std::fs::read(script_path) {
+        Ok(script) => script,
+        Err(error) => {
+            eprintln!("cannot read the script {}: {error}", script_path.display());
+            return ExitCode::from(UNREADABLE);
+        }
+    };
+
+    let mut request = Request::new(&body).with_limit(invocation.limit);
+    if let Some(format) = invocation.format {
+        request = request.declaring(format);
+    }
+    let outcome = run(&request, &script);
+    if let Err(error) = write_err(outcome.to_json().as_bytes()) {
+        eprintln!("cannot write the report: {error}");
+        return ExitCode::from(UNREADABLE);
+    }
+    match outcome.error() {
+        None => {
+            let bytes = outcome.document().unwrap_or_default();
+            if std::io::stdout().is_terminal() {
+                eprintln!(
+                    "the re-run document is binary and standard output is a terminal: redirect \
+                     it to a file ({} byte(s) not written)",
+                    bytes.len()
+                );
+                return ExitCode::from(WRONG_ARGUMENTS);
+            }
+            match write_out(bytes) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("cannot write the re-run document: {error}");
+                    ExitCode::from(UNREADABLE)
+                }
+            }
+        }
+        Some(_) => ExitCode::from(SCRIPT_REFUSED),
+    }
+}
+
+/// Standard error, flushed — the report's path, kept apart from `write_out`'s
+/// so a pipeline's two streams never share a buffer's fate.
+fn write_err(bytes: &[u8]) -> std::io::Result<()> {
+    let stderr = std::io::stderr();
+    let mut err = stderr.lock();
+    err.write_all(bytes)?;
+    err.write_all(b"\n")?;
+    err.flush()
 }
 
 /// Standard input could not be read, or standard output could not be written.
@@ -138,13 +234,17 @@ const WRONG_ARGUMENTS: u8 = 2;
 const DAMAGED: u8 = 3;
 /// The document is sound; the writer refused it.
 const EXPORT_REFUSED: u8 = 4;
+/// The script was refused; the report names the line.
+const SCRIPT_REFUSED: u8 = 5;
 
 /// What `--help` would print, and what a refusal prints under itself.
 const USAGE: &str = "usage: aurora-service validate [--format <aurora|dxf|ifc>] \
                      [--join <metres>] [--limit <bytes>] < body\n       \
                      aurora-service convert --to <aurora|dxf|glb|ifc|obj|stl> \
                      [--format <aurora|dxf|ifc>] [--join <metres>] [--limit <bytes>] \
-                     [--layers <per-level|per-class>] < body > out";
+                     [--layers <per-level|per-class>] < body > out\n       \
+                     aurora-service run <document.aurora> <script.txt> \
+                     [--format <aurora|dxf|ifc>] [--limit <bytes>] > out.aurora";
 
 /// Which refusal maps to which failure.
 ///
@@ -171,17 +271,19 @@ fn write_out(bytes: &[u8]) -> std::io::Result<()> {
     out.flush()
 }
 
-/// The two operations.
+/// The three operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     /// Check the body and print a JSON report.
     Validate,
     /// Convert the body and write the result.
     Convert(OutputFormat),
+    /// Replay a typed script over a document and write the result.
+    Run,
 }
 
 /// One parsed command line.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Invocation {
     operation: Operation,
     format: Option<InputFormat>,
@@ -189,6 +291,10 @@ struct Invocation {
     limit: usize,
     /// The export options the flags named; all-default when none did.
     options: ConvertOptions,
+    /// `run`'s document path.
+    document: Option<std::path::PathBuf>,
+    /// `run`'s script path.
+    script: Option<std::path::PathBuf>,
 }
 
 /// Why a command line was refused.
@@ -219,8 +325,10 @@ enum Bad {
     UnknownLayers(String),
     /// `convert` with no `--to`.
     NoOutputFormat,
-    /// `validate` with a `--to`.
+    /// `validate` or `run` with a `--to`.
     OutputWithoutConversion,
+    /// `run` with anything but its two positionals.
+    RunArguments,
 }
 
 impl fmt::Display for Bad {
@@ -254,7 +362,10 @@ impl fmt::Display for Bad {
             ),
             Self::NoOutputFormat => f.write_str("convert needs --to"),
             Self::OutputWithoutConversion => {
-                f.write_str("--to belongs to convert; validate reads the body and writes a report")
+                f.write_str("--to belongs to convert; validate and run have one output")
+            }
+            Self::RunArguments => {
+                f.write_str("run wants exactly two arguments: <document.aurora> <script.txt>")
             }
         }
     }
@@ -283,6 +394,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
     let mut join: Option<f64> = None;
     let mut limit = MAX_INPUT_BYTES;
     let mut options = ConvertOptions::default();
+    let mut positionals: Vec<OsString> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -316,20 +428,46 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
             _ if is_flag(&arg) => {
                 return Err(Bad::UnknownFlag(arg.to_string_lossy().into_owned()));
             }
-            _ if operation.is_some() => return Err(Bad::TwoOperations),
-            Some("validate") => operation = Some("validate"),
-            Some("convert") => operation = Some("convert"),
-            _ => {
-                return Err(Bad::UnknownOperation(arg.to_string_lossy().into_owned()));
+            // The operation is the first word. `run` takes positionals after
+            // it (its document and script); for the other verbs a second word
+            // is the two-operations refusal it always was.
+            Some(word) if operation.is_none() => {
+                if !matches!(word, "validate" | "convert" | "run") {
+                    return Err(Bad::UnknownOperation(word.to_string()));
+                }
+                operation = Some(match word {
+                    "validate" => "validate",
+                    "convert" => "convert",
+                    _ => "run",
+                });
             }
+            // A verb is never a positional: `run validate s.txt` is two
+            // operations, not a document called `validate`.
+            Some("validate" | "convert" | "run") => return Err(Bad::TwoOperations),
+            _ if operation == Some("run") => positionals.push(arg),
+            _ => return Err(Bad::TwoOperations),
         }
     }
 
     let operation = match (operation.ok_or(Bad::NoOperation)?, to) {
         ("convert", Some(to)) => Operation::Convert(to),
         ("convert", None) => return Err(Bad::NoOutputFormat),
+        ("run", None) => Operation::Run,
         (_, Some(_)) => return Err(Bad::OutputWithoutConversion),
         (_, None) => Operation::Validate,
+    };
+
+    // `run` takes exactly two positionals — the document and the script, in
+    // that order — and nothing else takes any. A third positional is the
+    // wrong-arguments refusal, not a guess at which two were meant.
+    let (document, script) = match (&operation, positionals.len()) {
+        (Operation::Run, 2) => (
+            Some(std::path::PathBuf::from(&positionals[0])),
+            Some(std::path::PathBuf::from(&positionals[1])),
+        ),
+        (Operation::Run, _) => return Err(Bad::RunArguments),
+        (_, 0) => (None, None),
+        (_, _) => return Err(Bad::TwoOperations),
     };
 
     // Only the identity tolerance is settable. The other two stay at the
@@ -350,6 +488,8 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, Bad> {
         tolerance,
         limit,
         options,
+        document,
+        script,
     })
 }
 
@@ -416,6 +556,53 @@ mod tests {
                 .expect("no flag")
                 .options,
             ConvertOptions::default()
+        );
+
+        // `run`: its two positionals, in order, flags anywhere (TOOL-295).
+        let run = parse(args(&["run", "doc.aurora", "script.txt"])).expect("a run");
+        assert_eq!(run.operation, Operation::Run);
+        assert_eq!(
+            run.document.as_deref(),
+            Some(std::path::Path::new("doc.aurora"))
+        );
+        assert_eq!(
+            run.script.as_deref(),
+            Some(std::path::Path::new("script.txt"))
+        );
+        let run = parse(args(&["run", "doc.aurora", "--limit", "1024", "s.txt"]))
+            .expect("a run with a flag between the positionals");
+        assert_eq!(run.limit, 1024);
+        assert_eq!(run.script.as_deref(), Some(std::path::Path::new("s.txt")));
+    }
+
+    /// `run`'s grammar is narrow like the others': exactly two positionals,
+    /// and `--to` is convert's alone.
+    #[test]
+    fn the_run_verb_refuses_what_it_cannot_mean() {
+        assert_eq!(
+            parse(args(&["run"])),
+            Err(Bad::RunArguments),
+            "no document, no script"
+        );
+        assert_eq!(
+            parse(args(&["run", "doc.aurora"])),
+            Err(Bad::RunArguments),
+            "no script"
+        );
+        assert_eq!(
+            parse(args(&["run", "a.aurora", "b.txt", "c.txt"])),
+            Err(Bad::RunArguments),
+            "a third positional is not guessed at"
+        );
+        assert_eq!(
+            parse(args(&["run", "doc.aurora", "s.txt", "--to", "glb"])),
+            Err(Bad::OutputWithoutConversion),
+            "--to is convert's; a run writes what a run writes"
+        );
+        assert_eq!(
+            parse(args(&["run", "validate", "s.txt"])),
+            Err(Bad::TwoOperations),
+            "a verb is not a positional"
         );
     }
 
