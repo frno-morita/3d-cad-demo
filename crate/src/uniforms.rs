@@ -147,9 +147,25 @@ pub struct Globals {
     /// which is what keeps the constructor's signature — and its callers in
     /// `crate/tests/gate.rs` — unchanged.
     ///
-    /// Last field for `clip_plane`'s reason: everything before it keeps its
-    /// offset, so the three WGSL declarations move in one mechanical edit.
+    /// Placed after `clip_plane` for its reason: everything before it keeps
+    /// its offset, so the WGSL declarations move in one mechanical edit.
     pub contour: [f32; 4],
+    /// **Clip -> render** space: the exact f64 inverse of [`Globals::view_proj`],
+    /// narrowed once (`TOOL-411`). The SSAO pass reconstructs a render-space
+    /// position from `(uv, depth)` with it — and because it is the inverse of
+    /// the *whole* view-projection, the reconstruction is correct under both
+    /// projections [`CameraProjection`](crate::camera::CameraProjection)
+    /// offers, perspective and orthographic, with no per-mode branch.
+    ///
+    /// Inverted **in f64, before narrowing**: inverting the narrowed matrix
+    /// would compound f32 rounding through the adjugate; inverting the f64
+    /// product and narrowing the result keeps the same one-narrowing rule the
+    /// forward matrix follows (invariant 2).
+    ///
+    /// Last field for `clip_plane`'s reason: everything before it keeps its
+    /// offset, so the five WGSL declarations and `crate-wasm/tests/shaders.rs`'s
+    /// size assertion move in one mechanical edit.
+    pub inv_view_proj: [[f32; 4]; 4],
 }
 
 impl Globals {
@@ -185,6 +201,10 @@ impl Globals {
         // `translate(+offset)` is render -> model, the inverse of
         // `RenderOrigin::to_render`, applied before the caller's model -> clip.
         let view_proj = view_proj * DMat4::from_translation(offset);
+        // Inverted here, in f64, from the render-space product — the one
+        // matrix the SSAO reconstruction must undo (`TOOL-411`). See the
+        // field doc for why the inversion precedes the narrowing.
+        let inv_view_proj = view_proj.inverse();
         // Normalise in f64: the light direction is a unit vector the shader
         // relies on, and normalising after narrowing would leave it off by the
         // f32 rounding of each component.
@@ -232,6 +252,7 @@ impl Globals {
             render_origin: [o.x, o.y, o.z, 0.0],
             clip_plane,
             contour: [0.0; 4],
+            inv_view_proj: inv_view_proj.as_mat4().to_cols_array_2d(),
         }
     }
 
@@ -380,7 +401,8 @@ pub const OBJECT_BLOCK: UniformBlock = UniformBlock {
     },
 };
 
-/// Every bound resource the pipelines in this crate declare.
+/// Every bound uniform **buffer** the pipelines in this crate declare; the
+/// non-buffer resources (textures, samplers) live in [`RESOURCE_BINDINGS`].
 ///
 /// The gate reads this list in the direction that matters: **every** binding a
 /// shader declares must appear here, with the same declared type. The converse
@@ -392,12 +414,111 @@ pub const OBJECT_BLOCK: UniformBlock = UniformBlock {
 /// cannot check is a field that drifts.
 pub const UNIFORM_BLOCKS: [UniformBlock; 2] = [GLOBALS_BLOCK, OBJECT_BLOCK];
 
-/// How many bind groups a pipeline layout declares.
+/// The class of one bound non-buffer resource, as WGSL declares it
+/// (`TOOL-411`). The gate matches a shader's global variable against this by
+/// naga type *shape* rather than by name — texture and sampler types are
+/// anonymous on the WGSL side, so a name field would compare nothing.
 ///
-/// **Derived from [`UNIFORM_BLOCKS`], never written down.** A literal here
-/// would be a third copy of the group indices, which is the defect this whole
-/// table exists to remove. A second binding added to an existing group does not
-/// raise it; a block in a new group does.
+/// Three variants because the AO chain binds exactly these three shapes; a
+/// later consumer adds what it needs (a comparison sampler for TOOL-412's
+/// shadow receive is the named next tenant) — adding a variant is
+/// backwards-compatible, so D12 does not ask for one early.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResourceKind {
+    /// `texture_depth_2d`, sampled (not multisampled).
+    DepthTexture,
+    /// `texture_2d<f32>`, sampled (not multisampled).
+    ColorTexture,
+    /// `sampler` (filtering, never comparison).
+    FilteringSampler,
+}
+
+/// One bound non-buffer resource: what it is and where every pipeline that
+/// binds it must put it. The slot is **globally unique across both tables** —
+/// one flat `(group, binding)` namespace even though the AO pipelines use
+/// different bind group layouts — so the gate can stay a single lookup and two
+/// pipelines can never teach one slot two meanings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ResourceBinding {
+    pub kind: ResourceKind,
+    pub slot: BindSlot,
+}
+
+/// The SSAO pass's scene depth input (`TOOL-411`): the 1x prepass depth.
+/// Group 1 (beside [`OBJECT_BLOCK`]'s slot, never over it): the SSAO pipeline
+/// layout is `[globals, ssao-inputs]`, so its inputs live at group 1 with
+/// bindings starting at 1 — binding 0 there stays [`ObjectData`]'s in the one
+/// flat namespace.
+pub const AO_PREPASS_DEPTH_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::DepthTexture,
+    slot: BindSlot {
+        group: 1,
+        binding: 1,
+    },
+};
+
+/// The SSAO pass's normal input (`TOOL-411`): the 1x prepass normal target.
+pub const AO_PREPASS_NORMAL_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::ColorTexture,
+    slot: BindSlot {
+        group: 1,
+        binding: 2,
+    },
+};
+
+/// The blur pass's input (`TOOL-411`): the raw AO the SSAO pass wrote. Group 0
+/// with bindings from 1, for the SSAO inputs' reason — binding 0 at group 0
+/// stays [`Globals`]'s slot in the flat namespace, though the blur pipeline
+/// (layout `[blur-inputs]`) binds no globals at all.
+pub const AO_RAW_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::ColorTexture,
+    slot: BindSlot {
+        group: 0,
+        binding: 1,
+    },
+};
+
+/// The blur pass's bilinear sampler (`TOOL-411`): four taps placed between
+/// texel centers read a 4x4 neighbourhood through the filter.
+pub const AO_SAMPLER_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::FilteringSampler,
+    slot: BindSlot {
+        group: 0,
+        binding: 2,
+    },
+};
+
+/// The blurred AO map the mesh shader composites (`TOOL-411`), multiplying
+/// the hemispheric ambient term only. Group 2: the mesh/grid/overlay pipeline
+/// layout grows to `[globals, object, ao-map]`, and grid/overlay simply do not
+/// declare the third group — AO touches solids alone.
+pub const AO_MAP_BINDING: ResourceBinding = ResourceBinding {
+    kind: ResourceKind::ColorTexture,
+    slot: BindSlot {
+        group: 2,
+        binding: 0,
+    },
+};
+
+/// Every bound non-buffer resource, the [`UNIFORM_BLOCKS`] contract one shape
+/// over (`TOOL-411`): every texture or sampler a shader declares must appear
+/// here with the same kind at the same slot. `renderer.rs` builds its AO bind
+/// group layouts from these constants; `crate-wasm/tests/shaders.rs` compares
+/// every shader against them.
+pub const RESOURCE_BINDINGS: [ResourceBinding; 5] = [
+    AO_PREPASS_DEPTH_BINDING,
+    AO_PREPASS_NORMAL_BINDING,
+    AO_RAW_BINDING,
+    AO_SAMPLER_BINDING,
+    AO_MAP_BINDING,
+];
+
+/// How many bind groups the widest pipeline layout declares.
+///
+/// **Derived from [`UNIFORM_BLOCKS`] and [`RESOURCE_BINDINGS`], never written
+/// down.** A literal here would be a third copy of the group indices, which is
+/// the defect this whole table exists to remove. A second binding added to an
+/// existing group does not raise it; a block in a new group does.
 pub const BIND_GROUP_COUNT: usize = {
     let mut highest = 0u32;
     let mut i = 0;
@@ -406,6 +527,13 @@ pub const BIND_GROUP_COUNT: usize = {
             highest = UNIFORM_BLOCKS[i].slot.group;
         }
         i += 1;
+    }
+    let mut j = 0;
+    while j < RESOURCE_BINDINGS.len() {
+        if RESOURCE_BINDINGS[j].slot.group > highest {
+            highest = RESOURCE_BINDINGS[j].slot.group;
+        }
+        j += 1;
     }
     highest as usize + 1
 };
@@ -512,7 +640,7 @@ pub const OVERLAY_VERTEX_LAYOUT: VertexLayout = VertexLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::OrbitCamera;
+    use crate::camera::{OrbitCamera, Projection};
     use glam::{Mat4, Vec3};
 
     /// A coordinate a surveyor would hand you, deliberately not a power of two:
@@ -656,19 +784,32 @@ mod tests {
     fn no_two_uniform_blocks_share_a_slot() {
         // The gate resolves a shader's `@group`/`@binding` by looking it up in
         // `UNIFORM_BLOCKS`, so two blocks at one slot would make the first
-        // silently shadow the second and the second unverifiable.
-        for (i, a) in UNIFORM_BLOCKS.iter().enumerate() {
-            for b in &UNIFORM_BLOCKS[i + 1..] {
+        // silently shadow the second and the second unverifiable. Since
+        // `TOOL-411` the same holds across BOTH tables: the resource bindings
+        // share the one flat `(group, binding)` namespace with the uniform
+        // blocks, and a texture landing on `ObjectData`'s slot would teach one
+        // slot two meanings the per-kind lookups cannot see.
+        let mut slots: Vec<(BindSlot, String)> = UNIFORM_BLOCKS
+            .iter()
+            .map(|block| (block.slot, block.wgsl_type.to_string()))
+            .collect();
+        slots.extend(
+            RESOURCE_BINDINGS
+                .iter()
+                .map(|resource| (resource.slot, format!("{:?}", resource.kind))),
+        );
+        for (i, (a_slot, a_name)) in slots.iter().enumerate() {
+            for (b_slot, b_name) in &slots[i + 1..] {
                 assert_ne!(
-                    a.slot, b.slot,
-                    "`{}` and `{}` are both declared at {:?}",
-                    a.wgsl_type, b.wgsl_type, a.slot
+                    a_slot, b_slot,
+                    "`{a_name}` and `{b_name}` are both declared at {a_slot:?}"
                 );
             }
         }
-        // Derived, so this is the check that it derives the value the pipeline
-        // layout must have rather than merely some value.
-        assert_eq!(BIND_GROUP_COUNT, 2);
+        // Derived, so this is the check that it derives the value the widest
+        // pipeline layout must have rather than merely some value: the AO map
+        // at group 2 is what takes it past the two uniform groups (TOOL-411).
+        assert_eq!(BIND_GROUP_COUNT, 3);
     }
 
     #[test]
@@ -682,8 +823,8 @@ mod tests {
 
     #[test]
     fn uniform_sizes_are_as_expected() {
-        // 4x4 matrix + 6 vec4 = 64 + 96 = 160 bytes.
-        assert_eq!(std::mem::size_of::<Globals>(), 160);
+        // 2 4x4 matrices + 6 vec4 = 128 + 96 = 224 bytes.
+        assert_eq!(std::mem::size_of::<Globals>(), 224);
         // 4x4 matrix + 2 vec4 = 64 + 32 = 96 bytes.
         assert_eq!(std::mem::size_of::<ObjectData>(), 96);
     }
@@ -760,6 +901,70 @@ mod tests {
         assert!(globals.camera_pos.iter().all(|v| v.is_finite()));
         assert!(globals.light_dir.iter().all(|v| v.is_finite()));
         assert!(globals.render_origin.iter().all(|v| v.is_finite()));
+        assert!(globals
+            .inv_view_proj
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn the_uploaded_inverse_reconstructs_a_projected_point_under_both_projections() {
+        // The SSAO pass's whole reconstruction (`TOOL-411`): a render-space
+        // point projected by the uploaded `view_proj` must come back from its
+        // NDC through the uploaded `inv_view_proj` — run with the f32 values
+        // the shader actually gets, as the fragment stage would. Both
+        // projection modes, because the inverse of the whole product is the
+        // one construction that needs no per-mode branch, and only running
+        // both proves that.
+        let origin = site_origin();
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let camera = OrbitCamera {
+                target: SITE,
+                projection,
+                ..Default::default()
+            };
+            let globals = Globals::new(
+                camera.view_projection(1.6),
+                origin,
+                camera.eye(),
+                DVec3::Z,
+                [0.0; 4],
+                None,
+            );
+            let forward = Mat4::from_cols_array_2d(&globals.view_proj);
+            let inverse = Mat4::from_cols_array_2d(&globals.inv_view_proj);
+
+            // A point on the model, in render space — near the NDC centre,
+            // where a frame's geometry actually is.
+            let render = origin.to_render(SITE + DVec3::new(2.0, 1.0, 1.5)).as_vec3();
+            let clip = forward * render.extend(1.0);
+            assert!(
+                clip.w > 0.0,
+                "{projection:?}: the fixture point projects behind the eye"
+            );
+            let ndc = clip.truncate() / clip.w;
+            // As `ssao.wgsl` does it: inverse times (ndc, 1), then the
+            // perspective divide.
+            let back = inverse * ndc.extend(1.0);
+            assert!(
+                back.w.abs() > 1.0e-12,
+                "{projection:?}: reconstruction divided by ~zero"
+            );
+            let reconstructed = back.truncate() / back.w;
+            // 5 cm, not tighter: the render-space point sits up to ~512 m from
+            // the origin (the 1024 m snap's half-cell), and the f32
+            // project-then-invert roundtrip loses ~1e-5 relative — ~1 cm
+            // measured at this fixture. The shader is not hurt by the absolute
+            // term: its occlusion test consumes *differences* of neighbouring
+            // reconstructions, where the smoothly-varying rounding cancels,
+            // and its self-occlusion guard is a world-space normal offset
+            // applied before projection, not an absolute threshold.
+            assert!(
+                (reconstructed - render).abs().max_element() < 5.0e-2,
+                "{projection:?}: reconstructed {reconstructed:?}, expected {render:?}"
+            );
+        }
     }
 
     #[test]

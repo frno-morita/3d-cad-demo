@@ -60,12 +60,19 @@ use aurora::geometry::overlay::{FrameCache, OverlayKey, UniformKey};
 use aurora::geometry::{primitives, OverlayLines};
 use aurora::kernel::tess::RenderOrigin;
 use aurora::uniforms::{
-    align_to, Globals, ObjectData, BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK,
-    OVERLAY_VERTEX_LAYOUT,
+    align_to, Globals, ObjectData, ResourceBinding, ResourceKind, AO_MAP_BINDING,
+    AO_PREPASS_DEPTH_BINDING, AO_PREPASS_NORMAL_BINDING, AO_RAW_BINDING, AO_SAMPLER_BINDING,
+    BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK, OVERLAY_VERTEX_LAYOUT,
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const PREFERRED_SAMPLE_COUNT: u32 = 4;
+/// The SSAO chain's target formats (`TOOL-411`). Normals at unorm8, encoded
+/// `n * 0.5 + 0.5` — plenty of resolution to orient an occlusion hemisphere —
+/// and occlusion as a single unorm8 factor in `[0, 1]`. Both formats are
+/// core-WebGPU renderable and filterable, so no feature gate moves with them.
+const AO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// Half-extent of the ground plane the grid is drawn on, in metres.
 const GROUND_HALF_EXTENT: f32 = 2_000.0;
 /// Grid line spacing: 1 m minor, 10 m major.
@@ -186,12 +193,33 @@ pub struct Renderer {
 
     /// The sky-gradient backdrop (TOOL-409): a fullscreen triangle drawn
     /// first, over an EMPTY pipeline layout — it binds no uniform block and no
-    /// vertex buffer, so it is the one pipeline `create_pipeline` does not
-    /// build (that helper's contract is exactly the shared layout plus one
-    /// vertex buffer).
+    /// vertex buffer, so `create_pipeline` does not build it (that helper's
+    /// contract is exactly a shared-shape layout plus one vertex buffer).
     background_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    /// The SSAO chain (`TOOL-411`), in pass order. The prepass re-draws the
+    /// culled walk at 1x into depth+normal targets (the main pass is
+    /// multisampled straight to a resolve, so an AO pass has no 1x inputs
+    /// without it); the SSAO pass estimates occlusion from that pair; the
+    /// blur smooths it into the map `mesh.wgsl` composites. All three run at
+    /// 1x — per-sample AO is explicitly not wanted (the brief's accepted
+    /// quality trade), and the main pass stays exactly as multisampled as it
+    /// was.
+    prepass_pipeline: wgpu::RenderPipeline,
+    ssao_pipeline: wgpu::RenderPipeline,
+    ao_blur_pipeline: wgpu::RenderPipeline,
+    /// The blur's bilinear sampler. Size-independent, so it lives beside the
+    /// pipelines rather than in [`AoResources`], which `resize` rebuilds.
+    ao_sampler: wgpu::Sampler,
+    /// The AO bind group layouts, kept because `resize` must rebuild the
+    /// bind groups in [`AoResources`] around fresh size-dependent views.
+    ssao_inputs_layout: wgpu::BindGroupLayout,
+    blur_inputs_layout: wgpu::BindGroupLayout,
+    mesh_ao_layout: wgpu::BindGroupLayout,
+    /// The size-dependent half of the chain; see [`AoResources`] and
+    /// [`create_ao_resources`], the helper `TOOL-412` reuses.
+    ao: AoResources,
     /// Overlay lines occluded by solids: wireframe, selection outlines.
     overlay_pipeline: wgpu::RenderPipeline,
     /// Overlay lines drawn through solids: gumball handles, snap markers.
@@ -482,6 +510,33 @@ impl Renderer {
             INITIAL_OBJECT_CAPACITY,
         );
 
+        // --- The AO chain's bind group layouts (`TOOL-411`) ---
+        //
+        // Entries come from `uniforms::RESOURCE_BINDINGS`'s constants, the
+        // same table `crate-wasm/tests/shaders.rs` holds the shaders to —
+        // the group/binding literal never appears here, exactly as the
+        // uniform blocks' never do.
+        let ssao_inputs_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aurora-ssao-inputs-layout"),
+                entries: &[
+                    resource_layout_entry(&AO_PREPASS_DEPTH_BINDING),
+                    resource_layout_entry(&AO_PREPASS_NORMAL_BINDING),
+                ],
+            });
+        let blur_inputs_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aurora-ao-blur-inputs-layout"),
+                entries: &[
+                    resource_layout_entry(&AO_RAW_BINDING),
+                    resource_layout_entry(&AO_SAMPLER_BINDING),
+                ],
+            });
+        let mesh_ao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurora-mesh-ao-layout"),
+            entries: &[resource_layout_entry(&AO_MAP_BINDING)],
+        });
+
         // --- Pipelines ---
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aurora-mesh-shader"),
@@ -505,12 +560,46 @@ impl Renderer {
             [None; BIND_GROUP_COUNT];
         bind_group_layouts[GLOBALS_BLOCK.slot.group as usize] = Some(&globals_layout);
         bind_group_layouts[OBJECT_BLOCK.slot.group as usize] = Some(&object_bind_group_layout);
+        // The AO map rides the shared layout at its own group (`TOOL-411`):
+        // mesh.wgsl reads it, grid/overlay simply never declare the group —
+        // which is what keeps AO off the grid and the UI by construction.
+        bind_group_layouts[AO_MAP_BINDING.slot.group as usize] = Some(&mesh_ao_layout);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurora-pipeline-layout"),
             bind_group_layouts: &bind_group_layouts,
             immediate_size: 0,
         });
+
+        // The prepass binds only the two uniform groups: no AO map exists
+        // yet when it runs, and a two-entry layout spares its pass a
+        // pointless third bind (`TOOL-411`).
+        let prepass_group_layouts: [Option<&wgpu::BindGroupLayout>; 2] =
+            [Some(&globals_layout), Some(&object_bind_group_layout)];
+        let prepass_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("aurora-ao-prepass-layout"),
+                bind_group_layouts: &prepass_group_layouts,
+                immediate_size: 0,
+            });
+        // SSAO reads globals (the matrices) plus the prepass pair at group 1;
+        // the blur reads only its own inputs at group 0. Group indices are
+        // the table's — see the `uniforms::AO_*_BINDING` docs for why the
+        // slots sit beside the uniform blocks' rather than over them.
+        let ssao_group_layouts: [Option<&wgpu::BindGroupLayout>; 2] =
+            [Some(&globals_layout), Some(&ssao_inputs_layout)];
+        let ssao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aurora-ssao-layout"),
+            bind_group_layouts: &ssao_group_layouts,
+            immediate_size: 0,
+        });
+        let blur_group_layouts: [Option<&wgpu::BindGroupLayout>; 1] = [Some(&blur_inputs_layout)];
+        let ao_blur_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("aurora-ao-blur-layout"),
+                bind_group_layouts: &blur_group_layouts,
+                immediate_size: 0,
+            });
 
         let mesh_pipeline = create_pipeline(
             &device,
@@ -590,6 +679,64 @@ impl Renderer {
         let background_pipeline =
             create_background_pipeline(&device, format, sample_count, DEPTH_FORMAT);
 
+        // --- The SSAO chain's pipelines (`TOOL-411`) ---
+        let prepass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurora-ao-prepass-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao_prepass.wgsl").into()),
+        });
+        let prepass_pipeline = create_pipeline(
+            &device,
+            "aurora-ao-prepass-pipeline",
+            &prepass_pipeline_layout,
+            &prepass_shader,
+            AO_NORMAL_FORMAT,
+            // 1x by design: these targets are what the AO estimate reads,
+            // and per-sample AO is explicitly out of scope.
+            1,
+            // The mesh pipeline's geometry premises exactly — same vertex
+            // buffer, same cull, same depth test — writing normals instead
+            // of light.
+            PipelineOptions {
+                vertex_layout: vertex_layout(),
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                blend: Some(wgpu::BlendState::REPLACE),
+                depth_write: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                cull_back: true,
+            },
+        );
+        let ssao_pipeline = create_fullscreen_pipeline(
+            &device,
+            "aurora-ssao-pipeline",
+            &ssao_pipeline_layout,
+            include_str!("shaders/ssao.wgsl"),
+            AO_FORMAT,
+        );
+        let ao_blur_pipeline = create_fullscreen_pipeline(
+            &device,
+            "aurora-ao-blur-pipeline",
+            &ao_blur_pipeline_layout,
+            include_str!("shaders/ssao_blur.wgsl"),
+            AO_FORMAT,
+        );
+        let ao_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aurora-ao-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let ao = create_ao_resources(
+            &device,
+            width,
+            height,
+            &ssao_inputs_layout,
+            &blur_inputs_layout,
+            &mesh_ao_layout,
+            &ao_sampler,
+        );
+
         let overlay_buffer = create_overlay_buffer(&device, INITIAL_OVERLAY_CAPACITY);
 
         let ground = GpuMesh::upload(
@@ -609,6 +756,14 @@ impl Renderer {
             background_pipeline,
             mesh_pipeline,
             grid_pipeline,
+            prepass_pipeline,
+            ssao_pipeline,
+            ao_blur_pipeline,
+            ao_sampler,
+            ssao_inputs_layout,
+            blur_inputs_layout,
+            mesh_ao_layout,
+            ao,
             overlay_pipeline,
             overlay_on_top_pipeline,
             globals_buffer,
@@ -666,6 +821,17 @@ impl Renderer {
             width,
             height,
             self.sample_count,
+        );
+        // The AO chain's targets track the surface (`TOOL-411`): AO is
+        // per-pixel of the frame, so a stale size would smear or crop it.
+        self.ao = create_ao_resources(
+            &self.device,
+            width,
+            height,
+            &self.ssao_inputs_layout,
+            &self.blur_inputs_layout,
+            &self.mesh_ao_layout,
+            &self.ao_sampler,
         );
     }
 
@@ -1050,6 +1216,112 @@ impl Renderer {
         // the tally lives here and lands on `self.frame_draw_calls` after the
         // block ends.
         let mut draw_calls = 0u64;
+
+        // --- The SSAO chain (`TOOL-411`): three 1x passes before the main
+        // pass, same encoder ---
+        //
+        // Prepass: the SAME culled walk the main pass draws, enumerated the
+        // same way over the same uniform slots — the one-list construction
+        // `drawn` exists for — into the 1x depth+normal pair. A solid absent
+        // here but drawn in the main pass would read AO from whatever
+        // occupied its pixels, so the two loops consuming one list is
+        // correctness, not tidiness.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurora-ao-prepass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ao.prepass_normal_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Encoded +Z. Cosmetic: the SSAO pass early-outs on
+                        // cleared depth before it reads a normal.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.5,
+                            g: 0.5,
+                            b: 1.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.ao.prepass_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.prepass_pipeline);
+            pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
+            for (position, (mesh, _, _)) in drawn.iter().enumerate() {
+                let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+                pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                draw_calls += 1;
+            }
+        }
+        // AO estimate: fullscreen over the prepass pair, into the raw target.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurora-ssao-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ao.ao_raw_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Covered by the fullscreen triangle; white = open is
+                        // the honest value for the frame that never draws it.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssao_pipeline);
+            pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
+            pass.set_bind_group(
+                AO_PREPASS_DEPTH_BINDING.slot.group,
+                &self.ao.ssao_inputs,
+                &[],
+            );
+            pass.draw(0..3, 0..1);
+            draw_calls += 1;
+        }
+        // 4-tap blur into the map the mesh shader composites.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurora-ao-blur-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ao.ao_map_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ao_blur_pipeline);
+            pass.set_bind_group(AO_RAW_BINDING.slot.group, &self.ao.blur_inputs, &[]);
+            pass.draw(0..3, 0..1);
+            draw_calls += 1;
+        }
+
         {
             // With MSAA we render into the multisampled target and resolve into
             // the surface; without it we draw to the surface directly.
@@ -1090,6 +1362,10 @@ impl Renderer {
             draw_calls += 1;
 
             pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
+            // The blurred AO map (`TOOL-411`), set once for the pass: the
+            // shared layout carries it for every pipeline after the backdrop,
+            // and only mesh.wgsl declares — so reads — the group.
+            pass.set_bind_group(AO_MAP_BINDING.slot.group, &self.ao.mesh_ao, &[]);
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
@@ -1296,6 +1572,201 @@ fn create_background_pipeline(
         }),
         multisample: wgpu::MultisampleState {
             count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// One bind group layout entry from the table's description of it
+/// (`TOOL-411`). The WGSL-facing half of a resource binding is plain data in
+/// `uniforms.rs` — invariant 1 keeps `wgpu` out of that module — so this is
+/// the one place the two vocabularies meet, one arm per [`ResourceKind`].
+fn resource_layout_entry(resource: &ResourceBinding) -> wgpu::BindGroupLayoutEntry {
+    let ty = match resource.kind {
+        ResourceKind::DepthTexture => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        ResourceKind::ColorTexture => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        ResourceKind::FilteringSampler => {
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+        }
+    };
+    wgpu::BindGroupLayoutEntry {
+        binding: resource.slot.binding,
+        // Every resource in the table feeds a fragment stage; a vertex-stage
+        // consumer widens this when one exists.
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    }
+}
+
+/// The SSAO chain's size-dependent half (`TOOL-411`): the 1x prepass
+/// depth/normal pair, the raw and blurred occlusion targets, and the three
+/// bind groups that read them. Rebuilt whole on resize — the bind groups
+/// reference the views, so neither half outlives the other.
+///
+/// **The prepass pair is the D12 room this row leaves**: `TOOL-412`'s shadow
+/// receive and any later post-processing (outline modes, presentation
+/// depth-of-field) read the same 1x depth/normal targets. Reuse
+/// [`create_ao_resources`] — it is already sized with the surface — rather
+/// than minting a second set.
+struct AoResources {
+    prepass_depth_view: wgpu::TextureView,
+    prepass_normal_view: wgpu::TextureView,
+    ao_raw_view: wgpu::TextureView,
+    ao_map_view: wgpu::TextureView,
+    /// Group for `ssao.wgsl`: the prepass pair.
+    ssao_inputs: wgpu::BindGroup,
+    /// Group for `ssao_blur.wgsl`: raw AO plus the bilinear sampler.
+    blur_inputs: wgpu::BindGroup,
+    /// Group for `mesh.wgsl`: the blurred map.
+    mesh_ao: wgpu::BindGroup,
+}
+
+/// Build [`AoResources`] at the surface's size. The target-creation helper
+/// the brief names: one call site owns formats, usage and dimensions, so a
+/// later consumer of the prepass targets sizes with the surface by
+/// construction.
+fn create_ao_resources(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    ssao_inputs_layout: &wgpu::BindGroupLayout,
+    blur_inputs_layout: &wgpu::BindGroupLayout,
+    mesh_ao_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> AoResources {
+    let target = |label: &str, format: wgpu::TextureFormat| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                // 1x throughout: the whole chain is the brief's accepted
+                // quality trade, and only the main pass multisamples.
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let prepass_depth_view = target("aurora-ao-prepass-depth", DEPTH_FORMAT);
+    let prepass_normal_view = target("aurora-ao-prepass-normal", AO_NORMAL_FORMAT);
+    let ao_raw_view = target("aurora-ao-raw", AO_FORMAT);
+    let ao_map_view = target("aurora-ao-map", AO_FORMAT);
+
+    let ssao_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aurora-ssao-inputs"),
+        layout: ssao_inputs_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: AO_PREPASS_DEPTH_BINDING.slot.binding,
+                resource: wgpu::BindingResource::TextureView(&prepass_depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: AO_PREPASS_NORMAL_BINDING.slot.binding,
+                resource: wgpu::BindingResource::TextureView(&prepass_normal_view),
+            },
+        ],
+    });
+    let blur_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aurora-ao-blur-inputs"),
+        layout: blur_inputs_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: AO_RAW_BINDING.slot.binding,
+                resource: wgpu::BindingResource::TextureView(&ao_raw_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: AO_SAMPLER_BINDING.slot.binding,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let mesh_ao = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aurora-mesh-ao"),
+        layout: mesh_ao_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: AO_MAP_BINDING.slot.binding,
+            resource: wgpu::BindingResource::TextureView(&ao_map_view),
+        }],
+    });
+
+    AoResources {
+        prepass_depth_view,
+        prepass_normal_view,
+        ao_raw_view,
+        ao_map_view,
+        ssao_inputs,
+        blur_inputs,
+        mesh_ao,
+    }
+}
+
+/// A 1x fullscreen post pipeline (`TOOL-411`): no vertex buffer (the triangle
+/// comes from `@builtin(vertex_index)`, `background.wgsl`'s construction), no
+/// depth attachment, REPLACE blend. Not [`create_pipeline`] for the
+/// background pipeline's reason, minus its depth state — the AO passes render
+/// to bare colour targets, so their pipelines declare no depth at all.
+fn create_fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    source: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 1,
             mask: !0,
             alpha_to_coverage_enabled: false,
         },

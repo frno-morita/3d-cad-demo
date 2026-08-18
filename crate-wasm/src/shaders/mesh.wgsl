@@ -111,6 +111,10 @@ struct Globals {
     // y = every Nth ring is an index contour; z/w reserved. See the constants
     // above for the look.
     contour: vec4<f32>,
+    // Clip -> render space (TOOL-411). Unused here — the SSAO pass is the
+    // consumer — but the block must match the Rust `Globals` byte for byte,
+    // size included (crate-wasm/tests/shaders.rs).
+    inv_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {
@@ -124,6 +128,13 @@ struct ObjectData {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(1) @binding(0) var<uniform> object: ObjectData;
+// The blurred screen-space ambient-occlusion map (TOOL-411), 1x while this
+// pass is multisampled — one factor per pixel, shared by every sample of it,
+// which is the accepted quality trade (the brief rules out per-sample AO).
+// Bound at uniforms.rs's AO_MAP_BINDING; grid.wgsl and overlay.wgsl do not
+// declare this group, which is what keeps AO off the reference grid and the
+// UI overlay by construction.
+@group(2) @binding(0) var ao_map: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -168,6 +179,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Hemispheric ambient: brighter and cooler from above (+Z).
     let hemi = mix(GROUND_FILL_COLOR, SKY_FILL_COLOR, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
 
+    // Screen-space ambient occlusion (TOOL-411): one factor for this pixel,
+    // multiplying the AMBIENT term only. The key light and its specular stay
+    // un-occluded — AO on direct light is physically wrong and reads muddy
+    // (the brief's constraint, stated where the sum happens).
+    let ao = textureLoad(ao_map, vec2<i32>(in.clip_position.xy), 0).r;
+
     let diffuse = max(dot(n, l), 0.0);
 
     let h = normalize(l + v);
@@ -175,7 +192,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Both the diffuse key and its highlight carry the key's warm tint; the
     // fill carries the sky's cool one. See the rig header.
-    var lit = in.color * (hemi + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
+    var lit = in.color * (hemi * ao + diffuse * KEY_STRENGTH * KEY_COLOR) + specular * KEY_COLOR;
 
     // Terrain contour rings (TOOL-410): derived per fragment from the mesh
     // being drawn, so they cannot go stale, and gated on data -- the object's

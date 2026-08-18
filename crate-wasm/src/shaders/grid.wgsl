@@ -71,6 +71,10 @@ struct Globals {
     // The terrain contour display (TOOL-410), declared unused here for the
     // same one-buffer reason. mesh.wgsl consumes it; the grid rings nothing.
     contour: vec4<f32>,
+    // Clip -> render space (TOOL-411), declared unused for the same reason:
+    // the SSAO pass consumes it, and the grid is deliberately outside the AO
+    // chain — blended reference geometry neither occludes nor receives.
+    inv_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {

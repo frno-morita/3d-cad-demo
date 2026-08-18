@@ -1,0 +1,1 @@
+TOOL-436	TOOL-411	crate-wasm/src/shaders/ssao.wgsl	Verify TOOL-411 SSAO frame cost on the seeded scene: /perf at 1080p, 2 ms budget (the brief's acceptance; frameDrawCalls rises by drawn+2) -- needs a browser+GPU, so the user runs the measurement; if over budget an agent tunes AO_SAMPLE_COUNT / AO_RADIUS_M in ssao.wgsl

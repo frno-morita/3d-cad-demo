@@ -32,6 +32,10 @@ struct Globals {
     // The terrain contour display (TOOL-410), declared unused for the same
     // one-buffer reason: mesh.wgsl consumes it, overlay lines never ring.
     contour: vec4<f32>,
+    // Clip -> render space (TOOL-411), declared unused for the same
+    // one-buffer reason: the SSAO pass consumes it, and overlay lines are UI
+    // — they neither occlude nor receive ambient occlusion.
+    inv_view_proj: mat4x4<f32>,
 };
 
 struct ObjectData {

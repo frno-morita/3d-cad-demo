@@ -87,7 +87,8 @@ use std::mem::{offset_of, size_of};
 use std::path::PathBuf;
 
 use aurora::uniforms::{
-    Globals, ObjectData, VertexLayout, MESH_VERTEX_LAYOUT, OVERLAY_VERTEX_LAYOUT, UNIFORM_BLOCKS,
+    Globals, ObjectData, ResourceKind, VertexLayout, MESH_VERTEX_LAYOUT, OVERLAY_VERTEX_LAYOUT,
+    RESOURCE_BINDINGS, UNIFORM_BLOCKS,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Binding, Module, ScalarKind, StructMember, TypeInner};
@@ -116,9 +117,9 @@ fn renderer_src() -> String {
     format!("{}/src/renderer.rs", manifest_dir())
 }
 
-/// The entry point names `renderer.rs` passes to `create_pipeline` for all three
-/// pipelines. Renaming one in WGSL validates cleanly and then fails at pipeline
-/// creation, in the browser, with nothing on the host to notice.
+/// The entry point names `renderer.rs` asks every pipeline for. Renaming one
+/// in WGSL validates cleanly and then fails at pipeline creation, in the
+/// browser, with nothing on the host to notice.
 const ENTRY_POINTS: [(&str, naga::ShaderStage); 2] = [
     ("vs_main", naga::ShaderStage::Vertex),
     ("fs_main", naga::ShaderStage::Fragment),
@@ -431,11 +432,60 @@ struct BindCheck {
     findings: Vec<String>,
 }
 
-/// Compare every `@group`/`@binding` a shader declares against the table.
+/// The [`ResourceKind`] a WGSL global variable declares, or `None` when it is
+/// not a texture or sampler — a uniform block, matched by struct name against
+/// `UNIFORM_BLOCKS` instead (`TOOL-411`).
+///
+/// Anything image- or sampler-shaped the table has no kind for **panics**
+/// rather than returning `None`: a storage texture, an arrayed or
+/// multisampled binding, or a comparison sampler (TOOL-412's named tenant)
+/// falling through to the uniform path would be reported as an anonymous
+/// struct mismatch, which is a nonsense message for a real defect.
+fn resource_kind(
+    name: &str,
+    module: &Module,
+    ty: naga::Handle<naga::Type>,
+) -> Option<ResourceKind> {
+    match &module.types[ty].inner {
+        TypeInner::Image {
+            dim: naga::ImageDimension::D2,
+            arrayed: false,
+            class,
+        } => match class {
+            naga::ImageClass::Depth { multi: false } => Some(ResourceKind::DepthTexture),
+            naga::ImageClass::Sampled {
+                kind: ScalarKind::Float,
+                multi: false,
+            } => Some(ResourceKind::ColorTexture),
+            other => panic!(
+                "{name}: a 2d image binding of class {other:?} has no `ResourceKind` \
+                 arm -- extend uniforms.rs's table and this match together"
+            ),
+        },
+        TypeInner::Sampler { comparison: false } => Some(ResourceKind::FilteringSampler),
+        TypeInner::Sampler { comparison: true } => panic!(
+            "{name}: comparison samplers have no `ResourceKind` arm yet -- \
+             TOOL-412's shadow receive is the named tenant; extend the table \
+             in uniforms.rs and this match together"
+        ),
+        TypeInner::Image { .. } => panic!(
+            "{name}: a non-2d or arrayed image binding has no `ResourceKind` \
+             arm -- extend uniforms.rs's table and this match together"
+        ),
+        _ => None,
+    }
+}
+
+/// Compare every `@group`/`@binding` a shader declares against the tables:
+/// uniform blocks against `UNIFORM_BLOCKS` by struct name, textures and
+/// samplers against `RESOURCE_BINDINGS` by type shape (`TOOL-411` — texture
+/// and sampler types are anonymous in WGSL, so there is no name to compare).
+/// The two namespaces are kept collision-free by `uniforms.rs`'s own
+/// slot-uniqueness test, which is what lets each lookup stay per-kind.
 ///
 /// **One direction only, deliberately.** Every binding the shader declares must
-/// be in the table with the same struct type — otherwise the pipeline layout
-/// has no such slot, or has a different block there. The converse is *not*
+/// be in a table with the same type — otherwise the pipeline layout
+/// has no such slot, or has a different resource there. The converse is *not*
 /// required: a shader need not bind every group, so a future overlay-only
 /// shader that skips `ObjectData` stays clean rather than being told to add a
 /// uniform it does not read.
@@ -449,6 +499,28 @@ fn bind_slot_findings(name: &str, module: &Module) -> BindCheck {
         };
         bound += 1;
         let variable_name = variable.name.as_deref().unwrap_or("<unnamed>");
+
+        if let Some(kind) = resource_kind(name, module, variable.ty) {
+            match RESOURCE_BINDINGS.iter().find(|resource| {
+                resource.slot.group == binding.group && resource.slot.binding == binding.binding
+            }) {
+                None => findings.push(format!(
+                    "{name}: `{variable_name}` is bound at @group({}) @binding({}), \
+                     which uniforms.rs declares no resource for -- the pipeline \
+                     layout has no such slot, so pipeline creation fails in the \
+                     browser",
+                    binding.group, binding.binding
+                )),
+                Some(resource) if resource.kind != kind => findings.push(format!(
+                    "{name}: @group({}) @binding({}) is {:?} in uniforms.rs, but \
+                     `{variable_name}` declares {kind:?}",
+                    binding.group, binding.binding, resource.kind
+                )),
+                Some(_) => {}
+            }
+            continue;
+        }
+
         let declared = module.types[variable.ty]
             .name
             .as_deref()
@@ -501,9 +573,14 @@ const BACKGROUND_VERTEX_LAYOUT: VertexLayout = VertexLayout {
 /// second finding.
 fn bound_vertex_layout(name: &str) -> &'static VertexLayout {
     match name {
-        "background.wgsl" => &BACKGROUND_VERTEX_LAYOUT,
+        // The AO estimate and its blur are fullscreen passes over
+        // `@builtin(vertex_index)`, background.wgsl's construction (TOOL-411).
+        "background.wgsl" | "ssao.wgsl" | "ssao_blur.wgsl" => &BACKGROUND_VERTEX_LAYOUT,
         "overlay.wgsl" => &OVERLAY_VERTEX_LAYOUT,
-        "mesh.wgsl" | "grid.wgsl" => &MESH_VERTEX_LAYOUT,
+        // The AO prepass re-draws the mesh pipeline's own vertex buffer
+        // (TOOL-411), so it answers to the same layout — colour included,
+        // declared there and unused.
+        "mesh.wgsl" | "grid.wgsl" | "ssao_prepass.wgsl" => &MESH_VERTEX_LAYOUT,
         unknown => panic!(
             "{unknown} is reached by a pipeline (the pairing test proves it) but \
              this test does not know which vertex buffer that pipeline binds. \
@@ -643,25 +720,30 @@ fn every_shader_declares_the_entry_points_the_renderer_asks_for() {
     }
 }
 
-/// Whether a shader declares the two uniform blocks — the same explicit,
+/// Which uniform blocks a shader declares — the same explicit,
 /// no-`_`-fallback shape as [`bound_vertex_layout`], for the same reason: a
 /// new shader must say which side it is on, in this file, where the claim is
-/// checked.
+/// checked. A list rather than the pre-`TOOL-411` bool because the SSAO pass
+/// binds `Globals` without `ObjectData` — it draws no object.
 ///
-/// `background.wgsl` is bound over an EMPTY pipeline layout and reads no
-/// uniform, so there is no buffer for a struct mismatch to misread — and the
-/// test below asserts it declares NEITHER struct, so a binding quietly added
-/// there must flip this arm (and the layout in `renderer.rs`) to get past the
+/// `background.wgsl` is bound over an EMPTY pipeline layout and
+/// `ssao_blur.wgsl` over a textures-only one; neither reads a uniform, so
+/// there is no buffer for a struct mismatch to misread — and the test below
+/// asserts each declares NO listed struct, so a binding quietly added there
+/// must extend this arm (and the layout in `renderer.rs`) to get past the
 /// gate rather than shipping a declaration nothing compares.
-fn declares_uniform_blocks(name: &str) -> bool {
+fn declared_uniform_blocks(name: &str) -> &'static [&'static str] {
     match name {
-        "background.wgsl" => false,
-        "mesh.wgsl" | "grid.wgsl" | "overlay.wgsl" => true,
+        "background.wgsl" | "ssao_blur.wgsl" => &[],
+        "mesh.wgsl" | "grid.wgsl" | "overlay.wgsl" | "ssao_prepass.wgsl" => {
+            &["Globals", "ObjectData"]
+        }
+        "ssao.wgsl" => &["Globals"],
         unknown => panic!(
             "{unknown} is reached by a pipeline (the pairing test proves it) but \
-             this test does not know whether that pipeline's layout provides the \
-             uniform blocks. Add an arm above: `true` if the shader declares \
-             `Globals`/`ObjectData`, `false` if its pipeline layout is empty.\n\n\
+             this test does not know which uniform blocks that pipeline's layout \
+             provides. Add an arm above listing the structs the shader declares \
+             (empty for a pipeline layout with no uniform buffer).\n\n\
              Do NOT add a `_` fallback here -- an unlisted shader asserted \
              against nothing reports green forever."
         ),
@@ -687,6 +769,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
                 ("render_origin", offset_of!(Globals, render_origin)),
                 ("clip_plane", offset_of!(Globals, clip_plane)),
                 ("contour", offset_of!(Globals, contour)),
+                ("inv_view_proj", offset_of!(Globals, inv_view_proj)),
             ],
         },
         UniformLayout {
@@ -703,26 +786,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
     let mut compared = 0usize;
     for (name, source) in shader_sources() {
         let module = parse_and_validate(&name, &source);
-
-        if !declares_uniform_blocks(&name) {
-            // The absence is asserted, not assumed: a struct declared here
-            // without flipping `declares_uniform_blocks` would otherwise be a
-            // declaration this gate never compares — drift with a green light.
-            for UniformLayout { wgsl_name, .. } in &expected {
-                assert!(
-                    !module
-                        .types
-                        .iter()
-                        .any(|(_, ty)| ty.name.as_deref() == Some(*wgsl_name)),
-                    "{name} declares `{wgsl_name}` but `declares_uniform_blocks` \
-                     says it binds no uniform block, so nothing would compare \
-                     that declaration against the Rust layout. Flip the arm \
-                     there (and give the pipeline the shared layout) or drop \
-                     the struct."
-                );
-            }
-            continue;
-        }
+        let declared = declared_uniform_blocks(&name);
 
         for UniformLayout {
             wgsl_name: struct_name,
@@ -730,6 +794,24 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
             fields,
         } in &expected
         {
+            if !declared.contains(struct_name) {
+                // The absence is asserted, not assumed: a struct declared here
+                // without extending `declared_uniform_blocks` would otherwise
+                // be a declaration this gate never compares — drift with a
+                // green light.
+                assert!(
+                    !module
+                        .types
+                        .iter()
+                        .any(|(_, ty)| ty.name.as_deref() == Some(*struct_name)),
+                    "{name} declares `{struct_name}` but `declared_uniform_blocks` \
+                     does not list it, so nothing would compare that declaration \
+                     against the Rust layout. Extend the arm there (and give the \
+                     pipeline the layout) or drop the struct."
+                );
+                continue;
+            }
+
             let (members, span) = wgsl_struct(&name, &module, struct_name);
             compared += 1;
 
@@ -760,11 +842,14 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
         }
     }
 
-    // Anti-vacuity: three shaders declare both blocks. If `shader_sources` or
-    // the declaration scan ever went quiet, this is the line that says so.
+    // Anti-vacuity: mesh, grid, overlay and the AO prepass declare both
+    // blocks; the SSAO pass declares `Globals` alone (TOOL-411). If
+    // `shader_sources` or the declaration scan ever went quiet, this is the
+    // line that says so.
     assert_eq!(
-        compared, 6,
-        "expected to compare 2 uniform structs in each of 3 shaders, compared {compared}"
+        compared, 9,
+        "expected to compare 9 uniform struct declarations across the shaders, \
+         compared {compared}"
     );
 }
 
@@ -792,13 +877,14 @@ fn wgsl_vertex_inputs_match_the_vertex_layout_the_pipeline_binds() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: eight attributes across mesh/grid/overlay, and none in
-    // background (its pipeline binds no buffer, and `attribute_findings`
-    // against the empty table refuses any input it grew). A check that
-    // compared nothing reports clean forever.
+    // Anti-vacuity: eleven attributes across mesh/grid/overlay plus the AO
+    // prepass (TOOL-411), and none in the fullscreen passes (their pipelines
+    // bind no buffer, and `attribute_findings` against the empty table
+    // refuses any input they grew). A check that compared nothing reports
+    // clean forever.
     assert_eq!(
-        compared, 8,
-        "expected to compare 8 vertex attributes across the buffer-fed shaders, \
+        compared, 11,
+        "expected to compare 11 vertex attributes across the buffer-fed shaders, \
          compared {compared}"
     );
 }
@@ -830,11 +916,14 @@ fn wgsl_bind_slots_match_the_pipeline_layout() {
         findings.join("\n")
     );
 
-    // Anti-vacuity: mesh, grid and overlay bind both blocks; background binds
-    // nothing (empty pipeline layout, pinned by the uniform-structs test).
+    // Anti-vacuity: mesh binds both blocks plus the AO map; grid and overlay
+    // bind both blocks; the AO prepass binds both blocks; the SSAO pass binds
+    // globals plus the prepass pair; the blur binds its input and sampler
+    // (TOOL-411). Background binds nothing (empty pipeline layout, pinned by
+    // the uniform-structs test).
     assert_eq!(
-        bound, 6,
-        "expected 6 bound resources across the uniform-bound shaders, found {bound}"
+        bound, 14,
+        "expected 14 bound resources across the shaders, found {bound}"
     );
 }
 
@@ -918,6 +1007,53 @@ fn a_bind_slot_the_pipeline_layout_does_not_provide_is_a_finding() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("@group(1) @binding(1)"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_texture_or_sampler_off_the_resource_table_is_a_finding() {
+    // Clean: the SSAO chain's own shape (TOOL-411) — the prepass pair at
+    // AO_PREPASS_*_BINDING's slots, the blur sampler at AO_SAMPLER_BINDING's.
+    let clean = parse_fixture(
+        "@group(1) @binding(1) var d: texture_depth_2d;
+@group(1) @binding(2) var n: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+",
+    );
+    let check = bind_slot_findings("clean.wgsl", &clean);
+    assert_eq!(check.bound, 3);
+    assert!(check.findings.is_empty(), "{:?}", check.findings);
+
+    // Direction one: a texture at a slot no table declares. Nothing on the
+    // Rust side corresponds, so pipeline creation fails in the browser —
+    // exactly the uniform-block failure, one resource class over.
+    let stray = parse_fixture("@group(3) @binding(0) var t: texture_2d<f32>;");
+    let findings = bind_slot_findings("stray.wgsl", &stray).findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("@group(3) @binding(0)") && findings[0].contains("no resource"),
+        "{findings:?}"
+    );
+
+    // Direction two: the right slot, the wrong kind — a float texture where
+    // the table promises the depth prepass. The bind group layout the
+    // renderer builds from the table would reject the real view at group
+    // creation; this reports it where the shader is the thing that moved.
+    let wrong_kind = parse_fixture("@group(1) @binding(1) var t: texture_2d<f32>;");
+    let findings = bind_slot_findings("wrong_kind.wgsl", &wrong_kind).findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("DepthTexture") && findings[0].contains("ColorTexture"),
+        "{findings:?}"
+    );
+
+    // ...and a sampler where the table holds the blur's input texture.
+    let sampler_on_texture = parse_fixture("@group(0) @binding(1) var s: sampler;");
+    let findings = bind_slot_findings("sampler_on_texture.wgsl", &sampler_on_texture).findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("ColorTexture") && findings[0].contains("FilteringSampler"),
         "{findings:?}"
     );
 }
@@ -1033,5 +1169,28 @@ fn the_two_checks_bite_on_the_real_shaders_and_not_only_on_fixtures() {
     assert!(
         findings.iter().any(|f| f.contains("@location(1) reads 3")),
         "the format mismatch was not reported: {findings:?}"
+    );
+
+    // And the resource half (TOOL-411): the real `ssao.wgsl` with its depth
+    // input moved one binding over — off the table, so it must be reported,
+    // proving the texture lookup is pointed at the tree too.
+    let (name, source) = sources
+        .iter()
+        .find(|(name, _)| name == "ssao.wgsl")
+        .expect("ssao.wgsl is one of the shaders a pipeline uses");
+    let moved = source.replace(
+        "@group(1) @binding(1) var prepass_depth",
+        "@group(1) @binding(3) var prepass_depth",
+    );
+    assert_ne!(
+        &moved, source,
+        "the substitution matched nothing -- ssao.wgsl no longer declares the \
+         depth input the way this test expects, so the mutation measured nothing"
+    );
+    let findings = bind_slot_findings(name, &parse_fixture(&moved)).findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("@group(1) @binding(3)"),
+        "{findings:?}"
     );
 }

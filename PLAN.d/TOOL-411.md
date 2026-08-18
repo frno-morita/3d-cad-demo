@@ -1,4 +1,4 @@
-### TOOL-411 -- Viewport look 2: SSAO pass (depth+normal reconstruction, blur, composite into the main pass) -- contact shading so massing reads as volume; the largest single visual win at site scale
+### TOOL-411 -- Viewport look 2: SSAO pass (depth+normal reconstruction, blur, composite into the main pass) -- contact shading so massing reads as volume; the largest single visual win at site scale done 2026-08-18
 
 Filed by glacier.20260817-194528-0c0 on 2026-08-17 via `task.sh file` (TOOL-98).
 User-ordered (the "look less ass" session); tier 2 of the look chain
