@@ -257,8 +257,8 @@ use crate::model::document::Direction;
 use crate::model::store::Arena;
 use crate::model::{
     Document, DrawnCurve, DrawnCurveId, Element, ElementClass, ElementId, GeometryError, Level,
-    LevelId, MapConversion, ModelIssue, Placement, ProfileSource, ProjectedCrs, PropertySet,
-    PropertyValue, Provenance, Recipe, RelationKind, Unit, VerticalDatum,
+    LevelId, MapConversion, ModelIssue, Operation, Placement, ProfileSource, ProjectedCrs,
+    PropertySet, PropertyValue, Provenance, Recipe, RelationKind, Unit, VerticalDatum,
 };
 
 /// Bytes a generational handle occupies.
@@ -946,16 +946,18 @@ fn take_element(
 /// the replay is where a bad recipe is diagnosed, with the measurement
 /// attached). A `SaveError` here would have nothing to report.
 ///
-/// **The operation tag is the one thing in this file with no compile-time
-/// guard**, and it is worth naming rather than discovering: `Recipe` names its
-/// operation by *constructor* ([`Recipe::extrusion`]) and exposes no
-/// discriminant, so the day `Recipe::revolution` lands, this function still
-/// compiles and writes a revolution as tag `0` — an extrusion. Every other tag
-/// table here is a `match` that stops compiling instead. The row that adds the
-/// second operation adds the accessor and the arm together; until then the
-/// single constructor is what makes the tag true.
+/// **The operation tag is `match`ed on [`Recipe::operation()`]** — the
+/// discriminant TOOL-158 added ([`Operation`]) — so the day
+/// `Recipe::revolution` lands, this function stops compiling until the new
+/// variant's arm picks the tag it saves as. `Operation::Extrusion` is tag `0`
+/// today; a second variant is additive bytes while the schema version is
+/// unbumped, and its arm lands beside this one — that row is TOOL-294. The
+/// format's numbering stays this file's own: `EXTRUSION` is the byte
+/// [`Operation::Extrusion`] spends, not the type's discriminant.
 fn put_recipe(out: &mut Vec<u8>, recipe: &Recipe) {
-    put_u8(out, EXTRUSION);
+    match recipe.operation() {
+        Operation::Extrusion => put_u8(out, EXTRUSION),
+    }
     put_u32(out, recipe.feature().get());
     match recipe.profile() {
         // One arm, and the guard `put_drawn_curve` relies on: a second
@@ -970,7 +972,9 @@ fn put_recipe(out: &mut Vec<u8>, recipe: &Recipe) {
     put_dvec3(out, recipe.sweep());
 }
 
-/// The operation a [`Recipe`] replays. One today; the tag is spent on it.
+/// The tag byte [`Operation::Extrusion`] spends on the wire. The format's
+/// numbering is this file's own — the type's discriminant is not a byte —
+/// and a second [`Operation`] variant's constant lands beside this one.
 const EXTRUSION: u8 = 0;
 
 /// The [`ProfileSource`] a recipe sweeps. One today.
