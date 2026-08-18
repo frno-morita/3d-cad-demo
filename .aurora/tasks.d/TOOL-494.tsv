@@ -1,0 +1,1 @@
+TOOL-494	TOOL-452,TOOL-483,TOOL-484	-	Programme head -- generative search harness over option sets: agent-side solvers propose param vectors, scored on QTO first then solar then regulation objectives; each iterate is ONE deterministic replayable tape (auditable per keystroke -- the Grasshopper rivalry GH cannot audit); solver loops NEVER enter the tape

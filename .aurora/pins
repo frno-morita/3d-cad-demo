@@ -27,3 +27,9 @@
 # their pins deleted as stale; TOOL-319 stays, still live.)
 # (2026-08-17 sweep: TOOL-319 landed done 2026-08-16 -- its pin deleted
 # as stale, per this file's own "delete the line once the row lands".)
+#
+# 2026-08-18, user-ordered (D102, svalbard committee): trust before
+# features -- the two silent-corruption terrain defects lead the board
+# as trust-killers; delete each line once its row lands done.
+TOOL-426
+TOOL-427

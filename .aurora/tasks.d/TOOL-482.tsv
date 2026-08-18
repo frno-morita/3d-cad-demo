@@ -1,0 +1,1 @@
+TOOL-482	TOOL-449,TOOL-451	crate/src/model/level.rs	Datum binding Height=ToLevel(L2): the first cross-entity regen edge, datum-to-feature ONLY (sidesteps face-consumption naming); closes the D43 gap -- Level::set_elevation returns bool and moves nothing today; dirty propagation through the batch schedule (rides model/regen.rs under the BATCH ordering)

@@ -1,0 +1,1 @@
+TOOL-467	TOOL-466	crate-wasm/src/wasm_api/app.rs	Damage-gated present: skip the render chain when no input key moved -- today the rAF closure renders SSAO x3 plus main at 60Hz on an idle document; every input to the gate is already a cache key; thermals decide browser-vs-native on the same silicon (rides renderer.rs under the SLOT ordering)

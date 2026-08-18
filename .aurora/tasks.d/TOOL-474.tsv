@@ -1,0 +1,1 @@
+TOOL-474	TOOL-473,TOOL-412	crate/src/uniforms.rs,crate-wasm/src/scene.rs	Storage-buffer object data + mesh-keyed instanced draws: retire the per-object dynamic-offset UBO shape (one write_buffer per slot, one bind per draw) -- repeated geometry (vegetation, mullions, bollards) draws instanced; rivaling Rhino at 100k objects needs this shape

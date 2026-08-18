@@ -1,0 +1,1 @@
+TOOL-479	TOOL-478	crate/src/command/tools/circle.rs	Arc command + arc segments in Polyline + Circle emits true arc profiles (creates crate/src/command/tools/arc.rs): today Circle chords at input so the deliverable exports facets a consultant reads as amateur work; rounded rectangle; curved wall axis follows as the wall tool learns the arc segment

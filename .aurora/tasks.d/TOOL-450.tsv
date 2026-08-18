@@ -1,0 +1,1 @@
+TOOL-450	TOOL-449	crate/src/model/element.rs	Pure expression field on recipe slots (creates crate/src/model/expr.rs): literals, param refs, + - * / and unit suffixes, min/max/clamp ceiling -- NO conditionals, NO loops; replaces the bare f64 in the editable sweep slot; a param edit schedules every bound element

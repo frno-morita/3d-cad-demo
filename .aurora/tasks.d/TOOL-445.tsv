@@ -1,0 +1,1 @@
+TOOL-445	-	-	Band-edge walk harness for subtract graded refusals (creates crate/tests/subtract_band_walk.rs): step fixtures across Grazing/Indeterminate/CoplanarFaces band edges in power-of-two epsilons, assert the verdict flips exactly once and monotonically -- TOOL-303 dead-zone-walk pattern applied to the boolean

@@ -1,0 +1,1 @@
+TOOL-495	TOOL-455	-	Programme head -- type/instance system: catalogs as data (IfcRelDefinesByType), types re-home instance psets (edit 40 types, not 40k instances) -- Revit-strength parity; decide-first (model-wide surface); properties-on-instances ships FIRST and types must not delay that floor (BIM seat)

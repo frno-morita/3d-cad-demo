@@ -1,0 +1,1 @@
+TOOL-485	TOOL-450,TOOL-451,TOOL-481,TOOL-482	-	Derived array as recipe: count/spacing as expressions, child identity = parent feature id + ordinal so diff and QTO survive a count change -- the facade primitive; N authored stamps deliver nothing (comp-design seat, on record) (rides model/element.rs + model/regen.rs under the EXPR/BATCH/ANNO/TOLEVEL orderings)

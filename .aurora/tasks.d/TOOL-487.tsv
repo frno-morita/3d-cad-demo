@@ -1,0 +1,1 @@
+TOOL-487	TOOL-295,TOOL-297,TOOL-448,TOOL-447	crate-service/src/refusal.rs	Agent harness v0 (creates crate-service/src/harness.rs): headless scripted sessions drive the command grammar end-to-end and assert model invariants -- agent CI; machine-readable refusals from the service refusal seed; intent-to-tape via the TOOL-297 schema; the tape stays a dumb ISA, surfaces compile to it

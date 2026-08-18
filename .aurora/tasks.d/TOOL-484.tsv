@@ -1,0 +1,1 @@
+TOOL-484	TOOL-295,TOOL-483	crate-service/src/report.rs	aurora-service quantities verb (creates crate-service/src/quantities.rs): CSV/JSON schedules per element class from document_quantities -- the function exists, the data-out verb does not; per-option once option sets land; the QS-auditable takeoff and the option-farm objective feed

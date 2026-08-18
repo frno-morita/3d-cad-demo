@@ -1,0 +1,1 @@
+TOOL-483	TOOL-449	-	Option sets over params: named valuations in the document, run --option A, per-option save lineage; branching lives HERE and never in the tape -- GH cannot hold N options in one live state, Revit design options are heavyweight (creates crate/src/model/options.rs; rides persist/doc.rs under the PARAM ordering)

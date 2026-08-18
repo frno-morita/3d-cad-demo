@@ -1,0 +1,1 @@
+TOOL-454	TOOL-453	crate/src/persist/export/ifc.rs	Deterministic IFC re-export pinned by test: same document yields an identical file modulo header timestamps; GlobalIds stable across sessions and entity order stable -- diffable drops are the audit anchor for issue workflows and CI

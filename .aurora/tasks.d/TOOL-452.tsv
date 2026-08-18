@@ -1,0 +1,1 @@
+TOOL-452	TOOL-451,TOOL-450	-	Facade stress fixture (creates crate/tests/regen_stress.rs): script mints ~10k derived elements, one param edit propagates; asserts single-param dirty-closure regen <= 50ms, full rebuild <= 500ms, NameIndex-builds == 1 per schedule, poison-1-of-500 containment, minimal canonical diff

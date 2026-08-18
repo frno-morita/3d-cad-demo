@@ -1,0 +1,1 @@
+TOOL-463	-	crate/src/persist/import/dxf.rs,crate-wasm/src/wasm_api/document.rs	DXF import partial-accept: arcs exact, SPLINE/ELLIPSE sampled-or-skipped per entity with a per-layer counted skip report surfaced in the app -- today one spline refuses the whole survey, the single biggest adoption blocker (unanimous committee); the skip report doubles as an agent worklist

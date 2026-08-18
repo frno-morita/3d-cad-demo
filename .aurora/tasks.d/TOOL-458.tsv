@@ -1,0 +1,1 @@
+TOOL-458	TOOL-456	-	Classification channel (creates crate/src/model/classification.rs): system/code/name triple per element, one classification system per document to start; IfcClassificationReference on export -- most EIRs require a code on every element, zero hits in the tree today

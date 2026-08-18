@@ -231,6 +231,80 @@ unchanged.
 Implement the five highest-leverage Rhino features on top of an exact,
 future-proof B-rep substrate with an IFC-aligned semantic model.
 
+## The long horizon (D102, 2026-08-18)
+
+Orientation, not state — no counts and no done-lists here (the D41 rule).
+The committee record is `PLAN.d/TOOL-498.md`; the decision is D102 below;
+the board rows it populated are TOOL-439..TOOL-498.
+
+**The declaration.** Aurora aims long-term at excellence, with
+**performance** and **agentic** as first-class pillars beside correctness:
+beat the incumbents where they are weak AND rival them where they are
+strong. There is no revenue deadline; the forcing functions are **released
+artifacts** (every phase ends in one — never a phase that ships nothing a
+user can touch), the **parity scorecard** below, and **CI budget gates**
+(TOOL-469 declares the budgets; TOOL-446 and TOOL-477 gate them). The
+site-first early-phase wedge survives as the organising principle and the
+tiebreak when two excellent things compete — not as a business plan.
+
+**Product arcs** — each is a programme head on the board; deps order them,
+so this list is a map, not a schedule:
+
+- **Proof** — the wedge journey end-to-end, released: link → DEM → massing
+  → planning set (TOOL-468 deploy/cadence, TOOL-471 share link, TOOL-463
+  survey-in, TOOL-486 solar deliverable).
+- **Truth** — nothing silent, data you can submit: TOOL-426/TOOL-427
+  pinned as trust-killers, TOOL-439 save-path quarantine, TOOL-464
+  mutation-revalidation invariant, the data floor (TOOL-453 space
+  quantities, TOOL-455 property pen, TOOL-454 deterministic IFC,
+  TOOL-458 classification).
+- **Reach** — releases, links, openness: TOOL-468, TOOL-470 (server =
+  sibling repo), the published format/grammar spec riding TOOL-297.
+- **Language** — the Grasshopper-asymmetric programme: the tape is an ISA,
+  never a language; surfaces compile to it. Params/expressions/options
+  (TOOL-448..452, TOOL-482, TOOL-483, TOOL-485), agent harness (TOOL-487),
+  generative search (TOOL-494). Solver loops never enter the tape.
+- **Presence** — the Enscape-asymmetric programme: D101's pass chain plus
+  the engine ladder (TOOL-466 slot fix, TOOL-467 damage gating,
+  TOOL-472..477 bundles/instancing/arena/BVH/headless CI), vegetation
+  (TOOL-492), tiled terrain (TOOL-493). Performance-first in a browser,
+  not a photoreal chase; live GI is a later declared mechanism.
+- **Depth** — the Rhino programme: the kernel carrier ladder below
+  (TOOL-478 P1-A, TOOL-480 P1-B, TOOL-488..491).
+- **Scale** — district-level performance and collaboration maturing on the
+  deterministic-format substrate (TOOL-470's sibling repo grows here).
+- **Empire** — the Revit programme, entered last and from strength: types
+  (TOOL-495), CI-for-buildings audit (TOOL-496), sheets/schedules/
+  revisions (TOOL-497).
+
+**Kernel carrier ladder** (proven-before-open; every unbuilt cell keeps a
+typed refusal, per the committee's kernel seat):
+
+- **K0 gate integrity** — TOOL-464 revalidation, TOOL-447 determinism
+  contract, TOOL-446 planar baselines pinned before anything curves.
+- **K1 arc-complete planar** — TOOL-323/TOOL-352 close first, then
+  TOOL-478 (arc profiles through extrude+tess+validate, full stop) and
+  TOOL-480 (planar face-split boolean; hip roofs, junctions).
+- **K2 single curvature** (cylinder, cone) — opens on K1's acceptance
+  matrix green; **K3 double curvature** (sphere, torus, ellipse —
+  TOOL-488 certified iterative distances); **K4 general swept/revolved**
+  (TOOL-489, the dome certifies here).
+- **K5 tangency** — TOOL-490: recorded tangency, never queried; fillets
+  stay typed refusals until this phase.
+- **K6 boxed geometry** — TOOL-491: NURBS/SSI by doctrine decision, not
+  drift; the one-tolerance exactness era ends only by a recorded D-row.
+
+**Parity scorecard** (measured per release once TOOL-468 gives releases a
+cadence; each criterion is an acceptance test, not a vibe):
+
+| Axis | Mode | "We rival them" means |
+| --- | --- | --- |
+| AutoCAD (precision) | full, near-free | osnap/precision behaviour matches the documented ACAD suite; DXF-out dimensionally exact on a reference site plan; an expert completes a survey-accurate plan unaided |
+| Enscape (visuals) | asymmetric | a named site-scale scene at 60 fps in a browser tab on mid hardware; solar output matches ray-traced ground truth within tolerance |
+| Grasshopper (generative) | asymmetric | canonical GH definitions reproduced as readable replayable tapes; an LLM authors a working definition through the schema harness |
+| Revit (data/docs) | thin, then full | a planning set accepted by a real authority; IFC drops pass external validation; quantities match hand takeoff |
+| Rhino (modelling) | full, entered last | the reference envelope canon re-modelled and round-tripped within tolerance; expert sign-off from a daily Rhino user |
+
 ## Decision log
 
 Locked decisions. Do not re-litigate without recording a reversal here.
@@ -342,6 +416,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D100 | **Topology-resident heightfields are origin-anchored — grid origin x/y `(0, 0)` exactly — and every boundary that would mint one elsewhere refuses loudly BEFORE building: the terrain import shares ONE anchor per import (the georef base point, else the import window's own south-west corner), re-anchors a tile sitting within `join` of the anchor to its own corner, and refuses the rest naming the offset and the fix; off-origin placement is the named D12 extension (TOOL-428), reserved until the kernel holds it** | `TOOL-369` (user-ordered 2026-08-16), decided 2026-08-17. The convention was load-bearing but stated nowhere, and it binds deeper than the three sites the row's evidence named: `crate/src/kernel/topo/carrier.rs#fn refine_cell` seeds and returns projection parameters with `origin.x/y` added while `height()` reads them as parameters, so the frames cancel only at origin zero — measured both ways: a flat grid at origin `(100, 50)` fails validation with `UndeterminedProjection` on every heightfield edge, and a valid solid built at zero then translated by `(100, 50, 0)` through `transform_solid` (grid, curves and vertices verified correctly placed) reports `LoopOffSurface` ≈ 111.8 m = `|offset|` on every top edge. So the brief's option (a) — build at zero, carry placement through the kernel's own rigid motion — cannot land today from the import boundary, and (b) refusal is the only honest arm; the sub-`join` re-anchor keeps tolerance-identical placements importing rather than refusing over a nanometre (invariant 4's meaning of "same place" — not a TOOL-140 recenter, which is about moves the validator can measure). The shared anchor also fixes the ungeoreferenced TILED path, which re-anchored each tile to its own corner and silently stacked a whole tiled import at the model origin. Rider on the same contract sentence ("the document is only ever written with a complete import"): the mid-loop rollback now removes minted `Site` elements beside their solids — the history push happens only on success, so a leaked element was a panel ghost no undo could remove. Consequences on the board: TOOL-426 (refine_cell frame fix — the root enabler), TOOL-427 (transform pcurves are copied verbatim and are wrong under the quarter/half turns `try_transform_grid` accepts, and `move_element` never re-validates — a horizontal Move of imported or seeded terrain corrupts the document silently today, a path D88 accepted as user-reachable), TOOL-428 (lift the refusal end to end when those land). |
 
 | D101 | **The rendering ambition is HIGH and recorded: the viewport grows to presentation grade on its existing pass architecture (look chain TOOL-409..416, then TOOL-430 snapshot, TOOL-431 named views, TOOL-432 materials, TOOL-434 environment/IBL); rendering goes headless-native in-repo (TOOL-433, `crate-render`, cargo-only wgpu); the real-time SLAM/area-reconstruction product is a SEPARATE repository consuming Aurora as substrate + renderer in D91's dependency direction (TOOL-435 designs the offered contract); and the three.js shape — a general-purpose JS-driven scene-graph/rendering library — is rejected permanently on invariant 6** | User decision 2026-08-18 (prism.20260818-052040-9e4), following glacier.20260817-194528-0c0's "three.js rendering gap" Q&A, which filed the look chain without the long-term frame — so the ambition lived nowhere citeable and each session re-litigated it. What it settles: "an interactive renderer before taking the picture" is the viewport's own destination — compose live, then TOOL-430 captures through the full pass chain at print resolution; no second engine, no scene-graph API. The earlier middle ground survives as a PRODUCT boundary (Aurora is not a rendering library for other applications) while the visual ceiling is uncapped. Headless is honed HERE because wgpu-native is a cargo-only dependency — D22 never enters, which is exactly the line that keeps D91's browser-driver harness external. The perception half (SLAM, photogrammetry, point-cloud reconstruction) is out of scope in this repo permanently: the external repo hands Aurora structured products and Aurora hands back geometry services and images (TOOL-433 the image half, TOOL-435 the ingestion contract). Obligations recorded so they are not lost: TOOL-432 must carry materials through glTF export or compose-here-render-elsewhere silently breaks; TOOL-435's build rows are filed only on contract acceptance (D12 — rows against real need, once the external repo exists). Untouched: invariants 1/2/6 (the purity split is what makes `crate-render` possible at all; no per-frame JS ever), D22, D91's direction, and the live look chain's briefs. Phase 8 is the programme's home; the batch render queue over named views is the composition TOOL-430 and TOOL-431 both leave room for. |
+| D102 | **The ambition is recorded: Aurora aims LONG-TERM at excellence, with PERFORMANCE and AGENTIC as first-class product pillars beside correctness -- beat the incumbents where they are weak AND rival them where they are strong; the wedge (site-first early-phase massing) survives as the ORGANISING PRINCIPLE and tiebreak, not a business plan; every phase ends in a user-visible released artifact; the parity scorecard and CI budget gates replace the deadline as the forcing function** | User decision 2026-08-18 (svalbard.20260818-060709-493), closing the six-seat committee re-convened on the user's stated premise (sole stakeholder, no revenue pressure, highest ambition; "long term excellence, PERFORMANCE, and agentic"; "beat the competitors where they're weak AND RIVAL them where they're strong"). What it settles: (1) revenue/pilot urgency is removed as a forcing function -- trust and correctness are NOT: TOOL-426/TOOL-427 are pinned as trust-killers, the board's first pins since the 2026-08-16 sweep; (2) five parity programmes, sequenced cheapest-first and each with a measurable criterion (see The long horizon): AutoCAD precision (near-free on the f64 kernel), Enscape-asymmetric (performance-first in-browser, never a photoreal chase), Grasshopper-asymmetric (text-first agent-writable grammar over recipes -- never a node-graph clone, solver loops never in the tape), Revit-data (data floor before sheet culture), Rhino-full (the K0-K6 carrier ladder, entered last from strength); (3) PERFORMANCE gets declared budgets and reference scenes (TOOL-469) gated in CI (TOOL-446, TOOL-477); AGENTIC gets the tape-is-an-ISA doctrine -- every mutation spellable as a typed command, designer/LLM surfaces compile TO the tape, and the grammar freeze (TOOL-297) waits for the RecipeEdit/Param verbs (TOOL-448); (4) the 2026-08-18 committee filings TOOL-439..TOOL-498 are the map's first board population, with the foreign-row ordering edges recorded in-row. Untouched: every numbered invariant, D22, D75, D90, and D101 (Phase 8 is the Presence arc's home). |
 
 The long-form narratives behind the founding decisions **D8**, **D9** and
 **D25** — the only prose subsections this log ever grew — are frozen, not

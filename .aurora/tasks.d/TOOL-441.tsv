@@ -1,0 +1,1 @@
+TOOL-441	TOOL-440	crate/src/kernel/topo/validate.rs,crate/src/kernel/budget.rs	Curvature-derived validator sampling with a per-solid sample budget and typed overflow refusal: LOOP_SAMPLES=5 (validate.rs) is exact-enough only for Line/Plane and dies at the cylinder gate -- samples scale as theta*sqrt(r/(8*join)); budget lives in kernel/budget.rs

@@ -1,0 +1,1 @@
+TOOL-475	TOOL-474	-	Vertex/index buffer arena: suballocated mega-buffers replace one-buffer-pair-per-mesh (200k GPU buffer objects at 100k meshes otherwise); the grid index sharing in scene.rs is the in-house pattern (rides scene.rs under the STORE ordering)

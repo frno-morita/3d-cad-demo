@@ -1,0 +1,1 @@
+TOOL-456	TOOL-455,TOOL-454	-	Seed standard Pset_*Common on classed elements at IFC export: IsExternal, FireRating, LoadBearing with class-derived defaults, editable via SetProperty -- Pset_WallCommon columns are the first three any BEP check reads (rides in persist/export/ifc.rs under the DETIFC ordering)

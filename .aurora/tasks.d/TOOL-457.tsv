@@ -1,0 +1,1 @@
+TOOL-457	TOOL-336	crate/src/snap.rs,crate/src/command/acquire.rs	Intersection osnap + grid/CPlane snap kinds: priorities already spaced ten apart for exactly this; planar segment/segment first (D48 curves are point lists), the arc-aware Intersection arrives with the intersect arc arms, not before

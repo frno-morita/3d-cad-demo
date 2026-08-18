@@ -1,0 +1,1 @@
+TOOL-459	TOOL-455,TOOL-453	-	Door/Window Mark auto-number + schedule column: a door schedule without marks is not a deliverable; rides the SetProperty plumbing (model/property.rs) and the SchedulePanel column pattern under the PSET/QTO ordering

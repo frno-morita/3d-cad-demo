@@ -1,0 +1,1 @@
+TOOL-453	-	crate/src/model/quantities.rs,src/lib/components/SchedulePanel.svelte	Qto_SpaceBaseQuantities: the quantities.rs comment -- the standard names no base set for a space -- is FALSE in IFC4; add the Space arm (NetFloorArea, GrossVolume, height, perimeter) plus exporter block and SchedulePanel column; space areas are the most-demanded quantity in practice (BIM seat)

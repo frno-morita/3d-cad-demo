@@ -1,0 +1,1 @@
+TOOL-439	-	crate/src/persist/doc.rs,crate/src/model/document.rs	Save/load path runs validate_solid over mutated solids: a red verdict warns and quarantines the element instead of writing silently -- converts the TOOL-427 defect class from silent corruption into a dialog; the validator exists, the seam is the save path (unanimous panel: trust before features)

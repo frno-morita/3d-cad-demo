@@ -1,0 +1,1 @@
+TOOL-473	TOOL-472	-	Render bundles for the prepass+main object walks, re-recorded only when the drawn set changes (FrameCache keys already know): ~8 web_sys boundary crossings per object per frame today is the wall at 1-5k objects; bundles then instancing IS the WebGPU ceiling (no multi-draw-indirect) (rides renderer.rs under the AABB ordering)

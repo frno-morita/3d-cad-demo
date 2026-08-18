@@ -1,0 +1,1 @@
+TOOL-440	TOOL-323,TOOL-421,TOOL-426	crate/src/kernel/topo/carrier.rs,crate/src/kernel/topo/validate.rs	Periodic-face seam convention decision BEFORE Surface::Cylinder lands: seam edge with per-EdgeUse pcurve pair vs split half-patches -- pcurve-on-EdgeUse (0.4) is already the right shape; pin closed-cylinder Euler fixtures V=2 E=3 F=3 genus 0 (kernel seat, 2026-08-18 committee)

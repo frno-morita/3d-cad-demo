@@ -1,0 +1,1 @@
+TOOL-462	TOOL-461	crate/src/persist/import/mod.rs	IFC-in reference slice (creates crate/src/persist/import/ifc.rs): IFC4 spatial structure + IfcPolygonalFaceSet bodies as view-only snappable context elements, class from entity with Generic fallback, storey-to-Level merge policy, arrived GlobalId preserved -- underlay-only is a tenth of true import (PERSISTENCE 6.5 room)

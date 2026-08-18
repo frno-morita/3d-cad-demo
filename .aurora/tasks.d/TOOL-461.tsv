@@ -1,0 +1,1 @@
+TOOL-461	-	-	Decide: external IFC validation in the gate -- IfcOpenShell smoke vs buildingSMART validation service vs none; no external reader reads our IFC drops in CI today, GlobalId stability and volume-vs-Qto agreement are pinned in-repo only; needs a user call on outside-npm tooling (D22)

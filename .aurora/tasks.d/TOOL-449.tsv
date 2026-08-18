@@ -1,0 +1,1 @@
+TOOL-449	TOOL-448,TOOL-439	crate/src/model/document.rs,crate/src/persist/doc.rs	Document parameters slice 1 (creates crate/src/model/params.rs): named typed scalars -- Param add/set/list -- document state inside undo and the codec; recipes reference params by name; v1 params may NOT reference params (cycle-free by construction)

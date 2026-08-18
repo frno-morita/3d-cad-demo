@@ -1,0 +1,1 @@
+TOOL-472	TOOL-467	crate/src/geometry/objects.rs	Cache render-space object AABBs on object_revision + persistent drawn scratch: today 8 corners x DMat4 per object per frame plus a Vec::new and a second draw_order walk every frame (rides renderer.rs under the SLOT/DAMAGE ordering)

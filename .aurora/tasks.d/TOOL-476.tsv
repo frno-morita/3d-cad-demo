@@ -1,0 +1,1 @@
+TOOL-476	TOOL-472,TOOL-431	crate/src/camera.rs,crate/src/pick.rs	Scene BVH shared by cull and pick (the reserved TOOL-148 seam): pick walks every object today, fine to ~10k; one f64 kernel-side tree serves frustum cull and ray pick both

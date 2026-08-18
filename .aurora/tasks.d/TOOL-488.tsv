@@ -1,0 +1,1 @@
+TOOL-488	TOOL-441	crate/src/kernel/geotrait.rs	Certified iterative distance framework: bounded Newton + certificate (SEARCH_TRIALS=32 in topo/carrier.rs is reserved for exactly this); ellipse point-distance (a quartic) is the first client -- gates inclined cylinder sections and every later non-closed-form carrier
