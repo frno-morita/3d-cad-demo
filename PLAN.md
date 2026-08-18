@@ -2120,7 +2120,10 @@ above a row unblocking eight.) The primary key was transitive unblocks until
 TOOL-395 (2026-08-17): the O(n³) Warshall closure that computed it ate 27 GB
 on a stale ~500-row workspace snapshot, and the direct count is its strict-
 DAG-equivalent replacement — within-wave re-ranking on fan-heavy boards is
-accepted and recorded in `PLAN.d/TOOL-395.md`.
+accepted and recorded in `PLAN.d/TOOL-395.md`. Since TOOL-400 (done
+2026-08-18) `status`, `roadmap` and `lint` name the closure's input size in
+their headers (`graph: N rows (L live, D done)`), so the next stale snapshot
+reads as a row count nobody expected rather than three hours of `ps`.
 
 ### Collision risk — what concurrency costs since D75
 Sessions are **isolated** since D75: each works in its own worktree, `done`

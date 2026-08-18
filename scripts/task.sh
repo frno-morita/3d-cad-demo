@@ -327,12 +327,29 @@ idea_fragments_sorted() {
 # of directory scans. Claims and done markers written by THIS process after
 # the first call do not reorder the already-emitted board, which is the same
 # one-command snapshot the whole-file read used to give.
+#
+# ordered_rows' emission leads with ONE `# graph: <nid> ...` comment line
+# (TOOL-400, the closure input size) -- metadata, not a row, so rows() strips
+# it here and graph_header() below surfaces it to the one caller that prints
+# it. Keeping the strip in ONE place is what keeps every `< <(rows)` consumer
+# blind to the line without each growing its own skip.
 ROWS_CACHE=""
 rows() {
   if [[ -z "$ROWS_CACHE" ]]; then
     ROWS_CACHE="$(ordered_rows)"
   fi
-  if [[ -n "$ROWS_CACHE" ]]; then printf '%s\n' "$ROWS_CACHE"; fi
+  if [[ -n "$ROWS_CACHE" ]]; then printf '%s\n' "$ROWS_CACHE" | grep -v '^#'; fi
+  return 0
+}
+
+# The `# graph: <nid> rows (<live> live, <done> done)` header ordered_rows
+# computed, with the comment prefix already removed -- or nothing when the
+# board is empty (nid 0 prints nothing: there is no closure to size).
+graph_header() {
+  if [[ -z "$ROWS_CACHE" ]]; then
+    ROWS_CACHE="$(ordered_rows)"
+  fi
+  printf '%s\n' "$ROWS_CACHE" | sed -n 's/^# //p'
   return 0
 }
 
@@ -451,6 +468,14 @@ die_unknown_task() { # die_unknown_task <id>
 #      ties by derived wave      (dependency depth, lower first)
 #      ties by id               (natural order, so 1.7 sorts before 1.11)
 #   -> done rows                id order, at the bottom
+#
+# The emission leads with ONE `# graph: <nid> rows (<live> live, <done> done)`
+# comment line (TOOL-400): nid is the closure's input size, and the 27G wedge
+# of 2026-08-17 was invisible precisely because no output named it -- a stale
+# snapshot feeding ~12x the live board read exactly like the live board until
+# `ps` said otherwise. The line rides the comment prefix every reader below
+# already skips (`/^#/ { next }` here, `grep -v '^#'` at the other call site),
+# so no consumer of row lines sees it; rows() passes it through verbatim.
 #
 # Dependents are counted among not-done rows only: a done row needs no
 # unblocking. The count is DIRECT dependents (immediate dependents in the
@@ -600,6 +625,9 @@ ordered_rows() {
           }
         }
       }
+      # TOOL-400: the closure input size, ahead of every row line. Comment
+      # prefixed, so every row consumer skips it; rows() passes it through.
+      printf "# graph: %d rows (%d live, %d done)\n", nid, nnotdone, nid - nnotdone
       for (i = 1; i <= nid; i++) {
         id = ids[i]
         if (id in done) { printf "3~%s\t%s\n", natkey(id), line[id]; continue }
@@ -2015,6 +2043,10 @@ cmd_status() {
   # every column to its right (IDEA-7, which was rejected as too small for a row
   # and delegated to whoever next edited this file). Widen this again, in all six
   # places at once, if a longer id ever appears.
+  # The graph header (TOOL-400): nid is the closure input size ordered_rows
+  # walked, printed because the 27G wedge was invisible for three hours
+  # precisely because no output named it.
+  graph_header
   printf '%-11s %-4s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
   printf '%-11s %-4s %-10s %s\n' "-----------" "----" "----------" "------"
   local id state detail
@@ -2279,6 +2311,11 @@ cmd_roadmap() {
       }
 
       print "## counts"
+      # The input size FIRST, as a comment (TOOL-400): nid is the graph this
+      # walk read, and the 27G wedge was invisible because no output named it.
+      # A `#` line is presentation the renderer already skips, never a field
+      # of the row schema -- the dataset contract (TOOL-386) is untouched.
+      printf "# graph: %d rows (%d live, %d done)\n", nid, nid - cnt["done"], cnt["done"] + 0
       printf "done\t%d\n", cnt["done"] + 0
       printf "notdone\t%d\n", cnt["available"] + cnt["blocked"] + cnt["claimed"]
       printf "available\t%d\n", cnt["available"] + 0
@@ -3128,8 +3165,18 @@ END {
     printf "FINDING  %-8s %s line %d: stale waiver -- nothing matches '%s' any more, so delete it\n", "waiver", wsrc[key], wline[key], key
   }
 
-  printf "\ngraph lint: %d rows, %d waiver line(s), %d finding(s) waived, %d finding(s)\n",
-    nrow, nwaive, gwaived, gshown
+  # TOOL-400: the summary names what the walk READ. nrow is the input size
+  # (nid's lint-pass twin), the live/done split is what made the 27G stale
+  # snapshot wedge invisible for three hours, and the board-tip count (when
+  # the board is reachable) says how much done history this tree has not
+  # synced -- the exact gap a stale workspace shows. Observability only:
+  # TOOL-395's cap owns governance; no threshold here.
+  if (board_done_n + 0 >= 0)
+    printf "\ngraph lint: %d rows (%d live, %d done; board tip holds %d done), %d waiver line(s), %d finding(s) waived, %d finding(s)\n",
+      nrow, nrow - ndn, ndn, board_done_n + 0, nwaive, gwaived, gshown
+  else
+    printf "\ngraph lint: %d rows (%d live, %d done), %d waiver line(s), %d finding(s) waived, %d finding(s)\n",
+      nrow, nrow - ndn, ndn, nwaive, gwaived, gshown
   if (gshown == 0)
     print "OK: fields, ids and deps check out, and every overlapping file pair is ordered by a dependency path."
 
@@ -3303,6 +3350,22 @@ cmd_lint() {
     [[ -e "$f" ]] || continue
     done_list="$done_list ${f##*/}"
   done
+  # The board tip's done-marker count, for the graph-lint header (TOOL-400):
+  # the summary names what the walk READ, and the live/done split is the
+  # number that made the 27G stale-snapshot wedge visible only under `ps`.
+  # The board is authoritative for done history (this tree's marker dir is a
+  # window onto it): the integration branch tip's .aurora/done/ tree, counted
+  # the way load_board_done_ids reads it. No board (CI, fresh clone) is not an
+  # error -- lint already runs board-soft for the mint block; the header
+  # prints the local count alone there.
+  local board_done_n=-1 tip=""
+  if board_soft_sync; then
+    tip="$(board_branch_tip "$(integration_branch)")" || tip=""
+    if [[ -n "$tip" ]]; then
+      board_done_n=$(git -C "$ROOT" ls-tree --name-only "$tip" -- .aurora/done/ 2>/dev/null | wc -l | tr -d ' ')
+      board_done_n=${board_done_n:-0}
+    fi
+  fi
   # Mint records that NO coordination file has landed (TOOL-52). Only those:
   # a record whose id any scanned source names is history, and reporting
   # history is the archive mistake again. What survives the filter is either
@@ -3377,6 +3440,7 @@ cmd_lint() {
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
       -v show_waivers="$show_waivers" -v minted="$minted" -v burned="$burned" \
       -v pins_list="$pins_list" -v done_list="$done_list" \
+      -v board_done_n="$board_done_n" \
       -v empty_frags="$empty_frags" \
       -v today="$(date -u +%Y-%m-%d)" \
       "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" </dev/null || rc=$?

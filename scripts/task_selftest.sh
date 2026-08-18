@@ -2935,6 +2935,7 @@ marker D
 
 run status
 expect_status 0 "status with done rows on the board"
+expect_out "graph: 7 rows (5 live, 2 done)" "the header names the closure input size (TOOL-400)"
 # The wave column prints the derived depth (TOOL-340): B depends on A, so its
 # depth is 1; C and D have no deps, so theirs is 0.
 expect_out_re '^B +1 +blocked' "a not-done row still prints in full"
@@ -2951,11 +2952,13 @@ expect_out_re '^C +0 +done' "--full restores the done rows"
 expect_out_re '^D +0 +done' "...all of them"
 expect_out_re '^B +1 +blocked' "and still prints the not-done rows"
 expect_no_out "plus 2 done rows" "no collapse line when nothing was collapsed"
+expect_out "graph: 7 rows (5 live, 2 done)" "--full prints the same header (TOOL-400)"
 
 # Non-vacuity for the count: it is counted, not a constant. One fewer marker
 # must move it, or the line is decoration (TOOL-49's lesson, same shape).
 rm -f "$DONE_DIR/D"
 run status
+expect_out "graph: 7 rows (6 live, 1 done)" "the header's live/done split follows the board too (TOOL-400)"
 expect_out "plus 1 done row," "the count follows the board"
 expect_no_out "1 done rows" "...and agrees with itself grammatically"
 expect_no_out "plus 2 done rows" "the earlier figure is gone -- nothing carried over"
@@ -3899,6 +3902,10 @@ WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$LINTBOX/.aurora/waivers
 WAIVE_LISTED="$(printf '%s\n' "$OUT" | grep -c 'WAIVED  ')"
 WAIVE_COUNTED="$(printf '%s\n' "$OUT" |
   sed -n 's/^graph lint:.*, \([0-9][0-9]*\) finding(s) waived.*/\1/p')"
+# TOOL-400: the summary names what the walk read -- 6 rows, none done in this
+# boardless fixture, so the short form prints with no board-tip count.
+expect_out "graph lint: 6 rows (6 live, 0 done), 3 waiver line(s)" \
+  "the graph-lint header carries the closure input size (TOOL-400)"
 # Three, not zero: with no waiver declared the two equalities below hold
 # vacuously, and the section would assert nothing at all.
 expect_eq "$WAIVE_DECLARED" "3" "the fixture really does declare three waivers"
@@ -4561,6 +4568,11 @@ seed_ref "$LINTBOX" claims/G \
 OUT="$("$LINTBOX/scripts/task.sh" roadmap 2>&1)"; STATUS=$?
 expect_status 0 "roadmap on the diamond/chain fixture"
 
+# TOOL-400: the input size leads ## counts as a comment -- presentation the
+# renderer skips, never a field of the row schema.
+expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | grep '^# ')" \
+  "# graph: 7 rows (6 live, 1 done)" \
+  "counts: the header names the closure input size (TOOL-400)"
 expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^done	//p')" "1" \
   "counts: the one done row"
 expect_eq "$(printf '%s\n' "$OUT" | sed -n '/^## counts/,/^$/p' | sed -n 's/^available	//p')" "1" \
