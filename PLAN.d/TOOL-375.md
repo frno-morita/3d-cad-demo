@@ -1,4 +1,4 @@
-### TOOL-375 -- Re-anchor PLAN.d/TOOL-304.md's two terrain.rs#fn segments_cross citations
+### TOOL-375 -- Re-anchor PLAN.d/TOOL-304.md's two terrain.rs#fn segments_cross citations … done 2026-08-18
 
 Filed by twilight.20260817-061141-cec on 2026-08-17 via `task.sh file` (TOOL-98).
 
