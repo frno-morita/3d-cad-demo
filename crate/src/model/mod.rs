@@ -103,7 +103,8 @@ pub mod unit;
 
 pub use curve::{CurveError, DrawnCurve, Polyline};
 pub use document::{
-    Document, DrawnCurveId, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError,
+    ChangeKind, Document, DrawnCurveId, ElementDiff, ElementFate, ElementId, LevelId, ModelIssue,
+    Relation, RelationKind, VoidError,
 };
 pub use element::{
     Element, ElementClass, GeometryError, Operation, Placement, ProfileSource, Provenance, Recipe,
