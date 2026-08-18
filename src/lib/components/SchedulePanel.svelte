@@ -85,7 +85,15 @@
                 {quantity(row.volume, 3, aurora.displayUnit, aurora.displayUnitScale)}
               </td>
               <td class="py-1 pr-2 text-right font-mono text-[11px]">
-                {quantity(row.footprintArea, 2, aurora.displayUnit, aurora.displayUnitScale)}
+                <!--
+                  A space's plan extent IS Qto_SpaceBaseQuantities'
+                  NetFloorArea (TOOL-453) — the most-demanded quantity in
+                  practice — so the cell names the standard's word for it.
+                  The number is the engine's same footprintArea.
+                -->
+                <span title={row.classLabel === "Space" ? "NetFloorArea (Qto_SpaceBaseQuantities)" : undefined}>
+                  {quantity(row.footprintArea, 2, aurora.displayUnit, aurora.displayUnitScale)}
+                </span>
               </td>
               <td class="py-1 text-right font-mono text-[11px]">
                 {#if row.wallNetArea !== null}

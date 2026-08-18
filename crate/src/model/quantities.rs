@@ -105,9 +105,9 @@ pub struct ElementQuantities {
     /// table's order. A report mints its names from this arm rather than
     /// holding a second mapping, so the schedule, the IFC export and any
     /// service report can never disagree about what a class's footprint is
-    /// called. `Space` and `Site` — the classes the quantity standard names
-    /// no base set for — mint an empty arm, so "this class exports no
-    /// quantities" is one fact here, not a second match every consumer writes.
+    /// called. `Site` — the one class the quantity standard names no base set
+    /// for — mints an empty arm, so "this class exports no quantities" is one
+    /// fact here, not a second match every consumer writes.
     pub named: Vec<NamedQuantity>,
 }
 
@@ -308,9 +308,9 @@ pub fn element_quantities(
 /// this arm names, it never measures (the row's whole contract: a naming pass
 /// changes no number). A class whose base set names a quantity the engine
 /// does not measure omits it rather than guessing, and a class the standard
-/// names no base set for (`Space`, `Site`) mints an empty arm — "this class
-/// exports no quantities" is then one fact here, and a consumer holds no
-/// second copy of that match.
+/// names no base set for (`Site`) mints an empty arm — "this class exports no
+/// quantities" is then one fact here, and a consumer holds no second copy of
+/// that match.
 ///
 /// `bbox` is asked only of the arms that read it (door/window height, width
 /// and perimeter), so the walk costs nothing to a class that does not; a box
@@ -395,11 +395,34 @@ fn named_quantities(
             named("NetVolume", volume),
             named("GrossFootprintArea", footprint_area),
         ],
-        // The standard names no base set for a space (measured through its
-        // own spatial-quantity conventions) or a site (read from drawings
+        // Qto_SpaceBaseQuantities: the space's gross volume (openings and
+        // recesses not taken into account, which is the solid's own volume),
+        // its net floor area (the plan extent the footprint measures), the
+        // gross perimeter of the plan bounding box (measured at floor level,
+        // virtual boundaries included), and the space's height when constant
+        // (the solid's vertical extent). The standard's wall/ceiling areas
+        // name a measure off the space's *bounding elements*, which the
+        // engine does not walk today, so they are omitted rather than faked.
+        ElementClass::Space => {
+            let (min, max) = bbox()?;
+            let size = max - min;
+            vec![
+                named("GrossVolume", volume),
+                named("NetFloorArea", footprint_area),
+                NamedQuantity {
+                    name: "GrossPerimeter",
+                    value: PropertyValue::length(2.0 * (size.x + size.y))?,
+                },
+                NamedQuantity {
+                    name: "Height",
+                    value: PropertyValue::length(size.z)?,
+                },
+            ]
+        }
+        // The standard names no base set for a site (read from drawings
         // rather than a takeoff): no arm, so no consumer needs its own copy
         // of this match.
-        ElementClass::Space | ElementClass::Site => return None,
+        ElementClass::Site => return None,
     };
     Some(arm)
 }
@@ -974,7 +997,10 @@ mod tests {
             names_of(ElementClass::Generic),
             ["NetVolume", "GrossFootprintArea"]
         );
-        assert_eq!(names_of(ElementClass::Space), Vec::<&'static str>::new());
+        assert_eq!(
+            names_of(ElementClass::Space),
+            ["GrossVolume", "NetFloorArea", "GrossPerimeter", "Height"]
+        );
         assert_eq!(names_of(ElementClass::Site), Vec::<&'static str>::new());
     }
 
@@ -984,7 +1010,12 @@ mod tests {
     /// extent 0.6, height 2.5, width 2.0, perimeter 2*(2.0+0.3).
     #[test]
     fn the_named_arm_aliases_the_engines_own_measurements() {
-        for class in [ElementClass::Slab, ElementClass::Column, ElementClass::Door] {
+        for class in [
+            ElementClass::Slab,
+            ElementClass::Column,
+            ElementClass::Door,
+            ElementClass::Space,
+        ] {
             let mut document = Document::new();
             let mut topology = Topology::new();
             let solid = box_solid(&mut topology, 0.0, 0.0, 2.0, 0.3, 0.0, 2.5);
@@ -1017,6 +1048,16 @@ mod tests {
                     assert!((read("Height") - 2.5).abs() < 1e-9);
                     assert!((read("Width") - 2.0).abs() < 1e-9);
                     assert!((read("Perimeter") - 2.0 * 2.3).abs() < 1e-9);
+                }
+                ElementClass::Space => {
+                    // The space arm aliases the engine's own pair plus the
+                    // box's height and plan-box perimeter.
+                    assert!((read("GrossVolume") - q.volume.magnitude().unwrap()).abs() < 1e-9);
+                    assert!(
+                        (read("NetFloorArea") - q.footprint_area.magnitude().unwrap()).abs() < 1e-9
+                    );
+                    assert!((read("GrossPerimeter") - 2.0 * 2.3).abs() < 1e-9);
+                    assert!((read("Height") - 2.5).abs() < 1e-9);
                 }
                 _ => unreachable!(),
             }
