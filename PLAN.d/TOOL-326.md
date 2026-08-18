@@ -1,4 +1,4 @@
-### TOOL-326 -- Gate the undo ring on retained heightfield bytes: History::push consults a PlatformBudget byte budget beside the 65-count cap, consuming History::heightfield_bytes() (history.rs:338, currently caller-less), dropping oldest distinct grids first with a typed notice when terrain history truncates
+### TOOL-326 -- Gate the undo ring on retained heightfield bytes: History::push consults a PlatformBudget byte budget beside the 65-count cap, consuming History::heightfield_bytes() (history.rs:338, currently caller-less), dropping oldest distinct grids first with a typed notice when terrain history truncates … done 2026-08-18
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the Performance & scale seat of the 2026-08-16 General evaluation panel.

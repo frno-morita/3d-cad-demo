@@ -47,7 +47,9 @@
 //!
 //! The cost is no longer "ids and strings, not meshes": a snapshot now scales
 //! with the size of the model rather than with what the command touched. See
-//! [`History::DEFAULT_CAPACITY`], where that trade is written down.
+//! [`History::DEFAULT_CAPACITY`], where that trade is written down, and
+//! [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`], the byte gate that enforces
+//! its terrain half (`TOOL-326`).
 //!
 //! ## The seam: who calls [`History::record`], and when
 //!
@@ -166,6 +168,48 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
+/// Notice that the byte gate in [`History::push`] truncated undo history to
+/// keep the ring's retained terrain within its budget (`TOOL-326`).
+///
+/// This is the typed half of "undo depth shrank": eviction without a notice
+/// is silent data loss, so `push` leaves this where the caller that recorded
+/// the command can collect it — [`History::truncation`] — and relay it as a
+/// sentence. The fields are the numbers that sentence needs, no more.
+///
+/// Eviction drops whole records, never partially shared state (invariant 7:
+/// a snapshot restores in full or not at all), so `records_dropped` counts
+/// [`Snapshot`]s while `grid_bytes_freed` counts what dropping them actually
+/// released. The two genuinely differ: under `TOOL-242`'s `Arc`-shared grids
+/// a dropped record whose grid survives in a retained snapshot frees
+/// nothing, and the gate's accounting follows the **distinct** grids, not
+/// the record count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryTruncation {
+    /// Oldest undo records this push's byte gate evicted.
+    pub records_dropped: usize,
+    /// Bytes of distinct elevation grids the eviction released: the change
+    /// in [`History::heightfield_bytes`] across the gate. Zero would mean
+    /// every dropped record's grid survives in a retained snapshot — the
+    /// gate never stops there, but a steppingstone record in the middle of
+    /// the evicted run can contribute nothing individually.
+    pub grid_bytes_freed: usize,
+    /// Undos still available after eviction — what the user's depth shrank
+    /// *to*.
+    pub undos_retained: usize,
+}
+
+impl fmt::Display for HistoryTruncation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "undo history truncated to fit retained terrain in memory: \
+             dropped the {} oldest record(s), freeing {} bytes of elevation \
+             grids; {} undo(s) remain",
+            self.records_dropped, self.grid_bytes_freed, self.undos_retained
+        )
+    }
+}
+
 /// A capped ring of [`Snapshot`]s with an undo cursor.
 ///
 /// The ring holds the current state *and* the states behind it, so a history with
@@ -187,6 +231,13 @@ pub struct History {
     /// Whether the ring has ever dropped a state, which is what distinguishes
     /// [`HistoryError::UndoLimitReached`] from [`HistoryError::NothingToUndo`].
     dropped: bool,
+    /// Bytes of distinct retained heightfield grids past which
+    /// [`History::push`] evicts oldest records. See
+    /// [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`].
+    heightfield_byte_budget: usize,
+    /// What the most recent [`History::push`]'s byte gate evicted, if
+    /// anything. [`History::truncation`] is the read.
+    truncation: Option<HistoryTruncation>,
 }
 
 impl History {
@@ -213,7 +264,10 @@ impl History {
     /// still warns at import, and a *sequence of distinct* terrain edits is
     /// bounded by that same per-grid number times how many distinct edits
     /// the ring retains — measured, not assumed, in the test beside
-    /// [`History::heightfield_bytes`]. Revisable as ever:
+    /// [`History::heightfield_bytes`], and since `TOOL-326` **enforced**:
+    /// [`History::push`] evicts oldest records past
+    /// [`DEFAULT_HEIGHTFIELD_BYTE_BUDGET`](History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET).
+    /// Revisable as ever:
     /// [`History::with_capacity`] exists for a caller that wants a different
     /// depth.
     ///
@@ -224,6 +278,38 @@ impl History {
     /// budget or not at all.
     pub const DEFAULT_CAPACITY: usize =
         crate::kernel::budget::PlatformBudget::wasm32_default().undo_ring_capacity();
+
+    /// Bytes of **distinct** retained heightfield grids past which
+    /// [`History::push`] evicts oldest records: the platform's retained-set
+    /// ceiling,
+    /// [`retained_import_ceiling_bytes`](crate::kernel::budget::PlatformBudget::retained_import_ceiling_bytes)
+    /// (3 GiB on wasm32).
+    ///
+    /// One wall, two enforcement points. A *single* import whose retained
+    /// set would pass that ceiling is refused at import time (the `TOOL-213`
+    /// backstop, which prices the grid plus ~2 undo records); a *sequence*
+    /// of distinct terrain edits — re-imports, rigid transforms, each
+    /// rebuilding a grid — accumulates up to 65 grids with nothing summing
+    /// them, and that path never meets the import gate. This budget closes
+    /// it: [`History::push`] consults the ring's measured bound
+    /// ([`History::heightfield_bytes`]) and evicts oldest records past it,
+    /// so an edit sequence stays inside the allowance the import policy
+    /// already states instead of dying at the tab wall (`TOOL-326`; the
+    /// exposure arithmetic — ~2.1 GB at 2048², 8.4 GB at 4096² — is that
+    /// row's brief).
+    ///
+    /// Like [`DEFAULT_CAPACITY`](History::DEFAULT_CAPACITY) the number is
+    /// **derived, not stated**: it reads `TOOL-317`'s
+    /// [`PlatformBudget`](crate::kernel::budget::PlatformBudget), so the
+    /// 4 GiB assumption moves in one place or not at all — a fifth scattered
+    /// constant is exactly what that row deleted. Per-instance override:
+    /// [`History::with_heightfield_byte_budget`], the seam a memory64
+    /// platform re-derives this gate's ceiling through with no edit here
+    /// (D12; `PlatformBudget`'s recorded `from_address_space` extension),
+    /// and the one tests inject a small budget through.
+    pub const DEFAULT_HEIGHTFIELD_BYTE_BUDGET: usize =
+        crate::kernel::budget::PlatformBudget::wasm32_default().retained_import_ceiling_bytes()
+            as usize;
 
     /// A history whose only state is `initial`, retaining
     /// [`DEFAULT_CAPACITY`](History::DEFAULT_CAPACITY) undos.
@@ -243,7 +329,25 @@ impl History {
             cursor: 0,
             capacity,
             dropped: false,
+            heightfield_byte_budget: Self::DEFAULT_HEIGHTFIELD_BYTE_BUDGET,
+            truncation: None,
         }
+    }
+
+    /// This history with its heightfield byte budget replaced: the ring
+    /// evicts oldest records once the distinct retained grids measured by
+    /// [`History::heightfield_bytes`] exceed `bytes`.
+    ///
+    /// A construction-time seam, consuming `self` so the call chains off
+    /// [`History::new`] / [`History::with_capacity`] — and so the *next*
+    /// budget (`TOOL-503`'s snapshot-byte gate is the named one) is a new
+    /// method beside this one, not a wider signature (D12). A budget below
+    /// what the ring already retains takes effect at the next
+    /// [`History::push`]: eviction is a push-time act, so its notice always
+    /// has a caller in place to collect it.
+    pub fn with_heightfield_byte_budget(mut self, bytes: usize) -> Self {
+        self.heightfield_byte_budget = bytes;
+        self
     }
 
     /// Take one undo record if `reply` says a command completed, and nothing
@@ -259,6 +363,10 @@ impl History {
     /// Every other reply — including [`Reply::Cancelled`], which by definition
     /// produced no change to record — is ignored, so a caller that pipes every
     /// reply through here gets Rhino's rule without having to know it.
+    ///
+    /// A `true` return is the moment to read [`History::truncation`]: if the
+    /// record's byte gate evicted terrain history, the notice is waiting
+    /// there for the caller to relay.
     pub fn record(&mut self, reply: &Reply, state: &Snapshot) -> bool {
         let completed = matches!(reply, Reply::Completed(_));
         if completed {
@@ -273,6 +381,15 @@ impl History {
     /// completing — a gumball drag, an import, a property edit committed from a
     /// panel. Command completions should go through `record` so the rule stays in
     /// one place.
+    ///
+    /// Beside the count cap this consults the heightfield byte budget
+    /// ([`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`]): when the **distinct**
+    /// retained grids measured by [`History::heightfield_bytes`] exceed it,
+    /// oldest records are evicted — whole records, never partially shared
+    /// state — and the typed notice is left at [`History::truncation`]. The
+    /// newest record always lands: the gate bounds what the ring *retains*,
+    /// it never refuses what the user just did. Additive to the count cap,
+    /// whose semantics are unchanged (`TOOL-326`).
     pub fn push(&mut self, state: &Snapshot) {
         // Anything ahead of the cursor was undone and is now unreachable.
         self.states.truncate(self.cursor + 1);
@@ -282,6 +399,49 @@ impl History {
             self.dropped = true;
         }
         self.cursor = self.states.len() - 1;
+        self.truncation = self.evict_past_heightfield_budget();
+    }
+
+    /// The byte gate under [`History::push`] (`TOOL-326`): evict oldest
+    /// records while the ring's **distinct** retained grids
+    /// ([`History::heightfield_bytes`]) exceed the budget, and say so.
+    ///
+    /// Two properties the tests pin, both consequences of `TOOL-242`'s
+    /// `Arc`-shared grids:
+    ///
+    /// - **Eviction follows distinct grids, popping whole records.** A
+    ///   dropped record whose grid survives in a newer snapshot frees
+    ///   nothing — that pop is a steppingstone to the older grid behind it,
+    ///   and the loop keeps going until the bytes actually fit.
+    /// - **The floor is the current state's own grids.** The newest snapshot
+    ///   is the model and is never evicted, so once the remaining bytes are
+    ///   what the current state alone holds, further eviction would shrink
+    ///   undo depth while freeing nothing. The gate stops there even when
+    ///   that floor exceeds the budget (a multi-`Site` document can hold
+    ///   more terrain than the budget all by itself); bounding the *model*
+    ///   is import policy (`TOOL-213`, the `TOOL-318` sum), not the ring's.
+    ///
+    /// `None` when nothing was evicted, including an over-budget ring with
+    /// nothing evictable left.
+    fn evict_past_heightfield_budget(&mut self) -> Option<HistoryTruncation> {
+        let bytes_before = self.heightfield_bytes();
+        let floor = Self::distinct_grid_bytes(self.states.back().into_iter());
+        let stop = self.heightfield_byte_budget.max(floor);
+        let mut records_dropped = 0usize;
+        while self.heightfield_bytes() > stop && self.states.len() > 1 {
+            self.states.pop_front();
+            self.cursor -= 1;
+            self.dropped = true;
+            records_dropped += 1;
+        }
+        if records_dropped == 0 {
+            return None;
+        }
+        Some(HistoryTruncation {
+            records_dropped,
+            grid_bytes_freed: bytes_before - self.heightfield_bytes(),
+            undos_retained: self.cursor,
+        })
     }
 
     /// Step back one record, overwriting `state` with the previous snapshot.
@@ -336,16 +496,30 @@ impl History {
     ///   terrain produces a new buffer, so a ring holding the pre- and
     ///   post-edit states holds two grids — two, not depth-many.
     ///
-    /// The caller compares this against a budget it owns; the ring does not
-    /// itself refuse a record, because the honest place to stop an oversized
-    /// import is the import-time warn
-    /// ([`SIZE_WARNING_THRESHOLD_BYTES`](crate::persist::SIZE_WARNING_THRESHOLD_BYTES)),
-    /// and a *sequence* of distinct terrain edits is bounded by this number
-    /// staying observable. The measure, not a gate.
+    /// Since `TOOL-326` the ring itself consumes the measure:
+    /// [`History::push`] evicts oldest records past
+    /// [`DEFAULT_HEIGHTFIELD_BYTE_BUDGET`](History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET),
+    /// so a *sequence* of distinct terrain edits is bounded by enforcement,
+    /// not only by this number staying observable. The ring still never
+    /// refuses a **record** — the honest place to stop an oversized import
+    /// stays the import-time policy
+    /// ([`SIZE_WARNING_THRESHOLD_BYTES`](crate::persist::SIZE_WARNING_THRESHOLD_BYTES));
+    /// the gate only trims what the ring *retains*, oldest first, and says
+    /// so ([`History::truncation`]). External callers (the budget's policy
+    /// read, the perf probe) read the same number.
     pub fn heightfield_bytes(&self) -> usize {
+        Self::distinct_grid_bytes(self.states.iter())
+    }
+
+    /// Distinct-grid bytes over `snapshots`: grids deduped by shared-buffer
+    /// identity, each priced once — the accounting rule
+    /// [`History::heightfield_bytes`] states, factored out so the eviction
+    /// floor (the current state alone) is measured by the same code that
+    /// measures the ring.
+    fn distinct_grid_bytes<'a>(snapshots: impl Iterator<Item = &'a Snapshot>) -> usize {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut total = 0usize;
-        for snapshot in &self.states {
+        for snapshot in snapshots {
             for grid in snapshot.topology.heightfield_grids() {
                 if seen.insert(grid.grid_identity()) {
                     total += grid.elevation_bytes();
@@ -353,6 +527,28 @@ impl History {
             }
         }
         total
+    }
+
+    /// The heightfield byte budget [`History::push`]'s gate enforces:
+    /// [`DEFAULT_HEIGHTFIELD_BYTE_BUDGET`](History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET)
+    /// unless [`History::with_heightfield_byte_budget`] replaced it.
+    pub const fn heightfield_byte_budget(&self) -> usize {
+        self.heightfield_byte_budget
+    }
+
+    /// The typed notice the most recent [`History::push`] produced, when its
+    /// byte gate evicted terrain history — `None` when that push kept
+    /// everything (`TOOL-326`).
+    ///
+    /// A pull, not a return value, deliberately: `push` is called from a
+    /// dozen statement-position sites (`record`, the wasm command runner,
+    /// gumball, import) that have no use for a value, and the caller that
+    /// *relays* notices is the one that just recorded a command — it reads
+    /// this after [`History::record`] returns `true` and forwards the
+    /// sentence. Overwritten — not accumulated — by every push, so a stale
+    /// notice cannot be re-reported.
+    pub const fn truncation(&self) -> Option<HistoryTruncation> {
+        self.truncation
     }
 
     /// How many undos this history retains. Records past it drop the oldest.
@@ -1048,5 +1244,236 @@ mod tests {
         let mut history = History::new(&state(1));
         history.push(&state(2));
         assert_eq!(history.heightfield_bytes(), 0);
+    }
+
+    // -- the terrain byte gate (TOOL-326) ------------------------------------
+
+    /// The budget is derived, not stated (the `TOOL-317` pattern
+    /// `DEFAULT_CAPACITY` set): the default reads `PlatformBudget`'s
+    /// retained-set ceiling, so the 4 GiB assumption moves in one place or
+    /// not at all — a history constructed without an override enforces
+    /// exactly the wall the import policy prices against.
+    #[test]
+    fn the_default_byte_budget_reads_the_platform_budget() {
+        use crate::kernel::budget::PlatformBudget;
+        assert_eq!(
+            History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET,
+            PlatformBudget::wasm32_default().retained_import_ceiling_bytes() as usize,
+            "the ring's byte budget reads the type"
+        );
+        let history = History::new(&state(0));
+        assert_eq!(
+            history.heightfield_byte_budget(),
+            History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET
+        );
+        assert_eq!(history.truncation(), None, "a fresh ring evicted nothing");
+    }
+
+    /// The gate: pushes past the byte budget evict the OLDEST distinct grids
+    /// first, hold the ring's measure at the budget, and leave the typed
+    /// notice. Undoing past the evicted point then refuses with the same
+    /// `UndoLimitReached` the count cap uses — depth shrank, typed twice.
+    #[test]
+    fn pushes_past_the_byte_budget_evict_the_oldest_grids_first() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        let first = terrain_state(n, 1.0);
+        // Capacity is NOT the constraint here: 8 undos of room, but only two
+        // distinct grids' bytes of budget.
+        let mut history =
+            History::with_capacity(&first, 8).with_heightfield_byte_budget(2 * grid_bytes);
+        assert_eq!(history.heightfield_byte_budget(), 2 * grid_bytes);
+
+        let second = terrain_state(n, 2.0);
+        history.push(&second);
+        assert_eq!(history.heightfield_bytes(), 2 * grid_bytes);
+        assert_eq!(history.truncation(), None, "two grids fit the budget");
+        assert_eq!(history.undo_depth(), 1);
+
+        let third = terrain_state(n, 3.0);
+        history.push(&third);
+        assert_eq!(
+            history.heightfield_bytes(),
+            2 * grid_bytes,
+            "the third distinct grid evicts the first: the ring stays at the budget"
+        );
+        assert_eq!(
+            history.truncation(),
+            Some(HistoryTruncation {
+                records_dropped: 1,
+                grid_bytes_freed: grid_bytes,
+                undos_retained: 1,
+            })
+        );
+        assert_eq!(*history.current(), third, "the newest record always lands");
+
+        // Oldest-first: what remains is second -> third, and the walk back
+        // refuses past second with the cap's own typed reason.
+        let mut live = third.clone();
+        history
+            .undo(&mut live)
+            .expect("the second terrain is retained");
+        assert_eq!(live, second);
+        assert_eq!(
+            history.undo(&mut live),
+            Err(HistoryError::UndoLimitReached),
+            "the first terrain was evicted by the byte gate"
+        );
+    }
+
+    /// Eviction follows DISTINCT grids, popping whole records: a record with
+    /// no grid at the front frees nothing when popped — a steppingstone —
+    /// and the loop keeps going until the oldest grid actually drops. The
+    /// notice counts records and freed bytes separately because they
+    /// genuinely differ.
+    #[test]
+    fn eviction_counts_records_and_freed_bytes_separately() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        let start = state(1);
+        let mut history =
+            History::with_capacity(&start, 8).with_heightfield_byte_budget(grid_bytes * 3 / 2);
+        history.push(&terrain_state(n, 1.0));
+        let second = terrain_state(n, 2.0);
+        history.push(&second);
+
+        // [start (no grid), first (G1), second (G2)]: two grids over a
+        // 1.5-grid budget. Popping `start` frees nothing; popping the first
+        // terrain frees one grid. Two records, one grid's bytes.
+        assert_eq!(
+            history.truncation(),
+            Some(HistoryTruncation {
+                records_dropped: 2,
+                grid_bytes_freed: grid_bytes,
+                undos_retained: 0,
+            }),
+            "two records popped, one grid freed"
+        );
+        assert_eq!(history.heightfield_bytes(), grid_bytes);
+        assert!(
+            !history.can_undo(),
+            "everything older than the edit is gone"
+        );
+        assert_eq!(*history.current(), second);
+    }
+
+    /// The floor: once the ring holds only what the CURRENT state's grids
+    /// cost, eviction stops even over budget — dropping more records would
+    /// shrink undo depth while freeing nothing. The current snapshot is the
+    /// model; bounding the model is import policy, not the ring's.
+    #[test]
+    fn eviction_stops_at_the_current_states_own_grids() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        // Budget under ONE grid: the current terrain alone exceeds it.
+        let first = terrain_state(n, 1.0);
+        let mut history =
+            History::with_capacity(&first, 8).with_heightfield_byte_budget(grid_bytes / 2);
+        let second = terrain_state(n, 2.0);
+        history.push(&second);
+        // The old grid IS evictable and goes; the current one cannot.
+        assert_eq!(
+            history.truncation(),
+            Some(HistoryTruncation {
+                records_dropped: 1,
+                grid_bytes_freed: grid_bytes,
+                undos_retained: 0,
+            })
+        );
+        assert_eq!(
+            history.heightfield_bytes(),
+            grid_bytes,
+            "over budget, at the floor"
+        );
+
+        // A further record over the SAME grid: everything retained shares
+        // the current grid, so there is nothing eviction could free — no
+        // record drops, no notice fires, and undo depth is preserved.
+        history.push(&second);
+        assert_eq!(history.truncation(), None, "futile eviction is refused");
+        assert_eq!(history.undo_depth(), 1);
+        assert_eq!(history.heightfield_bytes(), grid_bytes);
+    }
+
+    /// A model with no terrain never meets the gate: zero grid bytes fit
+    /// every budget — including zero — so ordinary wall-and-slab pushes keep
+    /// the count cap as their only limit, unchanged.
+    #[test]
+    fn a_model_without_terrain_never_truncates() {
+        let start = state(0);
+        let mut history = History::with_capacity(&start, 4).with_heightfield_byte_budget(0);
+        for n in 1..=8 {
+            history.push(&state(n));
+            assert_eq!(history.truncation(), None, "push {n}");
+        }
+        assert_eq!(history.undo_depth(), 4, "the count cap, not the byte gate");
+    }
+
+    /// The gate rides `record` too: it is `push` under the hood, so a
+    /// completed command that rebuilds a grid truncates the same way, and
+    /// the notice waits where the recording caller reads it.
+    #[test]
+    fn record_reaches_the_gate_like_push() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        let mut history = History::with_capacity(&terrain_state(n, 1.0), 8)
+            .with_heightfield_byte_budget(grid_bytes);
+        assert!(history.record(&Reply::Completed(command()), &terrain_state(n, 2.0)));
+        let notice = history.truncation().expect("the byte gate fired");
+        assert_eq!(notice.records_dropped, 1);
+        assert_eq!(notice.grid_bytes_freed, grid_bytes);
+        assert_eq!(notice.undos_retained, 0);
+    }
+
+    /// Pushing a stream of distinct grids holds the ring AT the budget after
+    /// every step — the bound is enforced, not eventual — while undo depth
+    /// degrades gracefully to what the budget affords instead of to zero.
+    #[test]
+    fn a_stream_of_distinct_edits_never_exceeds_the_budget() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        let budget = 3 * grid_bytes;
+        let mut history =
+            History::with_capacity(&terrain_state(n, 0.0), 16).with_heightfield_byte_budget(budget);
+        for step in 1..=12 {
+            history.push(&terrain_state(n, f64::from(step)));
+            assert!(
+                history.heightfield_bytes() <= budget,
+                "step {step}: {} bytes > {budget}",
+                history.heightfield_bytes()
+            );
+        }
+        // Three retained snapshots x one distinct grid each: two undos, not
+        // zero — the depth the budget affords.
+        assert_eq!(history.undo_depth(), 2);
+        assert_eq!(history.heightfield_bytes(), budget);
+    }
+
+    /// The notice is a sentence, not a code: it names how many records went,
+    /// what that freed, and where depth stands — the numbers the wasm relay
+    /// needs. Different truncations read differently.
+    #[test]
+    fn the_truncation_notice_says_what_shrank() {
+        let a = HistoryTruncation {
+            records_dropped: 2,
+            grid_bytes_freed: 8192,
+            undos_retained: 1,
+        };
+        let b = HistoryTruncation {
+            records_dropped: 1,
+            grid_bytes_freed: 4096,
+            undos_retained: 0,
+        };
+        for notice in [&a, &b] {
+            let text = notice.to_string();
+            assert!(!text.is_empty());
+            assert!(
+                text.contains(&notice.records_dropped.to_string())
+                    && text.contains(&notice.grid_bytes_freed.to_string())
+                    && text.contains(&notice.undos_retained.to_string()),
+                "{text}"
+            );
+        }
+        assert_ne!(a.to_string(), b.to_string());
     }
 }
