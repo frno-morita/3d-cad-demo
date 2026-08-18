@@ -54,6 +54,12 @@ Present with the question tool — these rows, this order, appending
    transitive critical path, what each available row unblocks, what the pins
    gate — from `./scripts/task.sh roadmap`. The recommendation rule above
    never picks this row; it is there for the user to pick
+5. Refresh ROADMAP.md — regenerate the dated snapshot file (TOOL-501): loads
+   the `roadmap-refresh` skill, which runs as a NORMAL CLAIMED task — it
+   edits `ROADMAP.md`, a tracked shared file — following that file's own
+   "How to regenerate" procedure and appending one snapshot-history row.
+   The recommendation rule never picks this row either; a refresh happens
+   on the user's order (that is ROADMAP.md's whole maintenance model)
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -149,6 +155,13 @@ On the answer:
   Exit here runs the same close as the evaluation Exit branch: D18 queue
   block, sign-off when nothing is left waiting, then `opencode_exit` as the
   very last action (same skip rule when the tool is absent).
+- **Refresh ROADMAP.md** -> load the `roadmap-refresh` skill and follow it
+  (TOOL-501). Unlike Show roadmap this branch DOES claim: the skill files a
+  one-off board row owning `ROADMAP.md`, `start`s it, regenerates the
+  snapshot in the workspace per ROADMAP.md's own "How to regenerate"
+  section, and closes with the full AGENTS.md finishing duties (done,
+  write-ups, stats, finish). The refresh is the session's one task; the
+  end-of-run menu is the normal-run one below.
 - **A typed custom answer** -> treat it as the session's instruction.
 
 The menu itself claims no task, edits no file, and never counts as the

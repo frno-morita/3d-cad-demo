@@ -115,7 +115,11 @@ once the release cadence lands — the full version is in `PLAN.md`):
 
 ## How to regenerate
 
-A dedicated, user-ordered run (never a side effect of another task):
+A dedicated, user-ordered run (never a side effect of another task). The
+run-mode start menu's **"Refresh ROADMAP.md"** row starts one — it loads the
+`roadmap-refresh` skill, which wraps the procedure below in the board's
+claim discipline (a refresh run files and claims a one-off row owning this
+file) — and a typed order naming this file does the same:
 
 1. `./scripts/task.sh roadmap` — counts, pins, critical path (never re-derive
    these by hand).
