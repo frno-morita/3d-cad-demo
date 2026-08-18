@@ -1,4 +1,4 @@
-### TOOL-426 -- refine_cell seeds u,v in model coords but evaluates height() in parameters, so projection on a nonzero-origin heightfield lands |origin| off (measured 111.8 m at origin (100,50)) -- unify the frame
+### TOOL-426 -- refine_cell seeds u,v in model coords but evaluates height() in parameters, so projection on a nonzero-origin heightfield lands |origin| off (measured 111.8 m at origin (100,50)) -- unify the frame … done 2026-08-18
 
 Filed by tromso.20260817-203731-24a on 2026-08-17 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

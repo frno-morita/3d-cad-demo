@@ -864,6 +864,18 @@ impl Heightfield {
     /// step test. `None` is reserved for what the trait documents: a search
     /// that does not converge within `trials`, a singular system, or a step
     /// that is not finite.
+    ///
+    /// The whole iteration runs in **parameter space** — the
+    /// `Surface::subs` convention, point = `origin.xy + (u, v)` — seed,
+    /// clamps, residual and return value alike, so the frame is uniform
+    /// whatever `origin` is (TOOL-426; a nonzero-origin grid is what TOOL-369
+    /// gates imports on, D100). The residual is written
+    /// `subs − (point − origin)` rather than `subs − point`: a translation
+    /// leaves `F` and its Jacobian untouched, so the iteration is
+    /// indifferent to the shift, but subtracting `origin` from `point` FIRST
+    /// keeps both operands at grid scale — `(u, v, h)` are each ≤ the grid
+    /// extent, so at a far-off origin the difference never pays the model
+    /// coordinates' rounding to say what the residual is.
     fn refine_cell(
         &self,
         i: usize,
@@ -873,15 +885,16 @@ impl Heightfield {
         tol: &Tolerance,
         trials: usize,
     ) -> Option<(f64, f64)> {
-        let (x0, y0) = (self.origin.x, self.origin.y);
         let (mut u, mut v) = (
-            x0 + (i as f64 + tx.clamp(0.0, 1.0)) * self.dx,
-            y0 + (j as f64 + ty.clamp(0.0, 1.0)) * self.dy,
+            (i as f64 + tx.clamp(0.0, 1.0)) * self.dx,
+            (j as f64 + ty.clamp(0.0, 1.0)) * self.dy,
         );
-        let (umin, umax) = (x0 + i as f64 * self.dx, x0 + (i + 1) as f64 * self.dx);
-        let (vmin, vmax) = (y0 + j as f64 * self.dy, y0 + (j + 1) as f64 * self.dy);
+        let (umin, umax) = (i as f64 * self.dx, (i + 1) as f64 * self.dx);
+        let (vmin, vmax) = (j as f64 * self.dy, (j + 1) as f64 * self.dy);
+        // The query, expressed in parameter space once — see the doc above.
+        let p = point - DVec3::new(self.origin.x, self.origin.y, 0.0);
         for _ in 0..trials {
-            let r = DVec3::new(u, v, self.height(u, v)) - point;
+            let r = DVec3::new(u, v, self.height(u, v)) - p;
             let su = self.uder_at(u, v);
             let sv = self.vder_at(u, v);
             let f = DVec2::new(r.dot(su), r.dot(sv));
@@ -1516,6 +1529,74 @@ mod tests {
         );
         assert!((v - 0.5).abs() < 1e-9);
         // A point *on* a steep cell projects to itself, not to within a cell.
+        let on = ramp.subs(1.2, 0.7);
+        let (u2, v2) = ramp
+            .search_nearest_parameter(on, None, &t, 32)
+            .expect("an on-surface point converges");
+        assert!((u2 - 1.2).abs() < 1e-9 && (v2 - 0.7).abs() < 1e-9);
+    }
+
+    /// The refinement runs in parameter space at any origin (TOOL-426): the
+    /// ramp above re-anchored to `(100, 50, z)` — the placement TOOL-369's
+    /// probe translated a terrain to — must project identically. Before the
+    /// frame repair the seed and residual were model-framed, so the converged
+    /// `(u, v)` was off by the origin and `subs` then added the origin a
+    /// second time — a `LoopOffSurface` at `|origin|` on every top edge.
+    #[test]
+    fn a_heightfield_at_a_nonzero_origin_refines_in_parameter_space() {
+        let t = tol();
+        let origin = DVec3::new(100.0, 50.0, 0.25);
+        // The same z = x ramp as the origin-zero steep-cell test, anchored at
+        // `origin` — the terrain TOOL-369's probe built and translated.
+        let ramp = Surface::Heightfield(
+            Heightfield::new(
+                origin,
+                1.0,
+                1.0,
+                3,
+                3,
+                vec![
+                    0.0, 1.0, 2.0, //
+                    0.0, 1.0, 2.0, //
+                    0.0, 1.0, 2.0,
+                ],
+            )
+            .expect("a ramp at a nonzero origin"),
+        );
+        // The steep-cell query, displaced by the origin. The samples are
+        // absolute z (the Heightfield contract), so the surface is
+        // z = x − 100 whatever `origin.z` says; its foot from (101, 2.25) in
+        // the xz-profile is x* = (101 + 2.25 + 100)/2 = 101.625 — parameters
+        // (1.625, 0.5), foot z = 1.625.
+        let p = DVec3::new(101.0, 50.5, 2.25);
+        let (u, v) = ramp
+            .search_nearest_parameter(p, None, &t, 32)
+            .expect("a steep projection converges at any origin");
+        assert!(
+            (u - 1.625).abs() < t.linear() && (v - 0.5).abs() < t.linear(),
+            "the returned parameter is the origin-zero one: ({u}, {v})"
+        );
+        // The foot the parameters name is the true perpendicular foot: the
+        // displacement is along the normal, and `subs` does not re-add the
+        // origin to an already-model-framed answer (the 111.8 m misreport).
+        let foot = ramp.subs(u, v);
+        let true_foot = DVec3::new(101.625, 50.5, 1.625);
+        assert!(
+            (foot - true_foot).length() < t.linear(),
+            "the foot lands at {true_foot:?}, got {foot:?}"
+        );
+        let off = p - foot;
+        assert!(
+            off.dot(ramp.uder(u, v)).abs() < 1e-9 && off.dot(ramp.vder(u, v)).abs() < 1e-9,
+            "the displacement is along the normal"
+        );
+        let d = ramp.distance_to_point(p, &t).expect("finite");
+        assert!(
+            (d - off.length()).abs() < 1e-9,
+            "the measured distance is the perpendicular one, not |origin|"
+        );
+        // An on-surface point projects to its own parameters, not to a
+        // model-framed pair the origin then shifts again.
         let on = ramp.subs(1.2, 0.7);
         let (u2, v2) = ramp
             .search_nearest_parameter(on, None, &t, 32)
