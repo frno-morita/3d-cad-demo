@@ -1,4 +1,4 @@
-### TOOL-406 -- Re-point the viewport gesture legend at state.svelte.ts POINTER_GESTURES: Viewport.svelte still spells 'click picks / drag selects / right drag orbits / shift+drag pans / wheel zoom' as its own string literal while TOOL-371's help panel renders the named table, so one behaviour has two renderings that can drift (2.12's own comment says this legend has to stay true)
+### TOOL-406 -- Re-point the viewport gesture legend at state.svelte.ts POINTER_GESTURES: Viewport.svelte still spells 'click picks / drag selects / right drag orbits / shift+drag pans / wheel zoom' as its own string literal while TOOL-371's help panel renders the named table, so one behaviour has two renderings that can drift (2.12's own comment says this legend has to stay true) done 2026-08-18
 
 Filed by aurorae.20260817-192617-418 on 2026-08-17 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

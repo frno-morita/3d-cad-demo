@@ -217,8 +217,14 @@ export interface HelpRow {
   /** The gesture or key, spelled the way the viewport legend spells it. */
   keys: string;
   /** What it does, in one sentence. */
-  means: string;
-}
+   means: string;
+   /**
+    * The terse fragment the viewport legend renders for this row
+    * (`TOOL-406`), where one line must hold what the panel gives a sentence.
+    * Omitted on rows the legend does not carry at all.
+    */
+   legend?: string;
+ }
 
 /**
  * The mouse gestures, for the help overlay (`TOOL-371`).
@@ -233,26 +239,36 @@ export interface HelpRow {
  * legend's, which `2.12`'s own comment says has to stay true.
  *
  * **A table in this module rather than markup in the overlay**, for one
- * reason: the viewport legend states these same gestures as a string literal in
- * `Viewport.svelte` — not this row's file — so the row that next touches that
- * legend can render it from here instead of keeping a third copy. Two copies
- * with one of them named and importable is what this leaves behind; three
- * unnamed ones is what it refuses. It sits beside {@link SNAP_KINDS} because
- * that is the established home for chrome-side copy the components share.
+ * reason: the viewport legend in `Viewport.svelte` renders the same gestures
+ * from the `legend` fragments (`TOOL-406`), so one edit here reaches both
+ * surfaces and there is no second copy to drift. A row with no `legend`
+ * fragment is one the one-line legend does not carry (Enter on right click,
+ * the gumball handles) — the panel's sentences are theirs alone. It sits
+ * beside {@link SNAP_KINDS} because that is the established home for
+ * chrome-side copy the components share.
  */
 export const POINTER_GESTURES: ReadonlyArray<HelpRow> = [
-  { keys: "click", means: "Pick what is under the cursor, or answer a point prompt with it" },
-  { keys: "shift+click", means: "Add to the selection" },
-  { keys: "ctrl+click", means: "Remove from the selection" },
+  {
+    keys: "click",
+    means: "Pick what is under the cursor, or answer a point prompt with it",
+    legend: "click picks",
+  },
+  { keys: "shift+click", means: "Add to the selection", legend: "shift+click adds" },
+  { keys: "ctrl+click", means: "Remove from the selection", legend: "ctrl+click removes" },
   {
     keys: "drag empty space",
     means:
       "Select by rectangle: a solid border takes what it encloses, a dashed one what it touches",
+    legend: "drag selects",
   },
   { keys: "right click", means: "Enter — finish the running command, or repeat the last one" },
-  { keys: "right drag", means: "Orbit the camera (a left drag on an object orbits too)" },
-  { keys: "shift+drag, middle drag", means: "Pan" },
-  { keys: "wheel", means: "Zoom towards the cursor" },
+  {
+    keys: "right drag",
+    means: "Orbit the camera (a left drag on an object orbits too)",
+    legend: "right drag orbits",
+  },
+  { keys: "shift+drag, middle drag", means: "Pan", legend: "shift+drag pans" },
+  { keys: "wheel", means: "Zoom towards the cursor", legend: "wheel zoom" },
   {
     keys: "drag a gumball handle",
     means: "Move the selection along that handle; alt+drag leaves a copy behind",

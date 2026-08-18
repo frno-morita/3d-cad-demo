@@ -2,7 +2,18 @@
   import { onMount } from "svelte";
   import { Popover } from "bits-ui";
 
-  import { aurora } from "$lib/aurora/state.svelte";
+  import { aurora, POINTER_GESTURES } from "$lib/aurora/state.svelte";
+
+  /**
+   * The legend's gesture run: the `legend` fragments of the gestures table,
+   * joined the way the panel joins its rows (`TOOL-406`). Static — the table
+   * never changes at runtime — so this is computed once, not per frame. Rows
+   * without a fragment (Enter on right click, the gumball handles) are the
+   * ones the one-line legend does not carry.
+   */
+  const gestureLegend = POINTER_GESTURES.flatMap((row) => (row.legend ? [row.legend] : [])).join(
+    " · ",
+  );
 
   let container: HTMLDivElement;
   let canvas: HTMLCanvasElement;
@@ -610,7 +621,11 @@
     Orientation hint; the grid is metric so this doubles as a scale legend.
     The gesture list is the one thing here that has to stay true: since `2.12` a
     left-drag on empty space selects instead of orbiting (D60), and a hint that
-    still said "drag orbit" would teach the one gesture that changed.
+    still said "drag orbit" would teach the one gesture that changed. It renders
+    the `legend` fragments of `POINTER_GESTURES` (`TOOL-406`) — the table the
+    help overlay (`TOOL-371`) reads the full sentences from — so one edit in
+    `state.svelte.ts` reaches both surfaces and a gesture added to the table
+    appears here too.
 
     The `units=` readout beside it (`TOOL-331`, IDEA-278 settled the placement):
     the document's display unit as a persistent cue, complementing the legend's
@@ -626,8 +641,7 @@
     <div
       class="text-muted-foreground/70 pointer-events-none absolute bottom-2 left-3 font-mono text-[11px]"
     >
-      Z-up · grid 1 m / 10 m · click picks · shift+click adds · ctrl+click removes · drag
-      selects · right drag orbits · shift+drag pans · wheel zoom · <Popover.Root>
+      Z-up · grid 1 m / 10 m · {gestureLegend} · <Popover.Root>
         <Popover.Trigger
           title="Display unit — click to change (the Units command)"
           class="text-foreground/80 hover:text-foreground pointer-events-auto cursor-pointer underline decoration-dotted underline-offset-2"
