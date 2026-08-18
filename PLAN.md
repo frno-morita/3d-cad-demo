@@ -2042,6 +2042,10 @@ Board order, and why it is this order:
   sampler, slope-scaled texel bias, shadowing the direct sun only. Its own
   visual acceptance (acne/peter-pan at the default sun) is a browser look,
   not a gate number.
+  `TOOL-414` landed 2026-08-18: first launch is a two-storey flat-roofed
+  house on the knoll's apron — 3 slabs, 11 wall runs `classify` reads as
+  `Wall` unforced, 4 doors and 7 windows through the hosted-subtract path,
+  26 drawn solids.
 - **`TOOL-430` high-res snapshot** — offscreen re-render through the full
   pass chain at print resolution, PNG out. Deliberately after `TOOL-415` so
   the first picture already carries AO, shadows and the solar sun.

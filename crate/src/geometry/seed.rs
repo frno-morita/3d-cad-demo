@@ -25,91 +25,235 @@
 //! `crate/tests/gate.rs`. A failing gate after an edit here is that pairing
 //! working, not a test to repair.
 //!
-//! Numbers only. The names the object list shows — "L-plan mass", "Wall",
-//! "Site" — are `Name=` options the boundary's `seed()` passes at mint time
-//! (`TOOL-365`; they are document facts, but presentation ones the gate never
-//! measures), and the level names live beside their elevations below because
-//! `Level::new` takes both. What is *drawn* is here.
+//! Numbers only. The names the object list shows — "Ground slab", "South
+//! wall", "Site" — are `Name=` options the boundary's `seed()` passes at mint
+//! time (`TOOL-365`; they are document facts, but presentation ones the gate
+//! never measures), and the level names live beside their elevations below
+//! because `Level::new` takes both. What is *drawn* is here.
 //!
 //! Each item's field order is the argument order of the call that consumes it,
 //! so the two read together.
 //!
-//! Since `TOOL-365` the scene is a small composed site, not three shapes: the
-//! three masses (unchanged, and their gate literals with them), two named
-//! levels, a wall south of the L-plan hosting a door and a window cut through
-//! the real hosted-subtract path, and a synthetic heightfield terrain in the
-//! `[0, 48] × [0, 48]` quadrant. The quadrant is not a taste choice: a
-//! topology-resident heightfield's parameter space **is** model `(x, y)`
-//! (`validate.rs#check_edge_on_face` states it; `tess.rs#grid_point` adds
-//! `origin.x/y` where the terrain builder's vertices use ring coordinates
-//! raw), so the grid origin must stay `(0, 0, 0)` and the patch lives where
-//! the parameters do. Measured 2026-08-16: a nonzero x/y origin builds a
-//! solid whose every heightfield edge fails validation
-//! (`UndeterminedProjection`).
-
-/// The concave L-shaped floor plan, flat `[x0, y0, x1, y1, ...]` in metres.
-///
-/// Concave on purpose: the notch at `(5, 5)` is what exercises the ear-clipping
-/// triangulator, and it is interior, so the footprint's extremes are still
-/// `0..12` by `0..11`.
-pub const L_PLAN: [f64; 12] = [
-    0.0, 0.0, 12.0, 0.0, 12.0, 5.0, 5.0, 5.0, 5.0, 11.0, 0.0, 11.0,
-];
-
-/// The plane the L-plan footprint is drawn on, and the base of its sweep.
-pub const L_PLAN_BASE_Z: f64 = 0.0;
-
-/// How far the L-plan footprint sweeps along +Z, in metres.
-pub const L_PLAN_HEIGHT: f64 = 3.2;
-
-/// The block set back from the mass: `(x, y, z, width, depth, height)`.
-///
-/// `(x, y)` is the centre of the footprint and `z` its base, as
-/// `wasm_api/objects.rs#box_ring` reads it; `height` is the sweep handed to
-/// `add_solid` beside that ring.
-pub const BOX: (f64, f64, f64, f64, f64, f64) = (-7.0, 3.0, 0.0, 5.0, 6.0, 6.5);
-
-/// The column: `(x, y, z, radius, sides, height)`, as
-/// `wasm_api/objects.rs#prism_ring` reads it.
-///
-/// A regular N-gon of straight edges, not a cylinder — `radius` is the
-/// circumradius, and the ring starts on +X.
-pub const PRISM: (f64, f64, f64, f64, u32, f64) = (-7.0, -5.0, 0.0, 0.4, 16, 3.2);
+//! ## The scene: a small flat-roofed house on the knoll (`TOOL-414`)
+//!
+//! Since `TOOL-414` the scene is a recognisable dwelling, not a kernel test
+//! bed: two storeys of slabs and a roof on the two levels, a perimeter of
+//! wall runs and two interior partitions — every run proportioned so
+//! `classify` (`D50`) reads `Wall` with no `Class=` forced — hosting four
+//! doors and seven windows through the real hosted-subtract path, all
+//! standing on the flat apron of the synthetic heightfield terrain
+//! (`TOOL-365`) in the `[0, 48] × [0, 48]` quadrant. The house sits at
+//! x 2..14, y 18..27, where the separable grid is flat at −0.05 m, so every
+//! ground-floor base at z = 0 bears 50 mm clear of the ground.
+//!
+//! A box constant is `(x, y, z, width, depth, height)` — `(x, y)` the
+//! footprint's centre, `z` its base — as `wasm_api/objects.rs#box_ring`
+//! reads it. An opening keeps its host's `y` and `depth` and moves only its
+//! centre `x` and sill/head `z`: the void's depth is the wall's plus a
+//! millimetre past each face (`OpeningTool`'s own rule), so it pierces
+//! whole, and no two openings in one wall share a plane — the coplanar-cut
+//! family is a kernel stress fixture, not a first-load scene. A flat roof
+//! is the honest scope: extrusion is footprint-in-XY along +Z (invariant
+//! 5), and a pitched roof needs a kernel op nobody has.
+//!
+//! The quadrant is not a taste choice: a topology-resident heightfield's
+//! parameter space **is** model `(x, y)` (`validate.rs#check_edge_on_face`
+//! states it; `tess.rs#grid_point` adds `origin.x/y` where the terrain
+//! builder's vertices use ring coordinates raw), so the grid origin must
+//! stay `(0, 0, 0)` and the patch lives where the parameters do. Measured
+//! 2026-08-16: a nonzero x/y origin builds a solid whose every heightfield
+//! edge fails validation (`UndeterminedProjection`).
 
 /// The two levels a new document opens with: `(name, elevation)` in metres,
 /// in `Level::new`'s argument order (`TOOL-365`).
 ///
-/// "Level 1" at the ground plane so every shape minted at `z = 0` resolves to
-/// it (the `level_below` rule), "Level 2" at the L-plan's head so the Levels
-/// panel and the level-grouped schedule open with a real storey stack rather
-/// than empty.
-pub const LEVELS: [(&str, f64); 2] = [("Level 1", 0.0), ("Level 2", 3.2)];
+/// "Level 1" at the ground plane so every ground-floor shape minted at
+/// `z = 0` resolves to it (the `level_below` rule), "Level 2" at the floor
+///-to-floor height so the upper slab, the upper walls and the roof resolve
+/// to it — the Levels panel and the level-grouped schedule open with a real
+/// storey stack rather than empty.
+pub const LEVELS: [(&str, f64); 2] = [("Level 1", 0.0), ("Level 2", 3.0)];
 
-/// The wall south of the L-plan: `(x, y, z, width, depth, height)`, read by
-/// `wasm_api/objects.rs#box_ring` exactly as [`BOX`] is (`TOOL-365`).
+/// Every wall in the house, interior and exterior, is this thick.
 ///
-/// An 8 m run along X, 300 mm thick, 3 m high — proportions `classify`'s wall
-/// rule reads as a wall on its own (`h ≥ 2t`, `l ≥ 4t`), though the boundary
-/// forces `Class=Wall` as `WallTool` does. It hosts [`DOOR`] and [`WINDOW`].
-pub const WALL: (f64, f64, f64, f64, f64, f64) = (6.0, -5.0, 0.0, 8.0, 0.3, 3.0);
+/// One number on purpose: the house reads as one construction, and a second
+/// thickness is a choice Phase 7's wall types, not a seed, should make.
+pub const WALL_THICKNESS: f64 = 0.2;
 
-/// The door's void through [`WALL`]: `(x, y, z, width, depth, height)` for
-/// `box_ring`, minted `Class=Opening` then filled `Class=Door` (`TOOL-365`).
-///
-/// The base sits **in the wall's own base plane** — the eruption family
-/// `TOOL-279` taught the subtract op, exactly what `OpeningTool` mints for a
-/// door — and the head stays under the wall's. The depth is the wall's
-/// thickness plus a millimetre past each face (`OpeningTool`'s own rule), so
-/// the cut pierces whole.
-pub const DOOR: (f64, f64, f64, f64, f64, f64) = (4.0, -5.0, 0.0, 1.0, 0.302, 2.1);
+/// Every exterior run rises 3.2 m off its level's slab: 200 mm past the
+/// 3.0 m floor-to-floor, so the upper storey passes the roof slab's
+/// underside and the roof *bears on* the walls — and each ground run's top
+/// copes its upper twin the same way. `classify`'s wall rule
+/// (h ≥ 2t, l ≥ 4t) reads every run below as a `Wall` on its proportions
+/// alone.
+pub const EXTERIOR_WALL_HEIGHT: f64 = 3.2;
 
-/// The window's void through [`WALL`]: same fields, same route as [`DOOR`],
-/// filled `Class=Window` (`TOOL-365`).
+/// The interior runs rise exactly floor-to-floor, slab underside to slab
+/// underside, as partitions do.
+pub const INTERIOR_WALL_HEIGHT: f64 = 3.0;
+
+/// The ground floor slab — also the pad the house stands on:
+/// `(x, y, z, width, depth, height)` for `box_ring`. A 250 mm slab whose
+/// top is the finished floor at z = 0, 200 mm out beyond the wall faces on
+/// every side. `classify` reads it `Slab` (0.25 thickness, 12.4 × 9.4 plan)
+/// with nothing forced.
+pub const GROUND_SLAB: (f64, f64, f64, f64, f64, f64) = (8.0, 22.5, -0.25, 12.4, 9.4, 0.25);
+
+/// The upper floor slab, its top at Level 2's elevation. `Slab` by
+/// proportion, as [`GROUND_SLAB`] is.
+pub const UPPER_SLAB: (f64, f64, f64, f64, f64, f64) = (8.0, 22.5, 2.8, 12.4, 9.4, 0.25);
+
+/// The flat roof slab, its underside on the upper storey walls' tops
+/// (z 3.0 + [`EXTERIOR_WALL_HEIGHT`]) — so the wall/slab faces meet
+/// coplanar, bearing exactly. `Slab` by proportion; the boundary forces
+/// `Class=Roof` the way `WallTool` forces `Wall`, because a roof is a
+/// function, not a shape `classify` can see.
+pub const ROOF_SLAB: (f64, f64, f64, f64, f64, f64) = (8.0, 22.5, 6.2, 12.4, 9.4, 0.25);
+
+// ---------------------------------------------------------------------------
+// Ground storey (z 0). The perimeter runs clockwise — south, north, west,
+// east — and the two interior runs split the plan into a living room (west
+// half, a window and the garden door south) and a kitchen + hall east of
+// it. Every run is 0.2 thick (`WALL_THICKNESS`), the exterior 3.2 tall
+// (`EXTERIOR_WALL_HEIGHT`), bases at z = 0 on the ground slab's top.
+// ---------------------------------------------------------------------------
+
+/// The south perimeter run, **stopped between the gables' inner faces** —
+/// 11.6 long, faces y 18.0..18.2, x 2.2..13.8. Hosts the entry door, the
+/// garden door and the two living-room windows.
 ///
-/// Strictly interior to the wall's faces in x and z (sill 950 mm, head
-/// 2150 mm — deliberately sharing no plane with the door's head at 2100 mm),
-/// piercing in y as the door does.
-pub const WINDOW: (f64, f64, f64, f64, f64, f64) = (7.5, -5.0, 0.95, 1.5, 0.302, 1.2);
+/// Every run stops at its neighbours' inner faces, so no two walls overlap
+/// anywhere: `choose_host` refuses a void whose solid overlaps two hosts
+/// (`ManyHosts`), and a corner overlap would make exactly that of the voids
+/// nearest the corners.
+pub const SOUTH_WALL_GROUND: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 18.1, 0.0, 11.6, WALL_THICKNESS, EXTERIOR_WALL_HEIGHT);
+
+/// The north perimeter run, between the gables' inner faces, faces
+/// y 26.8..27.0. Hosts the kitchen and bedroom windows.
+pub const NORTH_WALL_GROUND: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 26.9, 0.0, 11.6, WALL_THICKNESS, EXTERIOR_WALL_HEIGHT);
+
+/// The west gable, stopped 50 mm short of the long runs' inner faces —
+/// 8.5 long, faces x 2.0..2.2, y 18.25..26.75. The runs stop at the
+/// gables' inner faces and the gables stop short of the runs', so no two
+/// walls overlap *or touch* anywhere: `choose_host` refuses a void whose
+/// solid's witnesses lie inside two hosts (`ManyHosts`), and a void near a
+/// corner would see both if the runs closed the gap.
+pub const WEST_WALL_GROUND: (f64, f64, f64, f64, f64, f64) =
+    (2.1, 22.5, 0.0, WALL_THICKNESS, 8.5, EXTERIOR_WALL_HEIGHT);
+
+/// The east gable, stopped the same way, faces x 13.8..14.0.
+pub const EAST_WALL_GROUND: (f64, f64, f64, f64, f64, f64) =
+    (13.9, 22.5, 0.0, WALL_THICKNESS, 8.5, EXTERIOR_WALL_HEIGHT);
+
+/// The interior runs at x 8.0, splitting living (west) from kitchen + hall
+/// (east) — TWO runs, south (living/hall) and north (kitchen/hall), each
+/// hosting its one door. One run hosting two doors is outside the subtract
+/// op's accepted families from every side: coplanar heads, two eruption
+/// bases in one base plane (`EruptionIntoHole`), a staggered base that the
+/// first door's edges then enter (all three measured against a first draft
+/// of this scene) — so the partition reads as the two wall segments a
+/// builder would schedule. Both read `Wall` on proportions
+/// (3.0 ≥ 2 × 0.2, 4.24 ≥ 4 × 0.2).
+pub const INTERIOR_WALL_SOUTH: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 20.32, 0.0, WALL_THICKNESS, 4.24, INTERIOR_WALL_HEIGHT);
+
+/// The kitchen/hall interior run — see [`INTERIOR_WALL_SOUTH`].
+pub const INTERIOR_WALL_NORTH: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 24.68, 0.0, WALL_THICKNESS, 4.24, INTERIOR_WALL_HEIGHT);
+
+// The ground-storey openings. Each keeps its host's centre line and pierces
+// 1 mm past each face (depth 0.202); the doors' bases sit in the slab's top
+// plane — the eruption family `TOOL-279` taught the subtract op, exactly
+// what `OpeningTool` mints for a door — and no two openings in one wall
+// share any plane.
+
+/// The entry door through [`SOUTH_WALL_GROUND`], 900 wide, 2.1 tall, into
+/// the hall east of the partition.
+pub const ENTRY_DOOR: (f64, f64, f64, f64, f64, f64) = (11.45, 18.1, 0.0, 0.9, 0.202, 2.1);
+
+/// The garden door through [`SOUTH_WALL_GROUND`] into the living room, a
+/// 1.6 m glazed pair, 2.2 tall — its head sharing no plane with the entry
+/// door's, and every opening's x-span a full wall-thickness clear of the
+/// next: a void whose span crosses an edge an earlier cut left in the host
+/// is `subtract`'s `HostCut` refusal — measured: the door's head edge at
+/// z 2.2 enters a window whose top passes it with the spans overlapping —
+/// so the spans keep 400 mm of wall between them.
+pub const GARDEN_DOOR: (f64, f64, f64, f64, f64, f64) = (5.8, 18.1, 0.0, 1.6, 0.202, 2.2);
+
+/// The living-room windows through [`SOUTH_WALL_GROUND`]: a 2.0 m pair,
+/// one west of the garden door and one east in the hall — the hall window
+/// must sit **east of the partition**: a span crossing the partition's x
+/// reaches it through the wall's inner face, and `choose_host` reads two
+/// hosts (`ManyHosts`, measured). Every jamb strictly inside the run (a
+/// jamb past the run's end is a void poking out of the host, the `HostCut`
+/// family — also measured), and the spans keep the `GARDEN_DOOR` spacing:
+/// touching spans put two void faces in one plane, the `CoplanarFaces`
+/// refusal (measured too).
+pub const LIVING_WINDOWS: [(f64, f64, f64, f64, f64, f64); 2] = [
+    (3.6, 18.1, 0.9, 2.0, 0.202, 1.4),
+    (9.6, 18.1, 0.9, 2.0, 0.202, 1.4),
+];
+
+/// The kitchen window through [`NORTH_WALL_GROUND`], sill 900, head 2300.
+pub const KITCHEN_WINDOW: (f64, f64, f64, f64, f64, f64) = (11.0, 26.9, 0.9, 1.8, 0.202, 1.4);
+
+/// The bedroom window through [`NORTH_WALL_GROUND`], same sill and head.
+pub const BEDROOM_WINDOW: (f64, f64, f64, f64, f64, f64) = (5.0, 26.9, 0.9, 1.5, 0.202, 1.4);
+
+/// The interior doors, one per run — living/hall through
+/// [`INTERIOR_WALL_SOUTH`], kitchen/hall through [`INTERIOR_WALL_NORTH`],
+/// both 800 wide and 2.0 tall with bases in the slab's top plane (the
+/// `TOOL-279` eruption family, one door per host: see the runs' note).
+pub const INTERIOR_DOORS: [(f64, f64, f64, f64, f64, f64); 2] = [
+    (8.0, 20.3, 0.0, 0.202, 0.8, 2.0),
+    (8.0, 24.7, 0.0, 0.202, 0.8, 2.0),
+];
+
+// ---------------------------------------------------------------------------
+// Upper storey (z 3.0, on the upper slab's top): a band of wall runs
+// carrying the roof — one private room over the east half, open over the
+// living room. Openings are windows only; the sill heights differ from the
+// ground storey's, though no cut pair shares a solid here regardless.
+// ---------------------------------------------------------------------------
+
+/// The upper south run, above its ground-storey twin and stopped the same
+/// way. Hosts the upper landing window.
+pub const SOUTH_WALL_UPPER: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 18.1, 3.0, 11.6, WALL_THICKNESS, EXTERIOR_WALL_HEIGHT);
+
+/// The upper north run, above its ground-storey twin. Hosts the two
+/// bedroom windows.
+pub const NORTH_WALL_UPPER: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 26.9, 3.0, 11.6, WALL_THICKNESS, EXTERIOR_WALL_HEIGHT);
+
+/// The upper west gable, above its ground-storey twin — base coplanar with
+/// the twin's head, which `subtract` accepts (the `CoplanarFaces` refusal is
+/// for a cut whose face is coplanar with its *host's*, and the gables host
+/// nothing).
+pub const WEST_WALL_UPPER: (f64, f64, f64, f64, f64, f64) =
+    (2.1, 22.5, 3.0, WALL_THICKNESS, 8.5, EXTERIOR_WALL_HEIGHT);
+
+/// The upper east gable, above its ground-storey twin.
+pub const EAST_WALL_UPPER: (f64, f64, f64, f64, f64, f64) =
+    (13.9, 22.5, 3.0, WALL_THICKNESS, 8.5, EXTERIOR_WALL_HEIGHT);
+
+/// The upper interior run, the partition over the two ground runs — one
+/// run hosting nothing.
+pub const INTERIOR_WALL_UPPER: (f64, f64, f64, f64, f64, f64) =
+    (8.0, 22.5, 3.0, WALL_THICKNESS, 8.6, INTERIOR_WALL_HEIGHT);
+
+/// The upper landing window through [`SOUTH_WALL_UPPER`], sill 600 over the
+/// floor, head 2100.
+pub const LANDING_WINDOW: (f64, f64, f64, f64, f64, f64) = (11.0, 18.1, 3.6, 1.5, 0.202, 1.5);
+
+/// The upper bedroom windows through [`NORTH_WALL_UPPER`], over the ground
+/// bedroom and kitchen windows, same sill and head as the landing window.
+pub const UPPER_BEDROOM_WINDOWS: [(f64, f64, f64, f64, f64, f64); 2] = [
+    (5.0, 26.9, 3.6, 1.5, 0.202, 1.5),
+    (11.0, 26.9, 3.6, 1.8, 0.202, 1.5),
+];
 
 /// The terrain grid's cell size in metres, both directions (`TOOL-365`).
 pub const TERRAIN_SPACING: f64 = 4.0;
@@ -126,8 +270,10 @@ pub const TERRAIN_BASE_Z: f64 = -1.0;
 /// grid, chosen so every bilinear cell is planar and the B-rep volume, the
 /// fanned mesh volume and the hand derivation in `gate.rs` are one number
 /// with no diagonal-choice term. The flat −0.05 m apron keeps the patch just
-/// under the `z = 0` ground grid lines (no z-fighting) and under the L-plan's
-/// base.
+/// under the `z = 0` ground grid lines (no z-fighting), and it is where the
+/// house stands: x 2..14 (columns 1..3), y 18..27 (rows 4..6) all measure
+/// −0.05 m, so every ground-floor base at z = 0 bears 50 mm clear of the
+/// ground.
 pub const TERRAIN_X_PROFILE: [f64; 13] = [
     -0.05, -0.05, -0.05, -0.05, -0.05, 0.15, 0.55, 1.15, 1.55, 1.75, 1.55, 1.15, 0.75,
 ];

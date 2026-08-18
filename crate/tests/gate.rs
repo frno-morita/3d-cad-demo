@@ -11,24 +11,21 @@
 //! So the gate is measured here instead, on the host, from the two sides that
 //! *are* pure:
 //!
-//! 1. **The shapes.** Each of the three seed shapes is built through
-//!    `kernel::ops::extrude` exactly as `wasm_api/objects.rs` builds it, and
-//!    measured on volume, bounds and triangle count. Those three together are
-//!    what "looks the same" reduces to for an opaque flat-shaded solid: same
-//!    space occupied, same silhouette, same tessellation density.
+//! 1. **The shapes.** The seed's plates, wall runs and hosted openings are
+//!    built through `kernel::ops::extrude` exactly as `wasm_api/objects.rs`
+//!    builds them, and measured on volume, bounds and triangle count. Those
+//!    three together are what "looks the same" reduces to for an opaque
+//!    flat-shaded solid: same space occupied, same silhouette, same
+//!    tessellation density.
 //!
 //!    **Those numbers are frozen literals, and that is a deliberate trade.**
-//!    They were read from the f32 mesh builders these solids replaced —
-//!    `geometry::extrude` / `geometry::primitives`, the D9 oracle — which `0.8a`
-//!    deleted on 2026-08-07 once D9's checklist was complete. A retired oracle
-//!    keeps its regression value and loses the ability to re-derive it, so every
-//!    literal below is written with the arithmetic that produces it: a footprint
-//!    area by the shoelace formula, an `n - 2` ear-clipped cap, a circumradius
-//!    that is a bound only because the ring has a vertex on each axis. **Do not
-//!    repair a failing assertion by pasting in the number the code now prints.**
-//!    Re-derive it, and if the derivation still gives the old number, the change
-//!    that moved it is the bug. That is the one thing this file exists to make
-//!    impossible, and the oracle used to enforce it for free.
+//!    Every literal below is written with the arithmetic that produces it: a
+//!    box's `w · d · h`, a void's intersection with its host's thickness, a
+//!    terrain volume by trapezoid sums over the separable grid. **Do not
+//!    repair a failing assertion by pasting in the number the code now
+//!    prints.** Re-derive it, and if the derivation still gives the old
+//!    number, the change that moved it is the bug. That is the one thing this
+//!    file exists to make impossible.
 //! 2. **The render origin.** The offset has to be subtracted from the vertices
 //!    (`0.5b`), from the camera and from every placement (`GATE`) using **one**
 //!    value. When the halves disagree the model shifts by a constant: every
@@ -67,12 +64,14 @@ use aurora::uniforms::{Globals, ObjectData};
 use glam::{DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
 
 // The seed scene these tests measure is `aurora::geometry::seed`, imported
-// above, and this file no longer keeps a copy of it (`GATE-1`, D44). It used to:
-// a `mod seed` holding `L_PLAN`, `L_PLAN_HEIGHT`, `BOX` and `PRISM` as Rust
-// constants, "repeated rather than parsed: the TypeScript is not reachable from
-// a Rust test". The chrome is what changed — it builds the scene by calling
-// `seed()` rather than by passing its own numbers — so the data is now readable
-// from here, and the pairing this file could not have is a compile dependency.
+// above, and this file no longer keeps a copy of it (`GATE-1`, D44). It used
+// to: a `mod seed` holding the three masses' constants as Rust, "repeated
+// rather than parsed: the TypeScript is not reachable from a Rust test". The
+// chrome is what changed — it builds the scene by calling `seed()` rather
+// than by passing its own numbers — so the data is now readable from here,
+// and the pairing this file could not have is a compile dependency. Since
+// `TOOL-414` the scene is a small house on the terrain, and every shape in
+// it is a centred box constant of the same `(x, y, z, w, d, h)` shape.
 //
 // The frozen literals below are unchanged by that move and are still derived by
 // hand, per the header. **A number here that disagrees with `geometry::seed` is
@@ -89,27 +88,8 @@ use glam::{DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
 const AGREEMENT_M: f32 = 1.0e-4;
 /// The same allowance for a volume, which `MeshData::signed_volume` accumulates
 /// as a sum of ~n³ f32 triple products rather than reading one coordinate:
-/// 0.01 m³ against the 288 m³ L-plan mass is 3e-5 relative.
+/// 0.01 m³ against the ~117 m³ ground slab is 9e-5 relative.
 const AGREEMENT_M3: f32 = 1.0e-2;
-
-/// The L-plan footprint as the ring `wasm_api/objects.rs#flat_ring` builds it,
-/// at `base_z`.
-fn l_plan_ring(base_z: f64) -> Vec<DVec3> {
-    seed::L_PLAN
-        .chunks_exact(2)
-        .map(|c| DVec3::new(c[0], c[1], base_z))
-        .collect()
-}
-
-/// The prism ring `wasm_api/objects.rs#prism_ring` builds, in f64.
-fn prism_ring(x: f64, y: f64, z: f64, radius: f64, sides: u32) -> Vec<DVec3> {
-    (0..sides.max(3))
-        .map(|i| {
-            let angle = (f64::from(i) / f64::from(sides.max(3))) * std::f64::consts::TAU;
-            DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
-        })
-        .collect()
-}
 
 /// Extrude `ring` by `sweep`, assert the solid validates, and return its
 /// topological volume together with its render-space mesh at `origin`.
@@ -151,142 +131,9 @@ fn assert_bounds(mesh: &MeshData, min: Vec3, max: Vec3) {
     }
 }
 
-#[test]
-fn the_seed_l_plan_mass_is_a_valid_solid_of_the_footprints_volume() {
-    // 90 m² by the shoelace formula, swept 3.2 m. Asserted against arithmetic
-    // rather than against the oracle so that a bug shared by both paths — they
-    // use the same ear-clipping triangulator — cannot agree its way past the
-    // gate.
-    let (volume, mesh) = build(
-        &l_plan_ring(seed::L_PLAN_BASE_Z),
-        DVec3::Z * seed::L_PLAN_HEIGHT,
-        RenderOrigin::ZERO,
-    );
-    assert!(
-        (volume - 288.0).abs() < 1.0e-9,
-        "L-plan mass measured {volume} m3, not 288"
-    );
-    // Positive, so the mesh is wound outward: `mesh.wgsl` culls back faces, and
-    // an inverted solid renders as a hole in the world.
-    assert!(mesh.signed_volume() > 0.0);
-}
-
-#[test]
-fn the_seed_l_plan_mass_matches_its_frozen_render_numbers() {
-    let (_, mesh) = build(
-        &l_plan_ring(seed::L_PLAN_BASE_Z),
-        DVec3::Z * seed::L_PLAN_HEIGHT,
-        RenderOrigin::ZERO,
-    );
-
-    // 6 walls of 2 triangles, plus two caps of 4: ear-clipping an n-gon yields
-    // n - 2 triangles and the L-plan is a hexagon. 12 + 8 = 20. This is the
-    // tessellation-density half of "no visible difference", and the number moves
-    // the moment a cap is triangulated differently or a wall is split.
-    assert_eq!(mesh.triangle_count(), 20);
-
-    // The footprint's own extremes, swept: x spans 0..12 and y spans 0..11, the
-    // notch at (5, 5) being interior, and the sweep is +Z by 3.2.
-    assert_bounds(&mesh, Vec3::ZERO, Vec3::new(12.0, 11.0, 3.2));
-
-    // 90 m² by the shoelace formula (12x11 less the 7x6 notch) x 3.2 m — the
-    // same truth the topological assertion above uses, measured here through the
-    // f32 mesh instead. Not redundant with it: a face wound inward, or dropped
-    // and re-added mirrored, keeps both the bounds and the triangle count and
-    // shows up only in a signed volume.
-    let error = (mesh.signed_volume() - 288.0).abs();
-    assert!(
-        error <= AGREEMENT_M3,
-        "the mesh measures {error} m3 from 288"
-    );
-}
-
-#[test]
-fn the_seed_box_matches_its_frozen_render_numbers() {
-    let (x, y, z, width, depth, height) = seed::BOX;
-    let (hx, hy) = (width * 0.5, depth * 0.5);
-    let ring = [
-        DVec3::new(x - hx, y - hy, z),
-        DVec3::new(x + hx, y - hy, z),
-        DVec3::new(x + hx, y + hy, z),
-        DVec3::new(x - hx, y + hy, z),
-    ];
-    let (volume, mesh) = build(&ring, DVec3::Z * height, RenderOrigin::ZERO);
-    assert!((volume - width * depth * height).abs() < 1.0e-9);
-
-    // 6 quad faces of 2 triangles.
-    assert_eq!(mesh.triangle_count(), 12);
-
-    // `box_ring` centres its 5 x 6 m footprint on (-7, 3) and rises from z = 0,
-    // so x spans -9.5..-4.5 and y spans 0..6, swept 6.5. **The literal is the
-    // placed box, not a local one** — the deleted oracle built its box about its
-    // own origin and needed a placement transform to land here, while the B-rep
-    // puts the footprint where the box goes. That difference is exactly why
-    // `wasm_api/objects.rs` can place every solid with the identity, so freezing
-    // the placed corners pins the property rather than the old builder's
-    // convention.
-    assert_bounds(&mesh, Vec3::new(-9.5, 0.0, 0.0), Vec3::new(-4.5, 6.0, 6.5));
-
-    // 5 x 6 x 6.5 = 195 m³ through the f32 mesh, for the winding reason given on
-    // the L-plan above.
-    let error = (mesh.signed_volume() - 195.0).abs();
-    assert!(
-        error <= AGREEMENT_M3,
-        "the mesh measures {error} m3 from 195"
-    );
-    assert_eq!(
-        (x, y, z),
-        (-7.0, 3.0, 0.0),
-        "the frozen corners assume this"
-    );
-}
-
-#[test]
-fn the_seed_prism_matches_its_frozen_render_numbers() {
-    let (x, y, z, radius, sides, height) = seed::PRISM;
-    let ring = prism_ring(x, y, z, radius, sides);
-    let (volume, mesh) = build(&ring, DVec3::Z * height, RenderOrigin::ZERO);
-
-    // A regular n-gon of circumradius r has area (n/2) r² sin(2π/n) — still an
-    // n-gon, not the cylinder D9 eventually wants, which is the whole reason the
-    // silhouette is unchanged.
-    let area =
-        0.5 * f64::from(sides) * radius * radius * (std::f64::consts::TAU / f64::from(sides)).sin();
-    assert!(
-        (volume - area * height).abs() < 1.0e-9,
-        "prism measured {volume} m3, not {}",
-        area * height
-    );
-
-    // 16 walls of 2 triangles plus two caps of 14 (n - 2, n = 16): 32 + 28 = 60.
-    assert_eq!(mesh.triangle_count(), 60);
-
-    // The bounds are the **circumradius**, not the apothem, and only because
-    // `prism_ring` starts on +X and 16 is a multiple of 4: four of its vertices
-    // land exactly on the axes through the centre (-7, -5). A prism with an odd
-    // side count, or one rotated by half a step, would bound to r·cos(π/n) on two
-    // sides and this literal would be wrong for a shape that renders correctly.
-    assert_eq!(
-        sides % 4,
-        0,
-        "the frozen corners assume a vertex on each axis"
-    );
-    assert_bounds(
-        &mesh,
-        Vec3::new(-7.4, -5.4, 0.0),
-        Vec3::new(-6.6, -4.6, 3.2),
-    );
-    assert_eq!(
-        (x, y, z),
-        (-7.0, -5.0, 0.0),
-        "the frozen corners assume this"
-    );
-    assert!((radius - 0.4).abs() < 1.0e-12, "and this radius");
-}
-
 /// The footprint of a `(x, y, z, width, depth, height)` box constant, as
-/// `wasm_api/objects.rs#box_ring` builds it — the wall, door and window
-/// constants are all read through this shape (`TOOL-365`).
+/// `wasm_api/objects.rs#box_ring` builds it — every shape in the house is a
+/// constant of that shape read through this ring (`TOOL-414`).
 fn seed_box_ring(x: f64, y: f64, z: f64, width: f64, depth: f64) -> [DVec3; 4] {
     let (hx, hy) = (width * 0.5, depth * 0.5);
     [
@@ -295,6 +142,115 @@ fn seed_box_ring(x: f64, y: f64, z: f64, width: f64, depth: f64) -> [DVec3; 4] {
         DVec3::new(x + hx, y + hy, z),
         DVec3::new(x - hx, y + hy, z),
     ]
+}
+
+/// A box constant through `build`: extruded, validated, measured.
+fn build_box(c: (f64, f64, f64, f64, f64, f64)) -> (f64, MeshData) {
+    let (x, y, z, width, depth, height) = c;
+    let ring = seed_box_ring(x, y, z, width, depth);
+    build(&ring, DVec3::Z * height, RenderOrigin::ZERO)
+}
+
+/// The placed corners a box constant spans, as `seed_box_ring` centres it.
+fn box_corners(c: (f64, f64, f64, f64, f64, f64)) -> (Vec3, Vec3) {
+    let (x, y, z, width, depth, height) = c;
+    let (hx, hy) = (width * 0.5, depth * 0.5);
+    (
+        Vec3::new((x - hx) as f32, (y - hy) as f32, z as f32),
+        Vec3::new((x + hx) as f32, (y + hy) as f32, (z + height) as f32),
+    )
+}
+
+#[test]
+fn the_seed_ground_slab_is_a_valid_solid_of_the_footprints_volume() {
+    // 12.4 × 9.4 × 0.25 = 29.14 m³. Asserted against arithmetic rather than
+    // against the oracle so that a bug shared by both paths cannot agree its
+    // way past the gate.
+    let (volume, mesh) = build_box(seed::GROUND_SLAB);
+    let expected = 12.4 * 9.4 * 0.25;
+    assert!(
+        (volume - expected).abs() < 1.0e-9,
+        "ground slab measured {volume} m3, not {expected}"
+    );
+    // Positive, so the mesh is wound outward: `mesh.wgsl` culls back faces, and
+    // an inverted solid renders as a hole in the world.
+    assert!(mesh.signed_volume() > 0.0);
+}
+
+#[test]
+fn the_seed_slabs_and_roof_match_their_frozen_render_numbers() {
+    // The three horizontal plates are one shape at three heights: the same
+    // 12.4 × 9.4 footprint centred on (8, 22.5), 0.25 thick, tops at z = 0
+    // (ground floor), z = 3.05 (Level 2's 3.0 m elevation — the slab's top
+    // is the finished floor, so it *passes* the level) and z = 6.45 (roof).
+    // 6 quad faces of 2 triangles each — the tessellation-density half of
+    // "no visible difference".
+    for (c, top) in [
+        (seed::GROUND_SLAB, 0.0),
+        (seed::UPPER_SLAB, 3.05),
+        (seed::ROOF_SLAB, 6.45),
+    ] {
+        let (_, _, z, width, depth, height) = c;
+        let (volume, mesh) = build_box(c);
+        assert!((volume - width * depth * height).abs() < 1.0e-9);
+        assert_eq!(mesh.triangle_count(), 12);
+        let (min, max) = box_corners(c);
+        assert_bounds(&mesh, min, max);
+        assert!(
+            ((z + height) - top).abs() < 1.0e-12,
+            "this plate's top is the frozen {top}"
+        );
+        // The f32 mesh measures the same volume, for the winding reason the
+        // ground slab's validity test gives.
+        let expected = (width * depth * height) as f32;
+        let error = (mesh.signed_volume() - expected).abs();
+        assert!(
+            error <= AGREEMENT_M3,
+            "the mesh measures {error} m3 from {expected}"
+        );
+    }
+}
+
+#[test]
+fn the_seed_wall_runs_classify_as_walls_and_the_plates_as_slabs() {
+    // The house's whole point (`TOOL-414`): the seed demonstrates `classify`
+    // (D50), so nothing but the roof forces a `Class=`. Every wall run reads
+    // `Wall` on its proportions (h ≥ 2t, l ≥ 4t) and every plate `Slab`
+    // (t ≥ 2h) — measured through the real `classify` on the rings
+    // `seed()` builds, so a constant edited out of proportion fails here
+    // rather than shipping a scene of `Generic` prisms.
+    use aurora::command::tools::mint::classify;
+    let classified = |c: (f64, f64, f64, f64, f64, f64)| {
+        let (x, y, z, width, depth, height) = c;
+        let ring = seed_box_ring(x, y, z, width, depth);
+        classify(&ring, height)
+    };
+    for c in [
+        seed::SOUTH_WALL_GROUND,
+        seed::NORTH_WALL_GROUND,
+        seed::WEST_WALL_GROUND,
+        seed::EAST_WALL_GROUND,
+        seed::INTERIOR_WALL_SOUTH,
+        seed::INTERIOR_WALL_NORTH,
+        seed::SOUTH_WALL_UPPER,
+        seed::NORTH_WALL_UPPER,
+        seed::WEST_WALL_UPPER,
+        seed::EAST_WALL_UPPER,
+        seed::INTERIOR_WALL_UPPER,
+    ] {
+        assert_eq!(
+            classified(c),
+            ElementClass::Wall,
+            "{c:?} does not read as a wall on its proportions"
+        );
+    }
+    for c in [seed::GROUND_SLAB, seed::UPPER_SLAB, seed::ROOF_SLAB] {
+        assert_eq!(
+            classified(c),
+            ElementClass::Slab,
+            "{c:?} does not read as a slab on its proportions"
+        );
+    }
 }
 
 /// The seed terrain rebuilt from its constants — `Aurora::seed_site`'s exact
@@ -411,59 +367,132 @@ fn the_seed_terrain_matches_its_frozen_render_numbers() {
 }
 
 #[test]
-fn the_seed_wall_less_its_openings_is_the_arithmetic_volume() {
-    // The wall and its two voids, rebuilt from the constants exactly as
+fn the_seed_hosted_walls_less_their_openings_are_the_arithmetic_volumes() {
+    // Every host and its voids, rebuilt from the constants exactly as
     // `seed()` mints them, cut with the same subtract op `mint_extrusion`'s
-    // `Class=Opening` branch drives. The door's base lies IN the wall's base
-    // plane — the eruption family `TOOL-279` taught the op, the Door tool's
-    // own geometry — and the window is strictly interior in x and z.
+    // `Class=Opening` branch drives. The doors' bases lie IN their host's
+    // base plane — the eruption family `TOOL-279` taught the op, the Door
+    // tool's own geometry — and the windows are strictly interior.
     let tol = Tolerance::default();
     let mut topo = Topology::new();
-    let build = |topo: &mut Topology, c: (f64, f64, f64, f64, f64, f64), feature: u32| {
-        let (x, y, z, width, depth, height) = c;
-        let ring = seed_box_ring(x, y, z, width, depth);
-        extrude(
-            topo,
-            &Profile::polygon(&ring, &[]),
-            DVec3::Z * height,
-            FeatureId::new(feature),
-            &tol,
-        )
-        .expect("a seed box footprint extrudes")
+    let mut build = {
+        let mut feature = 0u32;
+        move |topo: &mut Topology, c: (f64, f64, f64, f64, f64, f64)| {
+            feature += 1;
+            let (x, y, z, width, depth, height) = c;
+            let ring = seed_box_ring(x, y, z, width, depth);
+            extrude(
+                topo,
+                &Profile::polygon(&ring, &[]),
+                DVec3::Z * height,
+                FeatureId::new(feature),
+                &tol,
+            )
+            .expect("a seed box footprint extrudes")
+        }
     };
-    let wall = build(&mut topo, seed::WALL, 1);
-    let door = build(&mut topo, seed::DOOR, 2);
-    let window = build(&mut topo, seed::WINDOW, 3);
+    // The cut features number from 100 on, clear of the mints above.
+    let mut cut_feature = 100u32;
 
-    let cut_once = subtract(&mut topo, wall, door, FeatureId::new(4), &tol)
-        .expect("the door void cuts the wall (the TOOL-279 eruption family)");
-    let cut = subtract(&mut topo, cut_once, window, FeatureId::new(5), &tol)
-        .expect("the window void cuts the once-cut wall");
-    let defects = validate_solid(&topo, cut, &tol);
-    assert!(defects.is_empty(), "cut wall has defects: {defects:?}");
+    // A void removes only its intersection with its host's thickness: it
+    // pierces 1 mm past each face, so the overhang is outside the wall and
+    // removes nothing. `cut volume = gross − Σ (opening w × h × 0.2)`. The
+    // long runs are 11.6 m (stopped between the gables' inner faces), gross
+    // 11.6 × 0.2 × 3.2 = 7.424 m³.
+    /// A `(x, y, z, w, d, h)` box constant — the shape every seed constant
+    /// takes.
+    type BoxC = (f64, f64, f64, f64, f64, f64);
+    let cases: [(BoxC, &[BoxC], f64); 6] = [
+        (
+            seed::SOUTH_WALL_GROUND,
+            &[
+                seed::ENTRY_DOOR,
+                seed::GARDEN_DOOR,
+                seed::LIVING_WINDOWS[0],
+                seed::LIVING_WINDOWS[1],
+            ],
+            // 7.424 − (0.9·2.1 + 1.6·2.2 + 2·(2.0·1.4))·0.2
+            7.424 - (0.9 * 2.1 + 1.6 * 2.2 + 2.0 * (2.0 * 1.4)) * 0.2,
+        ),
+        (
+            seed::NORTH_WALL_GROUND,
+            &[seed::KITCHEN_WINDOW, seed::BEDROOM_WINDOW],
+            // 7.424 − (1.8·1.4 + 1.5·1.4)·0.2
+            7.424 - (1.8 * 1.4 + 1.5 * 1.4) * 0.2,
+        ),
+        (
+            seed::INTERIOR_WALL_SOUTH,
+            &[seed::INTERIOR_DOORS[0]],
+            // 0.2 × 4.24 × 3.0 = 2.544 − (0.8·2.0)·0.2
+            2.544 - (0.8 * 2.0) * 0.2,
+        ),
+        (
+            seed::INTERIOR_WALL_NORTH,
+            &[seed::INTERIOR_DOORS[1]],
+            2.544 - (0.8 * 2.0) * 0.2,
+        ),
+        (
+            seed::SOUTH_WALL_UPPER,
+            &[seed::LANDING_WINDOW],
+            // 7.424 − (1.5·1.5)·0.2
+            7.424 - (1.5 * 1.5) * 0.2,
+        ),
+        (
+            seed::NORTH_WALL_UPPER,
+            &[
+                seed::UPPER_BEDROOM_WINDOWS[0],
+                seed::UPPER_BEDROOM_WINDOWS[1],
+            ],
+            // 7.424 − (1.5·1.5 + 1.8·1.5)·0.2
+            7.424 - (1.5 * 1.5 + 1.8 * 1.5) * 0.2,
+        ),
+    ];
+    for (host, voids, expected) in cases {
+        let mut cut = build(&mut topo, host);
+        // Windows first, doors last — the order `OpeningTool`'s family
+        // boundary implies: a strictly interior cut leaves the base plane
+        // untouched, and a later door's eruption then meets a base face
+        // with no hole in it. The reverse — a window cut after a door whose
+        // head the window's top passes — hands `subtract` a host edge
+        // entering the tool, its `HostCut` refusal.
+        let mut ordered: Vec<_> = voids.to_vec();
+        ordered.sort_by(|a, b| b.2.partial_cmp(&a.2).expect("finite"));
+        for void in ordered {
+            let tool = build(&mut topo, void);
+            cut_feature += 1;
+            cut = subtract(&mut topo, cut, tool, FeatureId::new(cut_feature), &tol)
+                .unwrap_or_else(|e| panic!("void {void:?} into host {host:?}: {e}"));
+        }
+        let defects = validate_solid(&topo, cut, &tol);
+        assert!(defects.is_empty(), "cut wall has defects: {defects:?}");
+        let volume = topo.solid_volume(cut).expect("a live solid has a volume");
+        assert!(
+            (volume - expected).abs() < 1.0e-9,
+            "cut wall measured {volume} m3, not {expected}"
+        );
+    }
 
-    // 8 · 0.3 · 3 = 7.2 m³ gross. Each cut removes its void's intersection
-    // with the wall's own 0.3 m thickness (the void pierces 1 mm past each
-    // face, so the overhang is outside the wall and removes nothing):
-    // door 1.0 · 0.3 · 2.1 = 0.63, window 1.5 · 0.3 · 1.2 = 0.54.
-    // 7.2 − 0.63 − 0.54 = 6.03 m³.
-    let volume = topo.solid_volume(cut).expect("a live solid has a volume");
+    // The outer faces are untouched by interior cuts: the south ground
+    // run's bounds are the uncut extrusion's, from `seed_box_ring`'s
+    // centred footprint — x 2.2..13.8, y 18.0..18.2, z 0..3.2.
+    let (x, y, z, width, depth, height) = seed::SOUTH_WALL_GROUND;
+    let ring = seed_box_ring(x, y, z, width, depth);
+    let uncut = extrude(
+        &mut topo,
+        &Profile::polygon(&ring, &[]),
+        DVec3::Z * height,
+        FeatureId::new(cut_feature + 1),
+        &tol,
+    )
+    .expect("a seed box footprint extrudes");
+    let (lo, hi) = solid_bounds(&topo, uncut).expect("a live solid has bounds");
     assert!(
-        (volume - 6.03).abs() < 1.0e-9,
-        "cut wall measured {volume} m3, not 6.03"
+        (lo - DVec3::new(2.2, 18.0, 0.0)).abs().max_element() < 1.0e-9,
+        "south wall min corner at {lo:?}"
     );
-
-    // The outer faces are untouched by interior cuts: the box the constants
-    // span, from `seed_box_ring`'s centred footprint — x 2..10, y ±0.15
-    // about −5, z 0..3.
-    let (lo, hi) = solid_bounds(&topo, cut).expect("a live solid has bounds");
     assert!(
-        (lo - DVec3::new(2.0, -5.15, 0.0)).abs().max_element() < 1.0e-9,
-        "cut wall min corner at {lo:?}"
-    );
-    assert!(
-        (hi - DVec3::new(10.0, -4.85, 3.0)).abs().max_element() < 1.0e-9,
-        "cut wall max corner at {hi:?}"
+        (hi - DVec3::new(13.8, 18.2, 3.2)).abs().max_element() < 1.0e-9,
+        "south wall max corner at {hi:?}"
     );
 }
 
@@ -496,135 +525,342 @@ fn the_seed_composition_mints_end_to_end_on_the_host() {
     };
     let mint = |state: &mut Snapshot,
                 features: &mut FeatureSeq,
-                ring: &[DVec3],
-                height: f64,
+                c: (f64, f64, f64, f64, f64, f64),
                 options: &ElementOptions| {
+        let (x, y, z, width, depth, height) = c;
+        let ring = seed_box_ring(x, y, z, width, depth);
         mint_extrusion(
             &mut Workspace {
                 state,
                 features,
                 tol,
             },
-            ring,
+            &ring,
             height,
             options,
         )
         .expect("a seed shape mints")
     };
 
-    let plan: Vec<DVec3> = seed::L_PLAN
-        .chunks_exact(2)
-        .map(|c| DVec3::new(c[0], c[1], seed::L_PLAN_BASE_Z))
+    // The floors.
+    let ground_slab = mint(
+        &mut state,
+        &mut features,
+        seed::GROUND_SLAB,
+        &named("Ground slab"),
+    );
+    let upper_slab = mint(
+        &mut state,
+        &mut features,
+        seed::UPPER_SLAB,
+        &named("Upper slab"),
+    );
+
+    // The ground storey, then its openings in `seed()`'s own order: the
+    // exterior singles, the living pair, the interior pair.
+    let south_ground = mint(
+        &mut state,
+        &mut features,
+        seed::SOUTH_WALL_GROUND,
+        &named("South wall, ground"),
+    );
+    let north_ground = mint(
+        &mut state,
+        &mut features,
+        seed::NORTH_WALL_GROUND,
+        &named("North wall, ground"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::WEST_WALL_GROUND,
+        &named("West gable"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::EAST_WALL_GROUND,
+        &named("East gable"),
+    );
+    let interior_south = mint(
+        &mut state,
+        &mut features,
+        seed::INTERIOR_WALL_SOUTH,
+        &named("Living partition"),
+    );
+    let interior_north = mint(
+        &mut state,
+        &mut features,
+        seed::INTERIOR_WALL_NORTH,
+        &named("Kitchen partition"),
+    );
+
+    let entry_void = mint(
+        &mut state,
+        &mut features,
+        seed::ENTRY_DOOR,
+        &classed("Opening", "Entry opening"),
+    );
+    let entry_door = mint(
+        &mut state,
+        &mut features,
+        seed::ENTRY_DOOR,
+        &classed("Door", "Entry door"),
+    );
+    let garden_void = mint(
+        &mut state,
+        &mut features,
+        seed::GARDEN_DOOR,
+        &classed("Opening", "Garden opening"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::GARDEN_DOOR,
+        &classed("Door", "Garden door"),
+    );
+    let kitchen_void = mint(
+        &mut state,
+        &mut features,
+        seed::KITCHEN_WINDOW,
+        &classed("Opening", "Kitchen opening"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::KITCHEN_WINDOW,
+        &classed("Window", "Kitchen window"),
+    );
+    let bedroom_void = mint(
+        &mut state,
+        &mut features,
+        seed::BEDROOM_WINDOW,
+        &classed("Opening", "Bedroom opening"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::BEDROOM_WINDOW,
+        &classed("Window", "Bedroom window"),
+    );
+    let living_voids: Vec<_> = seed::LIVING_WINDOWS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let void = mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Opening", &format!("Living opening {}", i + 1)),
+            );
+            mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Window", &format!("Living window {}", i + 1)),
+            );
+            void
+        })
         .collect();
-    let l_plan = mint(
+    let interior_voids: Vec<_> = seed::INTERIOR_DOORS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let void = mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Opening", &format!("Interior opening {}", i + 1)),
+            );
+            mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Door", &format!("Interior door {}", i + 1)),
+            );
+            void
+        })
+        .collect();
+
+    // The upper storey and its openings, then the roof.
+    let south_upper = mint(
         &mut state,
         &mut features,
-        &plan,
-        seed::L_PLAN_HEIGHT,
-        &named("L-plan mass"),
+        seed::SOUTH_WALL_UPPER,
+        &named("South wall, upper"),
+    );
+    let north_upper = mint(
+        &mut state,
+        &mut features,
+        seed::NORTH_WALL_UPPER,
+        &named("North wall, upper"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::WEST_WALL_UPPER,
+        &named("West gable, upper"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::EAST_WALL_UPPER,
+        &named("East gable, upper"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::INTERIOR_WALL_UPPER,
+        &named("Upper partition"),
+    );
+    let landing_void = mint(
+        &mut state,
+        &mut features,
+        seed::LANDING_WINDOW,
+        &classed("Opening", "Landing opening"),
+    );
+    mint(
+        &mut state,
+        &mut features,
+        seed::LANDING_WINDOW,
+        &classed("Window", "Landing window"),
+    );
+    let upper_voids: Vec<_> = seed::UPPER_BEDROOM_WINDOWS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let void = mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Opening", &format!("Upper bedroom opening {}", i + 1)),
+            );
+            mint(
+                &mut state,
+                &mut features,
+                *c,
+                &classed("Window", &format!("Upper bedroom window {}", i + 1)),
+            );
+            void
+        })
+        .collect();
+    let roof = mint(
+        &mut state,
+        &mut features,
+        seed::ROOF_SLAB,
+        &classed("Roof", "Roof"),
     );
 
-    let (x, y, z, width, depth, height) = seed::WALL;
-    let ring = seed_box_ring(x, y, z, width, depth);
-    let wall = mint(
-        &mut state,
-        &mut features,
-        &ring,
-        height,
-        &classed("Wall", "Wall"),
-    );
-
-    let (x, y, z, width, depth, height) = seed::DOOR;
-    let ring = seed_box_ring(x, y, z, width, depth);
-    let door_void = mint(
-        &mut state,
-        &mut features,
-        &ring,
-        height,
-        &classed("Opening", "Door opening"),
-    );
-    let door = mint(
-        &mut state,
-        &mut features,
-        &ring,
-        height,
-        &classed("Door", "Door"),
-    );
-
-    let (x, y, z, width, depth, height) = seed::WINDOW;
-    let ring = seed_box_ring(x, y, z, width, depth);
-    let window_void = mint(
-        &mut state,
-        &mut features,
-        &ring,
-        height,
-        &classed("Opening", "Window opening"),
-    );
-    let window = mint(
-        &mut state,
-        &mut features,
-        &ring,
-        height,
-        &classed("Window", "Window"),
-    );
-
-    // The classes the options forced, and the one the heuristic answered.
+    // The classes the options forced — and the ones `classify` answered, the
+    // demonstration being that nothing but the roof and the openings needed
+    // one (`TOOL-414`).
     let class = |id| state.document.element(id).expect("live").class();
-    assert_eq!(
-        class(l_plan),
-        ElementClass::Generic,
-        "the mass stays unclassed"
-    );
-    assert_eq!(class(wall), ElementClass::Wall);
-    assert_eq!(class(door_void), ElementClass::Opening);
-    assert_eq!(class(door), ElementClass::Door);
-    assert_eq!(class(window_void), ElementClass::Opening);
-    assert_eq!(class(window), ElementClass::Window);
+    assert_eq!(class(ground_slab), ElementClass::Slab);
+    assert_eq!(class(upper_slab), ElementClass::Slab);
+    assert_eq!(class(south_ground), ElementClass::Wall);
+    assert_eq!(class(north_ground), ElementClass::Wall);
+    assert_eq!(class(interior_south), ElementClass::Wall);
+    assert_eq!(class(interior_north), ElementClass::Wall);
+    assert_eq!(class(south_upper), ElementClass::Wall);
+    assert_eq!(class(north_upper), ElementClass::Wall);
+    assert_eq!(class(entry_void), ElementClass::Opening);
+    assert_eq!(class(entry_door), ElementClass::Door);
+    assert_eq!(class(roof), ElementClass::Roof);
 
-    // The hosted-subtract relations `seed()` promises a fresh document:
-    // both voids cut the wall, each filling seats its void's own solid.
+    // The hosted-subtract relations `seed()` promises a fresh document: each
+    // host carries exactly its own voids, in mint order, and a filling seats
+    // its void's own solid (`fill_opening`'s contract).
     assert_eq!(
-        state.document.openings_of(wall),
-        [door_void, window_void],
-        "the wall hosts exactly its two seed openings"
+        state.document.openings_of(south_ground),
+        [entry_void, garden_void, living_voids[0], living_voids[1]],
+        "the south ground run hosts exactly its four seed openings"
     );
-    assert_eq!(state.document.filling_of(door_void), Some(door));
-    assert_eq!(state.document.filling_of(window_void), Some(window));
+    assert_eq!(
+        state.document.openings_of(north_ground),
+        [kitchen_void, bedroom_void],
+        "the north ground run hosts exactly its two"
+    );
+    assert_eq!(
+        state.document.openings_of(interior_south),
+        [interior_voids[0]],
+        "the living partition hosts exactly its door"
+    );
+    assert_eq!(
+        state.document.openings_of(interior_north),
+        [interior_voids[1]],
+        "the kitchen partition hosts exactly its door"
+    );
+    assert_eq!(state.document.openings_of(south_upper), [landing_void]);
+    assert_eq!(
+        state.document.openings_of(north_upper),
+        [upper_voids[0], upper_voids[1]]
+    );
+    assert_eq!(state.document.filling_of(entry_void), Some(entry_door));
     let solid = |id| state.document.element(id).expect("live").solid();
     assert_eq!(
-        solid(door),
-        solid(door_void),
+        solid(entry_door),
+        solid(entry_void),
         "a filling adopts the void's own solid (fill_opening's contract)"
     );
 
-    // The cut wall carries the arithmetic volume the subtract test derives.
-    let wall_solid = solid(wall).expect("the wall keeps a solid");
+    // The cut south ground run carries the arithmetic volume the subtract
+    // test derives: 7.424 − (0.9·2.1 + 1.6·2.2 + 2·(2.0·1.4))·0.2 = 5.317.
+    let wall_solid = solid(south_ground).expect("the wall keeps a solid");
     let volume = state
         .topology
         .solid_volume(wall_solid)
         .expect("a live solid has a volume");
+    let expected = 7.424 - (0.9 * 2.1 + 1.6 * 2.2 + 2.0 * (2.0 * 1.4)) * 0.2;
     assert!(
-        (volume - 6.03).abs() < 1.0e-9,
-        "the minted wall measures {volume} m3, not 6.03"
+        (volume - expected).abs() < 1.0e-9,
+        "the minted south wall measures {volume} m3, not {expected}"
     );
 
-    // Levels: everything minted at the ground resolves to "Level 1" (the
-    // level_below rule over LEVELS), and the terrain's −1 m base sits below
-    // every level, so the Site mints unlevelled — the DEM import's own answer.
-    let level_1 = state
-        .document
-        .levels()
-        .find(|(_, level)| level.name() == "Level 1")
-        .map(|(id, _)| id)
-        .expect("the seed adds Level 1");
+    // Levels: the ground storey mints at z = 0 and resolves to "Level 1";
+    // the upper walls, their voids and the roof sit at or above Level 2's
+    // 3.0 m and resolve to it. The slabs resolve by their BASES — the upper
+    // slab's underside is 2.8 m, so it lands on Level 1 (it is Level 2's
+    // floor *structure*, the honest answer of the `level_below` rule), and
+    // the ground slab's −0.25 m base and the terrain's −1 m base sit below
+    // every level — the DEM import's own answer.
+    let level = |name: &str| {
+        state
+            .document
+            .levels()
+            .find(|(_, level)| level.name() == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("the seed adds {name}"))
+    };
+    let level_1 = level("Level 1");
+    let level_2 = level("Level 2");
     let level_of = |state: &Snapshot, id| state.document.element(id).expect("live").level();
-    for id in [l_plan, wall, door_void, door, window_void, window] {
+    for id in [
+        south_ground,
+        north_ground,
+        interior_south,
+        interior_north,
+        entry_void,
+        entry_door,
+        upper_slab,
+    ] {
         assert_eq!(
             level_of(&state, id),
             Some(level_1),
-            "everything sits on Level 1"
+            "the ground storey sits on Level 1"
         );
     }
+    for id in [south_upper, north_upper, landing_void, roof] {
+        assert_eq!(
+            level_of(&state, id),
+            Some(level_2),
+            "the upper works sit on Level 2"
+        );
+    }
+    assert_eq!(
+        level_of(&state, ground_slab),
+        None,
+        "the ground slab's base is below every level"
+    );
 
     let terrain = seed_terrain(&mut state.topology);
     let site = state.document.add_element(ElementClass::Site);
@@ -648,10 +884,10 @@ fn the_seed_composition_mints_end_to_end_on_the_host() {
             .name()
             .map(str::to_owned)
     };
-    assert_eq!(name(l_plan).as_deref(), Some("L-plan mass"));
-    assert_eq!(name(wall).as_deref(), Some("Wall"));
-    assert_eq!(name(door).as_deref(), Some("Door"));
-    assert_eq!(name(window).as_deref(), Some("Window"));
+    assert_eq!(name(ground_slab).as_deref(), Some("Ground slab"));
+    assert_eq!(name(south_ground).as_deref(), Some("South wall, ground"));
+    assert_eq!(name(entry_door).as_deref(), Some("Entry door"));
+    assert_eq!(name(roof).as_deref(), Some("Roof"));
     assert_eq!(name(site).as_deref(), Some("Site"));
 }
 
@@ -662,28 +898,41 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
     // *is* model space and every f32 value reaching the GPU is the value it was
     // before this task. If this ever fails, the first load of the app has moved
     // and the gate's claim needs re-arguing rather than re-asserting.
-    let boxed =
-        |(x, y, z, w, d, _h): (f64, f64, f64, f64, f64, f64)| seed_box_ring(x, y, z, w, d).to_vec();
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
-    for (ring, height) in [
-        (l_plan_ring(seed::L_PLAN_BASE_Z), seed::L_PLAN_HEIGHT),
-        (boxed(seed::BOX), seed::BOX.5),
-        (
-            {
-                let (x, y, z, r, n, _) = seed::PRISM;
-                prism_ring(x, y, z, r, n)
-            },
-            seed::PRISM.5,
-        ),
-        // The composed scene's additions (`TOOL-365`). The voids sit inside
-        // the wall in x and z but pierce it by a millimetre in y, so they
-        // are folded rather than assumed covered; the cut wall's own bounds
-        // are the uncut extrusion's (interior cuts move no outer face).
-        (boxed(seed::WALL), seed::WALL.5),
-        (boxed(seed::DOOR), seed::DOOR.5),
-        (boxed(seed::WINDOW), seed::WINDOW.5),
+    // Every shape in the house (`TOOL-414`). The voids sit inside their hosts
+    // but pierce them by a millimetre, so they are folded rather than assumed
+    // covered; a cut wall's own bounds are its uncut extrusion's (interior
+    // cuts move no outer face).
+    for c in [
+        seed::GROUND_SLAB,
+        seed::UPPER_SLAB,
+        seed::ROOF_SLAB,
+        seed::SOUTH_WALL_GROUND,
+        seed::NORTH_WALL_GROUND,
+        seed::WEST_WALL_GROUND,
+        seed::EAST_WALL_GROUND,
+        seed::INTERIOR_WALL_SOUTH,
+        seed::INTERIOR_WALL_NORTH,
+        seed::ENTRY_DOOR,
+        seed::GARDEN_DOOR,
+        seed::KITCHEN_WINDOW,
+        seed::BEDROOM_WINDOW,
+        seed::LIVING_WINDOWS[0],
+        seed::LIVING_WINDOWS[1],
+        seed::INTERIOR_DOORS[0],
+        seed::INTERIOR_DOORS[1],
+        seed::SOUTH_WALL_UPPER,
+        seed::NORTH_WALL_UPPER,
+        seed::WEST_WALL_UPPER,
+        seed::EAST_WALL_UPPER,
+        seed::INTERIOR_WALL_UPPER,
+        seed::LANDING_WINDOW,
+        seed::UPPER_BEDROOM_WINDOWS[0],
+        seed::UPPER_BEDROOM_WINDOWS[1],
     ] {
+        let (x, y, z, width, depth, height) = c;
+        let ring = seed_box_ring(x, y, z, width, depth);
         let tol = Tolerance::default();
         let mut topo = Topology::new();
         let solid = extrude(

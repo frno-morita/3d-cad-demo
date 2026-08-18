@@ -22,14 +22,17 @@ IDEA-191 named ("No single row can fix it").
    Projection`), "`wasm_api.rs` builds the scene from here"
    (`crate/src/geometry/seed.rs`, module header), "`draw_curves` in
    `wasm_api.rs`" (`crate/src/model/curve.rs#pub fn segments`).
-2. **Two headers instruct the reader to call functions 2.13 deleted.**
-   `crate/src/geometry/seed.rs` documents BOX and PRISM by their signatures —
-   `crate/src/geometry/seed.rs#pub const BOX` reads "`addBox(x, y, z, width,
-   depth, height)`" and `crate/src/geometry/seed.rs#pub const PRISM` reads
-   "`addPrism(x, y, z, radius, sides, height)`", with the module header naming
-   both again; `crate-wasm/src/wasm_api/mod.rs`'s D30 paragraph names
-   `addExtrusion`'s footprint as "a `Float64Array`" — the boundary takes no
-   coordinate slice at all now.
+ 2. **Two headers instruct the reader to call functions 2.13 deleted.**
+    `crate/src/geometry/seed.rs` documents BOX and PRISM by their signatures —
+    `crate/src/geometry/seed.rs#pub const BOX` reads "`addBox(x, y, z, width,
+    depth, height)`" and `crate/src/geometry/seed.rs#pub const PRISM` reads
+    "`addPrism(x, y, z, radius, sides, height)`", with the module header naming
+    both again; `crate-wasm/src/wasm_api/mod.rs`'s D30 paragraph names
+    `addExtrusion`'s footprint as "a `Float64Array`" — the boundary takes no
+    coordinate slice at all now. cite:unchecked -- 2026-08-18, TOOL-414
+    (ljosbaku): the reseed deleted both constants, so the two anchors no
+    longer resolve; they are quoted here as the evidence this row was filed
+    on, and the row's point stands — the headers they cite were the defect.
 3. **`crate-wasm/src/wasm_api/commands.rs#fn follow_the_model` states a
    limitation 4.11 lifted**: it says "Document exposes no in-place curve
    mutation, so a moved curve is a new `DrawnCurveId`". `Document::curve_mut`

@@ -1988,53 +1988,23 @@ fn box_ring(x: f64, y: f64, z: f64, width: f64, depth: f64) -> [DVec3; 4] {
     ]
 }
 
-/// The footprint of a regular `sides`-gon of radius `radius`, centred on
-/// `(x, y)` at `z`.
-///
-/// Still an N-gon of straight edges, as the f32 builder drew it, so the
-/// silhouette is unchanged. D9 wants a *cylinder* here eventually — an exact
-/// `Arc` profile, which retires the 1% volume tolerance the mesh builder's test
-/// carries — but `extrude` reserves curved profile edges rather than chording
-/// them (`0.4b`), so that belongs to the task that adds a cylindrical surface,
-/// not to this gate.
-fn prism_ring(x: f64, y: f64, z: f64, radius: f64, sides: u32) -> Vec<DVec3> {
-    (0..sides)
-        .map(|i| {
-            let angle = (f64::from(i) / f64::from(sides)) * std::f64::consts::TAU;
-            DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
-        })
-        .collect()
-}
-
-/// A flat `[x0, y0, x1, y1, ...]` list of XY points as a ring at `z`.
-///
-/// The seed's plan shapes are stored flat (`aurora::geometry::seed::L_PLAN`), so
-/// this is the one place that pairing happens. Winding does not matter:
-/// `extrude` normalises it, so a clockwise footprint still yields outward
-/// normals.
-fn flat_ring(points: &[f64], z: f64) -> Vec<DVec3> {
-    points
-        .chunks_exact(2)
-        .map(|pair| DVec3::new(pair[0], pair[1], z))
-        .collect()
-}
-
 #[wasm_bindgen]
 impl Aurora {
     /// Build the starter scene, so the viewport is not empty on first load —
-    /// and, since `TOOL-365`, so it shows what the kernel can actually do.
+    /// and, since `TOOL-414`, so what it shows is a building.
     ///
     /// The shapes are [`aurora::geometry::seed`]'s, in that module's order:
-    /// the three masses (unchanged since `GATE-1`), then a `Class=Wall` run
-    /// hosting a door and a window — each a `Class=Opening` void cut through
-    /// [`mint_extrusion`]'s host-find-and-subtract, then the `Door`/`Window`
-    /// filling that adopts the void's own solid — then a `Site`-class terrain
-    /// solid from the synthetic heightfield ([`Aurora::seed_site`]), with two
-    /// named levels added first so every mint resolves a storey. Everything
-    /// sweeps through [`Aurora::add_solid`] — the same minting path the
-    /// drawing tools take, `Class=`/`Name=` spelled exactly as a user could
-    /// type them — except the terrain, which mirrors the DEM import's own
-    /// `Site` mint (there is no footprint to sweep).
+    /// a small flat-roofed house — two storeys of slabs and a roof on two
+    /// named levels, wall runs `classify` reads as `Wall` from their
+    /// proportions alone, hosting doors and windows, each a `Class=Opening`
+    /// void cut through [`mint_extrusion`]'s host-find-and-subtract, then
+    /// the `Door`/`Window` filling that adopts the void's own solid — standing
+    /// on the flat apron of the `Site`-class terrain solid from the synthetic
+    /// heightfield ([`Aurora::seed_site`]). Everything sweeps through
+    /// [`Aurora::add_solid`] — the same minting path the drawing tools take,
+    /// `Class=`/`Name=` spelled exactly as a user could type them — except
+    /// the terrain, which mirrors the DEM import's own `Site` mint (there is
+    /// no footprint to sweep).
     ///
     /// Since `F4c` each shape lands as a typed document **element**, so the
     /// scene a new document opens with exports, saves and reloads like drawn
@@ -2052,7 +2022,7 @@ impl Aurora {
     /// one per drawn solid** — a door or window shares its opening's solid
     /// (that is `fill_opening`'s contract), so the pair crosses as one
     /// handle. A seed shape is fixed, validated data — the host gate rebuilds
-    /// the masses, the cut wall and the terrain — so a refusal here is a
+    /// the plates, the hosted runs and the terrain — so a refusal here is a
     /// kernel disagreement rather than bad input, and it stops the scene at
     /// the shape that failed (palette and all): the reason is logged by the
     /// mint that refused, and what was built up to it still crosses.
@@ -2070,90 +2040,184 @@ impl Aurora {
             options
         };
 
-        // The masses keep the heuristic classification, exactly as a solid a
-        // tool mints without `Class=`: the starter scene is content, and the
-        // names are the `Name=` a user could have typed (`TOOL-227`).
-        let plan = flat_ring(&seed::L_PLAN, seed::L_PLAN_BASE_Z);
-        if self
-            .add_solid(
-                "extrusion",
-                &plan,
-                seed::L_PLAN_HEIGHT,
-                &named("L-plan mass"),
+        // A `(x, y, z, w, d, h)` box constant through the one minting path —
+        // `classify` (D50) reads the walls as `Wall` and the slabs as `Slab`
+        // from their proportions, so only the roof and the openings force a
+        // class: a roof is a function, not a shape, and the openings force
+        // theirs as `OpeningTool` does.
+        let add_box = |label: &str,
+                       c: (f64, f64, f64, f64, f64, f64),
+                       options: &ElementOptions|
+         -> Option<ObjectHandle> {
+            let (x, y, z, width, depth, height) = c;
+            let ring = box_ring(x, y, z, width, depth);
+            self.add_solid(label, &ring, height, options)
+        };
+
+        // The floors, lowest first, then the ground storey, the upper storey
+        // and the roof — a refusal stops the scene at the shape that failed
+        // (palette and all): the reason is logged by the mint that refused,
+        // and what was built up to it still crosses.
+        if add_box("ground slab", seed::GROUND_SLAB, &named("Ground slab")).is_none()
+            || add_box("upper slab", seed::UPPER_SLAB, &named("Upper slab")).is_none()
+        {
+            return self.seed_handles();
+        }
+
+        // Every wall mints unclassed: the proportions are the demonstration
+        // (`crate::geometry::seed#The scene`).
+        for (label, c, name) in [
+            (
+                "south ground wall",
+                seed::SOUTH_WALL_GROUND,
+                "South wall, ground",
+            ),
+            (
+                "north ground wall",
+                seed::NORTH_WALL_GROUND,
+                "North wall, ground",
+            ),
+            ("west gable, ground", seed::WEST_WALL_GROUND, "West gable"),
+            ("east gable, ground", seed::EAST_WALL_GROUND, "East gable"),
+            (
+                "living partition",
+                seed::INTERIOR_WALL_SOUTH,
+                "Living partition",
+            ),
+            (
+                "kitchen partition",
+                seed::INTERIOR_WALL_NORTH,
+                "Kitchen partition",
+            ),
+        ] {
+            if add_box(label, c, &named(name)).is_none() {
+                return self.seed_handles();
+            }
+        }
+
+        // Each opening mints the void first and its filling second,
+        // `OpeningTool`'s own order — the filling's cover-probe then finds
+        // exactly the fresh, unfilled void, and the host is cut exactly once,
+        // by the void's mint.
+        for (void_label, c, void_name, fill_class, fill_name) in [
+            (
+                "entry door opening",
+                seed::ENTRY_DOOR,
+                "Entry opening",
+                "Door",
+                "Entry door",
+            ),
+            (
+                "garden door opening",
+                seed::GARDEN_DOOR,
+                "Garden opening",
+                "Door",
+                "Garden door",
+            ),
+            (
+                "kitchen window opening",
+                seed::KITCHEN_WINDOW,
+                "Kitchen opening",
+                "Window",
+                "Kitchen window",
+            ),
+            (
+                "bedroom window opening",
+                seed::BEDROOM_WINDOW,
+                "Bedroom opening",
+                "Window",
+                "Bedroom window",
+            ),
+        ] {
+            if add_box(void_label, c, &classed("Opening", void_name)).is_none()
+                || add_box(fill_name, c, &classed(fill_class, fill_name)).is_none()
+            {
+                return self.seed_handles();
+            }
+        }
+        for (i, c) in seed::LIVING_WINDOWS.iter().enumerate() {
+            let void = format!("Living opening {}", i + 1);
+            let fill = format!("Living window {}", i + 1);
+            if add_box("living window opening", *c, &classed("Opening", &void)).is_none()
+                || add_box("living window", *c, &classed("Window", &fill)).is_none()
+            {
+                return self.seed_handles();
+            }
+        }
+        for (i, c) in seed::INTERIOR_DOORS.iter().enumerate() {
+            let void = format!("Interior opening {}", i + 1);
+            let fill = format!("Interior door {}", i + 1);
+            if add_box("interior door opening", *c, &classed("Opening", &void)).is_none()
+                || add_box("interior door", *c, &classed("Door", &fill)).is_none()
+            {
+                return self.seed_handles();
+            }
+        }
+
+        for (label, c, name) in [
+            (
+                "south upper wall",
+                seed::SOUTH_WALL_UPPER,
+                "South wall, upper",
+            ),
+            (
+                "north upper wall",
+                seed::NORTH_WALL_UPPER,
+                "North wall, upper",
+            ),
+            (
+                "west gable, upper",
+                seed::WEST_WALL_UPPER,
+                "West gable, upper",
+            ),
+            (
+                "east gable, upper",
+                seed::EAST_WALL_UPPER,
+                "East gable, upper",
+            ),
+            (
+                "interior wall, upper",
+                seed::INTERIOR_WALL_UPPER,
+                "Upper partition",
+            ),
+        ] {
+            if add_box(label, c, &named(name)).is_none() {
+                return self.seed_handles();
+            }
+        }
+        if add_box(
+            "landing window opening",
+            seed::LANDING_WINDOW,
+            &classed("Opening", "Landing opening"),
+        )
+        .is_none()
+            || add_box(
+                "landing window",
+                seed::LANDING_WINDOW,
+                &classed("Window", "Landing window"),
             )
             .is_none()
         {
             return self.seed_handles();
         }
-
-        let (x, y, z, width, depth, height) = seed::BOX;
-        let ring = box_ring(x, y, z, width, depth);
-        if self
-            .add_solid("box", &ring, height, &named("Box"))
-            .is_none()
-        {
-            return self.seed_handles();
-        }
-
-        let (x, y, z, radius, sides, height) = seed::PRISM;
-        let ring = prism_ring(x, y, z, radius, sides);
-        if self
-            .add_solid("prism", &ring, height, &named("Column"))
-            .is_none()
-        {
-            return self.seed_handles();
-        }
-
-        // The wall forces its class as `WallTool` does; each opening mints
-        // the void first and its filling second, `OpeningTool`'s own order —
-        // the filling's cover-probe then finds exactly the fresh, unfilled
-        // void, and the host is cut exactly once, by the void's mint.
-        let (x, y, z, width, depth, height) = seed::WALL;
-        let ring = box_ring(x, y, z, width, depth);
-        if self
-            .add_solid("wall", &ring, height, &classed("Wall", "Wall"))
-            .is_none()
-        {
-            return self.seed_handles();
-        }
-
-        let (x, y, z, width, depth, height) = seed::DOOR;
-        let ring = box_ring(x, y, z, width, depth);
-        if self
-            .add_solid(
-                "door opening",
-                &ring,
-                height,
-                &classed("Opening", "Door opening"),
+        for (i, c) in seed::UPPER_BEDROOM_WINDOWS.iter().enumerate() {
+            let void = format!("Upper bedroom opening {}", i + 1);
+            let fill = format!("Upper bedroom window {}", i + 1);
+            if add_box(
+                "upper bedroom window opening",
+                *c,
+                &classed("Opening", &void),
             )
             .is_none()
-        {
-            return self.seed_handles();
-        }
-        if self
-            .add_solid("door", &ring, height, &classed("Door", "Door"))
-            .is_none()
-        {
-            return self.seed_handles();
+                || add_box("upper bedroom window", *c, &classed("Window", &fill)).is_none()
+            {
+                return self.seed_handles();
+            }
         }
 
-        let (x, y, z, width, depth, height) = seed::WINDOW;
-        let ring = box_ring(x, y, z, width, depth);
-        if self
-            .add_solid(
-                "window opening",
-                &ring,
-                height,
-                &classed("Opening", "Window opening"),
-            )
-            .is_none()
-        {
-            return self.seed_handles();
-        }
-        if self
-            .add_solid("window", &ring, height, &classed("Window", "Window"))
-            .is_none()
-        {
+        // The roof forces its class — a flat slab classifies `Slab`, and a
+        // roof is a function, not a shape `classify` can see.
+        if add_box("roof", seed::ROOF_SLAB, &classed("Roof", "Roof")).is_none() {
             return self.seed_handles();
         }
 
@@ -2836,22 +2900,28 @@ impl Aurora {
         Some(object.into())
     }
 
-    /// Colour the seed's named elements (`TOOL-365`): a muted palette on
-    /// Site/Wall/Door/Window so the first-load scene reads as a site rather
-    /// than five grey prisms. The masses stay `DEFAULT_COLOR` grey.
+    /// Colour the seed's elements (`TOOL-365`, extended for the house in
+    /// `TOOL-414`): a muted palette so the first-load scene reads as a
+    /// building — walls, slabs, roof, doors, windows and ground as distinct
+    /// materials — rather than grey prisms.
     ///
-    /// Keyed by the `Name=` the seed just set — element ids do not survive
-    /// the wall's re-seat under its opening cuts, names do — and batched as
-    /// one history push + one adoption scan (the per-element
-    /// [`Aurora::set_object_color`] would pay both per colour). sRGB bytes,
-    /// [`Element::set_color_override`]'s own encoding.
+    /// Keyed by **class**, on the names the seed just set — element ids do
+    /// not survive a wall's re-seat under its opening cuts, names do, and a
+    /// class-keyed table needs no entry per element (the openings stay
+    /// uncoloured: a void is not a material). The name guards keep the
+    /// palette the seed's own: `seed()` is also the perf harness's call, on
+    /// a document that may already hold drawn work, and a class a *user*
+    /// minted is not the seed's to recolour. Batched as one history push +
+    /// one adoption scan (the per-element [`Aurora::set_object_color`] would
+    /// pay both per colour). sRGB bytes, [`Element::set_color_override`]'s
+    /// own encoding.
     fn seed_palette(&self) {
-        const PALETTE: [(&str, [u8; 4]); 4] = [
-            ("Site", [126, 148, 108, 255]),
-            ("Wall", [226, 220, 208, 255]),
-            ("Door", [148, 106, 68, 255]),
-            ("Window", [136, 178, 212, 255]),
-        ];
+        const SITE: [u8; 4] = [126, 148, 108, 255];
+        const WALL: [u8; 4] = [226, 220, 208, 255];
+        const SLAB: [u8; 4] = [172, 164, 152, 255];
+        const ROOF: [u8; 4] = [112, 116, 122, 255];
+        const DOOR: [u8; 4] = [148, 106, 68, 255];
+        const WINDOW: [u8; 4] = [136, 178, 212, 255];
         let mut borrow = self.inner.borrow_mut();
         let app = &mut *borrow;
         let targets: Vec<(ElementId, [u8; 4])> = app
@@ -2860,8 +2930,20 @@ impl Aurora {
             .elements()
             .filter_map(|(id, element)| {
                 let name = element.name()?;
-                let (_, color) = PALETTE.iter().find(|(key, _)| *key == name)?;
-                (element.color_override() != Some(*color)).then_some((id, *color))
+                let seed_wall = name.ends_with("gable")
+                    || name.ends_with("gable, upper")
+                    || name.contains("wall")
+                    || name.contains("partition");
+                let color = match element.class() {
+                    ElementClass::Site if name == "Site" => SITE,
+                    ElementClass::Wall if seed_wall => WALL,
+                    ElementClass::Slab if name.ends_with("slab") => SLAB,
+                    ElementClass::Roof if name == "Roof" => ROOF,
+                    ElementClass::Door if name.ends_with("door") => DOOR,
+                    ElementClass::Window if name.ends_with("window") => WINDOW,
+                    _ => return None,
+                };
+                (element.color_override() != Some(color)).then_some((id, color))
             })
             .collect();
         if targets.is_empty() {

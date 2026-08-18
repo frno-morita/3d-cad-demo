@@ -1,4 +1,4 @@
-### TOOL-414 -- Reseed the demo as a full house on the terrain: multi-room walls with hosted door/window openings, slabs on both levels, flat roof, palette -- first launch reads as architecture, not a tech demo
+### TOOL-414 -- Reseed the demo as a full house on the terrain: multi-room walls with hosted door/window openings, slabs on both levels, flat roof, palette -- first launch reads as architecture, not a tech demo done 2026-08-18
 
 Filed by glacier.20260817-194528-0c0 on 2026-08-17 via `task.sh file` (TOOL-98).
 User-ordered 2026-08-17: the seeded scene "got utterly laughed at"; the ask
@@ -46,8 +46,8 @@ the files column blocks, stop and report rather than widening ownership.
 
 **The extension it leaves room for (D12).** Phase 7's parametric elements
 will re-mint walls/slabs from recipes; keeping the house's dimensions as
-named constants (like the wall/door/window constants today --
-`crate/src/geometry/seed.rs#The wall south of the L-plan` and its
+named constants (the wall/door/window constants --
+`crate/src/geometry/seed.rs#pub const SOUTH_WALL_GROUND` and its
 neighbours) lets the parametric version assert against the same numbers. A pitched-roof
 kernel op, if ever wanted, is its own future row -- nothing here prepares
 for it beyond not pretending it exists.
