@@ -252,7 +252,7 @@ use super::wire::{
 use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::{EntityId, FeatureId};
-use crate::kernel::topo::{SolidId, TopoHandle};
+use crate::kernel::topo::{SolidId, TopoHandle, Topology};
 use crate::model::document::Direction;
 use crate::model::store::Arena;
 use crate::model::{
@@ -289,7 +289,67 @@ const POINT_BYTES: usize = 3 * 8;
 /// "save as the old format": the format cannot hold the fact, and the
 /// alternative, refusing to save a v1 document at v1, strands the migration
 /// window P6 promises.
+///
+/// `topology` is the arena the document's [`SolidId`]s resolve into — the
+/// save-path quarantine (`TOOL-439`). Every element whose solid fails
+/// [`Document::validate_geometry`] is written **with the handle absent**: the
+/// element, its name, level, placement, properties and recipe survive, the
+/// defective geometry does not — and each quarantine is warned, never silent
+/// (see [`put_element`]). The document in memory is untouched: the quarantine
+/// lives in the bytes, which is the difference between protecting the file and
+/// editing the user's session. A clean document pays one validator walk and
+/// encodes byte-identical to before this row — no format change.
+///
+/// [`encode`] is this function with the empty quarantine: it exists because
+/// the codec's own test module (a file this row does not own) calls it at 21
+/// sites that predate the seam, none of which carries a defective solid. The
+/// **save path goes through [`encode_checked`]** — `file::encode` does — and a
+/// new caller asking for `encode` is asked, by the name, whether it really has
+/// nothing to check.
+pub(super) fn encode_checked(
+    document: &Document,
+    topology: &Topology,
+    schema: SchemaVersion,
+) -> Result<Vec<u8>, SaveError> {
+    // The quarantine set, computed once: the solids whose geometry must not
+    // reach the file, keyed by handle because the arena walk below hands
+    // `put_element` the element, not its `ElementId` — and a solid handle is
+    // what the element carries. Two elements sharing one defective solid are
+    // both quarantined, which is the honest outcome: both point at geometry
+    // that failed.
+    let quarantined: std::collections::BTreeSet<SolidId> = document
+        .validate_geometry(topology)
+        .into_iter()
+        .map(|defect| {
+            log::warn!(
+                "aurora: not saving the solid of {}: validate_solid reports {} defect(s); the \
+                 element is kept, its geometry is quarantined (TOOL-439)",
+                element_label(document, defect.element),
+                defect.defects,
+            );
+            defect.solid
+        })
+        .collect();
+    encode_with_quarantine(document, schema, &quarantined)
+}
+
+/// [`encode_checked`] with the empty quarantine — see its note for who may
+/// ask for that and why this signature is the one a no-topology caller gets.
+/// `#[cfg(test)]` because the codec's test module (a file this row does not
+/// own) is its only caller: the save path checks, and a non-test caller
+/// reaching for this is asked to reach for [`encode_checked`] instead.
+#[cfg(test)]
 pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u8>, SaveError> {
+    encode_with_quarantine(document, schema, &std::collections::BTreeSet::new())
+}
+
+/// The walk both encoders share: `quarantined` names the solids written as
+/// absent, and is empty exactly when nothing was checked.
+fn encode_with_quarantine(
+    document: &Document,
+    schema: SchemaVersion,
+    quarantined: &std::collections::BTreeSet<SolidId>,
+) -> Result<Vec<u8>, SaveError> {
     let mut out = Vec::new();
 
     let tolerance = document.tolerance();
@@ -315,7 +375,7 @@ pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u
         Part::Elements,
         elements.slots(),
         elements.free_list(),
-        |out, element| put_element(out, element, schema),
+        |out, element| put_element(out, element, schema, quarantined),
     )?;
 
     let curves = document.curve_arena();
@@ -785,6 +845,7 @@ fn put_element(
     out: &mut Vec<u8>,
     element: &Element,
     schema: SchemaVersion,
+    quarantined: &std::collections::BTreeSet<SolidId>,
 ) -> Result<(), SaveError> {
     put_u8(out, class_tag(element.class(), schema));
 
@@ -798,8 +859,15 @@ fn put_element(
         put_entity(out, level.entity());
     }
 
-    put_present(out, element.solid().is_some());
-    if let Some(solid) = element.solid() {
+    // The quarantine (`TOOL-439`): a solid `validate_geometry` reported red is
+    // written as **absent**, so the defective geometry never reaches the file.
+    // The element survives whole otherwise — name, level, placement, recipe,
+    // properties — which is what makes this a quarantine and not a deletion.
+    // The handle-absent spelling is one the format already has
+    // (`put_present(false)`), so this is no format change and no schema bump.
+    let solid = element.solid().filter(|solid| !quarantined.contains(solid));
+    put_present(out, solid.is_some());
+    if let Some(solid) = solid {
         put_entity(out, solid.entity());
     }
 
@@ -1014,6 +1082,24 @@ fn put_property_set(out: &mut Vec<u8>, set: &PropertySet) -> Result<(), SaveErro
         put_property_value(out, value)?;
     }
     Ok(())
+}
+
+/// How a quarantine warning names an element (`TOOL-439`): its user-facing
+/// name when it carries one, falling back to the slot handle — the same
+/// shape `ModelIssue`'s report writes (`element 3v1`), so the two read as one
+/// vocabulary in a log. Never empty: an unnamed element reads as its handle.
+fn element_label(document: &Document, id: ElementId) -> String {
+    let named = document
+        .element(id)
+        .and_then(|element| element.name())
+        .filter(|name| !name.is_empty());
+    match named {
+        Some(name) => format!("'{name}'"),
+        None => {
+            let e = id.entity();
+            format!("element {}v{}", e.index(), e.generation())
+        }
+    }
 }
 
 fn take_property_set(reader: &mut Reader<'_>) -> Result<PropertySet, LoadError> {
@@ -1716,5 +1802,150 @@ mod tests {
         assert_eq!(back.filling_of(window_opening), Some(window));
         assert_eq!(back.host_of(opening), Some(wall));
         assert!(back.validate().is_empty());
+    }
+
+    // -- the save-path quarantine (`TOOL-439`) --------------------------------
+
+    /// One wall over one solid whose topology has been damaged into a red
+    /// verdict — the state `move_element`'s TOOL-427 class leaves in memory:
+    /// the document coherent, the solid it points at not. Built with the
+    /// topology's own test-only remover, which is exactly how
+    /// `persist::tests`'s whole-file refusal fixture builds the same class.
+    fn wall_over_a_damaged_solid() -> (Document, Topology, ElementId) {
+        use crate::kernel::topo::test_shapes;
+        use crate::kernel::topo::validate::EntityRef;
+
+        let (mut topology, solid) = test_shapes::box_solid(4.0, 0.3, 2.7);
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        document
+            .element_mut(wall)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("an authored wall may carry a solid");
+        // Damage arrives AFTER the handle is stored — the point: nothing the
+        // document did was wrong, and the seam that lets it through is the
+        // mutation that never re-validated.
+        let face = topology.faces().ids().next().expect("a box has faces");
+        topology.remove_for_test(EntityRef::Face(face));
+        assert!(
+            !crate::kernel::topo::validate_solid(&topology, solid, document.tolerance()).is_empty(),
+            "the fixture must actually be red, or the tests below prove nothing"
+        );
+        (document, topology, wall)
+    }
+
+    /// The seam itself: `validate_geometry` names the element pointing at the
+    /// defective solid, and leaves a clean document and an orphaned solid
+    /// alone — the two things it must not report, because an orphan is the
+    /// whole-file sweep's verdict, not the document's.
+    #[test]
+    fn validate_geometry_names_only_the_element_pointing_at_a_red_solid() {
+        let (document, topology, wall) = wall_over_a_damaged_solid();
+        let report = document.validate_geometry(&topology);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].element, wall);
+        assert!(report[0].defects > 0);
+
+        // A clean document reports nothing, and pays the walk — the happy
+        // path the save takes almost always.
+        let (clean_topology, clean_solid) =
+            crate::kernel::topo::test_shapes::box_solid(4.0, 0.3, 2.7);
+        let mut clean = Document::new();
+        let clean_wall = clean.add_element(ElementClass::Wall);
+        clean
+            .element_mut(clean_wall)
+            .expect("just added")
+            .set_solid(Some(clean_solid))
+            .expect("an authored wall may carry a solid");
+        assert!(clean.validate_geometry(&clean_topology).is_empty());
+
+        // An orphaned defective solid — present in the arena, pointed at by
+        // nothing — is NOT this report's: `file::decode`'s whole-arena sweep
+        // owns the file's verdict on it.
+        let orphan = Document::new();
+        assert!(orphan.validate_geometry(&topology).is_empty());
+    }
+
+    /// What "quarantine" means in bytes: the save **succeeds**, the element
+    /// decodes with its solid handle absent, and everything else about it —
+    /// class, level, properties — survives. The defective geometry never
+    /// reaches a file.
+    #[test]
+    fn a_defective_solid_is_quarantined_out_of_the_save() {
+        let (mut document, topology, wall) = wall_over_a_damaged_solid();
+        let ground = document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+        assert!(document.assign_level(wall, Some(ground)));
+        document
+            .element_mut(wall)
+            .expect("live")
+            .add_property_set(PropertySet::new("Pset_WallCommon"));
+
+        let bytes = encode_checked(&document, &topology, SchemaVersion::CURRENT)
+            .expect("a red verdict must not fail the save — that is the whole point");
+        let back = decode(&bytes, SchemaVersion::CURRENT).expect("its own bytes");
+
+        let element = back.element(wall).expect("the element survives");
+        assert_eq!(
+            element.solid(),
+            None,
+            "the defective geometry is quarantined"
+        );
+        assert_eq!(element.class(), ElementClass::Wall);
+        assert_eq!(element.level(), Some(ground));
+        assert_eq!(element.property_sets().len(), 1, "its properties survive");
+        // And the document in memory was never edited: the quarantine lives
+        // in the bytes, not in the session.
+        assert_eq!(
+            document.element(wall).expect("live").solid(),
+            element_over_solid(&topology),
+            "the session keeps its state; only the file is protected"
+        );
+    }
+
+    /// The solid the fixture's wall points at — the assertion above's way of
+    /// saying "unchanged" without hard-coding a handle.
+    fn element_over_solid(topology: &Topology) -> Option<SolidId> {
+        topology.solids().ids().next()
+    }
+
+    /// The determinism the save-path check must not cost: a clean document
+    /// encodes byte-identical through the checked and the unchecked door —
+    /// the quarantine is invisible until it fires, and no byte position a
+    /// clean document reaches changed meaning.
+    #[test]
+    fn a_clean_document_encodes_identically_through_both_doors() {
+        let (topology, solid) = crate::kernel::topo::test_shapes::box_solid(4.0, 0.3, 2.7);
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        document
+            .element_mut(wall)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("an authored wall may carry a solid");
+
+        let checked =
+            encode_checked(&document, &topology, SchemaVersion::CURRENT).expect("a clean document");
+        let unchecked = encode(&document, SchemaVersion::CURRENT).expect("a clean document");
+        assert_eq!(checked, unchecked);
+    }
+
+    /// The label the warning prints: a named element reads as its name, an
+    /// unnamed one as its handle — never empty, and one vocabulary with
+    /// `ModelIssue`'s report.
+    #[test]
+    fn the_quarantine_label_prefers_the_elements_name() {
+        let mut document = Document::new();
+        let named = document.add_element(ElementClass::Wall);
+        document
+            .element_mut(named)
+            .expect("just added")
+            .set_name(Some("Party wall".to_string()));
+        assert_eq!(element_label(&document, named), "'Party wall'");
+
+        let unnamed = document.add_element(ElementClass::Wall);
+        let label = element_label(&document, unnamed);
+        assert!(label.starts_with("element "), "{label}");
+        assert!(!label.is_empty());
     }
 }

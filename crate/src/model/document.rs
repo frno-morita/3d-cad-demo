@@ -857,6 +857,26 @@ impl fmt::Display for ModelIssue {
     }
 }
 
+/// One element whose solid fails
+/// [`validate_solid`](crate::kernel::topo::validate_solid) — a row of
+/// [`Document::validate_geometry`]'s report (`TOOL-439`).
+///
+/// Carries the **count** of defects, not the [`Defect`]s themselves: a
+/// `Defect` holds measured distances and is not `Copy`, the caller that wants
+/// the detail re-runs the validator on [`GeometryDefect::solid`] (the same
+/// posture [`LoadError::InvalidTopology`](crate::persist::LoadError) takes),
+/// and the save path's sentence — "this element's geometry is defective" —
+/// needs the element and that the verdict is red, not the measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeometryDefect {
+    /// The element pointing at the defective solid — who is quarantined.
+    pub element: ElementId,
+    /// The solid that failed.
+    pub solid: SolidId,
+    /// How many defects [`validate_solid`] reported.
+    pub defects: usize,
+}
+
 // -- comparing two documents of one lineage (`TOOL-292`) ---------------------
 
 /// What differs about one element between two documents — the payload of
@@ -2853,6 +2873,52 @@ impl Document {
             }
         }
         issues
+    }
+
+    /// The elements whose solid fails
+    /// [`validate_solid`](crate::kernel::topo::validate_solid), with the defect
+    /// count — the save-path quarantine list (`TOOL-439`).
+    ///
+    /// [`Document::validate`] answers "is the *store* consistent" and knows
+    /// nothing about geometry (D8 keeps the topology beside the document, not
+    /// inside it); `file::decode`'s sweep answers "is this *file* sound". This
+    /// is the third question — "is the geometry this document **points at**
+    /// sound" — and it is asked at *save* time, because that is the seam where
+    /// an in-memory corruption (TOOL-427's `move_element` class: a mutation
+    /// that re-points an element at a defective solid) would otherwise be
+    /// written to disk silently and surface only as a refused open later.
+    ///
+    /// **Only referenced solids are walked.** Orphan geometry in the arena —
+    /// an undo record's freed solid, mid-edit state — is not the document's
+    /// claim and not this row's: `file::decode`'s whole-arena sweep already
+    /// owns the file's verdict on it. What is checked here is what the user
+    /// believes they saved.
+    ///
+    /// The report is a **list, not a first-failure refusal**: the caller
+    /// (`persist::doc::encode`) quarantines each element it names rather than
+    /// failing the save, so every defective element is reported, not the
+    /// unluckiest one. A solid shared by two elements is validated once; each
+    /// *element* gets its own row, because quarantine is per element.
+    pub fn validate_geometry(&self, topology: &Topology) -> Vec<GeometryDefect> {
+        let tolerance = *self.tolerance();
+        let mut verdicts: BTreeMap<SolidId, usize> = BTreeMap::new();
+        let mut out = Vec::new();
+        for (id, element) in self.elements() {
+            let Some(solid) = element.solid() else {
+                continue;
+            };
+            let defects = *verdicts.entry(solid).or_insert_with(|| {
+                crate::kernel::topo::validate_solid(topology, solid, &tolerance).len()
+            });
+            if defects > 0 {
+                out.push(GeometryDefect {
+                    element: id,
+                    solid,
+                    defects,
+                });
+            }
+        }
+        out
     }
 
     /// Every edge in the store, checked once.
@@ -4854,6 +4920,54 @@ mod tests {
         assert_eq!(document.element_count(), 0, "no element is left to walk");
         assert_eq!(document.relations().count(), 1, "the edge outlived both");
         assert_eq!(document.validate(), [ModelIssue::DanglingHost(opening)]);
+    }
+
+    /// The geometry half of the document's own validation (`TOOL-439`):
+    /// `validate` answers about the store and knows nothing about the B-rep,
+    /// so an element pointing at a defective solid passes it clean — and
+    /// `validate_geometry` is the report that sees it. The save path
+    /// (`persist::doc::encode_checked`) is the caller; the quarantine itself
+    /// is tested there, and what is pinned here is the model's own seam: who
+    /// is named, and what a shared solid costs (validated once, reported per
+    /// element).
+    #[test]
+    fn validate_geometry_reports_each_element_pointing_at_a_red_solid() {
+        use crate::kernel::topo::test_shapes;
+        use crate::kernel::topo::validate::EntityRef;
+
+        let (mut topology, solid) = test_shapes::box_solid(4.0, 0.3, 2.7);
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        let mass = document.add_element(ElementClass::Generic);
+        for id in [wall, mass] {
+            document
+                .element_mut(id)
+                .expect("just added")
+                .set_solid(Some(solid))
+                .expect("an authored element may carry a solid");
+        }
+        assert!(
+            document.validate_geometry(&topology).is_empty(),
+            "a sound solid reports nothing"
+        );
+
+        let face = topology.faces().ids().next().expect("a box has faces");
+        topology.remove_for_test(EntityRef::Face(face));
+
+        // Both elements named, one verdict computed: the shared solid is
+        // validated once (the report carries the same count twice) because
+        // quarantine is per element.
+        let report = document.validate_geometry(&topology);
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].element, wall);
+        assert_eq!(report[1].element, mass);
+        assert_eq!(report[0].solid, report[1].solid);
+        assert_eq!(report[0].defects, report[1].defects);
+        assert!(report[0].defects > 0);
+
+        // And the store-only validator still says nothing — geometry is not
+        // its question, which is the seam this report exists beside.
+        assert!(document.validate().is_empty());
     }
 
     /// Edge order is a function of the contents, like every other iteration here:

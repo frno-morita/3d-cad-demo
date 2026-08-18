@@ -1,0 +1,1 @@
+TOOL-510	TOOL-438	crate-wasm/src/wasm_api/document.rs	Surface the TOOL-439 quarantine at the save boundary: save/snapshot report the per-element quarantine list the core computed (encode_checked + Document::validate_geometry already exist), so the warn reaches the user as a dialog rather than only a console log::warn

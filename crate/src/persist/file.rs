@@ -125,7 +125,11 @@ pub fn encode(file: &DocumentFile) -> Result<Vec<u8>, SaveError> {
     writer
         .push(
             DOC,
-            &doc::encode(&file.snapshot.document, file.head.schema)?,
+            &doc::encode_checked(
+                &file.snapshot.document,
+                &file.snapshot.topology,
+                file.head.schema,
+            )?,
         )
         .expect("DOC is pushed once and is not a reserved id");
     writer
