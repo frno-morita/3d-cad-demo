@@ -1,0 +1,1 @@
+TOOL-507	TOOL-421,TOOL-425	crate/src/persist/topo.rs	canonical_bodies: sheet-body arm -- open shell roots keyed by their Body name beside the solids walk (TOOL-421), else Document::diff's geometry leg silently omits every sheet TOOL-422 mints: absent from the map is no row at all, not Added/Removed, so a changed sheet reports nothing

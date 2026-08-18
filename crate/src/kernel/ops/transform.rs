@@ -58,13 +58,13 @@
 //! cap", "the wall from profile edge 2") while being a different body, and the
 //! source is left standing because its names are no longer at stake.
 //!
-//! **The two operations share one [`Plan`], and that is the point of putting
-//! the copy here** rather than at the boundary that wanted it: reminting is a
-//! rewrite of the planned names ([`Plan::remint`]) *between* planning and
-//! building, so there is exactly one entity walk for a move and a copy to
-//! disagree about. Putting the renaming inside [`transform_solid`] instead
-//! would make the honest move impossible to express — a moved solid is the same
-//! solid.
+//! **The operations share one entity walk, and that is the point of putting
+//! the copies here** rather than at the boundaries that wanted them: reminting
+//! is a rewrite of the planned names ([`PlannedGraph::remint`]) *between*
+//! planning and building, so there is exactly one walk for a move, a copy and
+//! a face lift ([`copy_face_as_shell`], `TOOL-421`) to disagree about. Putting
+//! the renaming inside [`transform_solid`] instead would make the honest move
+//! impossible to express — a moved solid is the same solid.
 //!
 //! `trans` may be the identity: "duplicate in place" is a legitimate request
 //! (`4.6`'s `Copy` with a zero displacement is exactly it), and folding the
@@ -156,7 +156,7 @@ use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::{Curve, PCurve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
-use crate::kernel::topo::id::{FeatureId, NameRole, PersistentName};
+use crate::kernel::topo::id::{FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::{EntityRef, Topology};
 use glam::{DAffine3, DMat3, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,10 +213,13 @@ pub enum TransformError {
         entity: EntityRef,
     },
     /// Reminting would give two entities of one kind the same name, so the copy
-    /// could not be referenced by name at all. Only [`copy_solid`] produces
-    /// this — a move remints nothing — and only for a source assembled from
-    /// more than one feature. See the module header for why it is a refusal and
-    /// what would accept it later.
+    /// could not be referenced by name at all. Only the copies produce this —
+    /// a move remints nothing. For [`copy_solid`] the trigger is a source
+    /// assembled from more than one feature; for [`copy_face_as_shell`] it is
+    /// a face two of whose edges (or vertices) share one derivation, the
+    /// same-faces-meet-twice configuration D27's reserved ordinal exists for.
+    /// See the module header for why it is a refusal and what would accept it
+    /// later.
     AliasedName {
         /// The name both entities would carry, under the caller's feature.
         name: PersistentName,
@@ -329,6 +332,69 @@ pub fn copy_solid(
     // move's walk unchanged, and the build below only calls builders.
     plan.remint(feature)?;
     plan.build(topo)
+}
+
+/// Copy one face of an existing body out as an **open shell root** — a sheet
+/// body of its own, named as a derivation of `feature` (`TOOL-421`; the kernel
+/// substrate Explode's solid→sheets step consumes 1:1).
+///
+/// The walk is [`copy_solid`]'s walk scoped to one face — the same
+/// plan/remint/build discipline over the face, its loops, their edges and
+/// vertices, under the **identity** transform: a lift copies in place, and the
+/// piece that wants moving afterwards is a transform of its own. The source
+/// body is left standing, exactly as a copy leaves it.
+///
+/// **Names.** Every copied entity is reminted `PersistentName::new(feature,
+/// role)` with its source [`NameRole`] kept — the edges and vertices keep the
+/// derivations they had in the source body, which is what they truthfully are:
+/// records of how the geometry arose. The face itself is the exception, and
+/// deliberately: its role becomes [`FaceRole::Lifted`] (`source_face: 0`, the
+/// only input face), because the fresh feature performed a lift, not the sweep
+/// or the cut the source role describes — `FaceRole::Boolean`'s D84 argument,
+/// applied to the third face-producing operation. The shell carries
+/// `NameRole::Body` under the same feature: a sheet body is a body.
+///
+/// **The caller owes the `FeatureId` its freshness**, per feature, which is
+/// what makes N calls with N distinct features produce N sheet bodies with
+/// zero name collisions — the per-piece-fresh-feature input `copy_solid`'s
+/// header reserved. Within one call, reminting is checked as ever:
+/// a source face two of whose edges share a derivation (the same two faces
+/// meeting twice) is refused as [`TransformError::AliasedName`] on the plan,
+/// before anything is built.
+///
+/// The result is a root ([`Topology::remove_shell`] deletes it;
+/// mark-and-sweep keeps it alive through its neighbours' deletions), and
+/// `validate_shell_root` is its validator. On any `Err` the topology is
+/// untouched.
+pub fn copy_face_as_shell(
+    topo: &mut Topology,
+    face: FaceId,
+    feature: FeatureId,
+    tol: &Tolerance,
+) -> Result<ShellId, TransformError> {
+    let mut graph = PlannedGraph::default();
+    graph.plan_face(topo, face, DAffine3::IDENTITY, tol)?;
+
+    // The lift is this feature's own derivation, so the face's role is
+    // rewritten *before* the remint: the remint then keeps it, and its
+    // injectivity set sees `Lifted { 0 }` rather than the source role.
+    let planned = graph
+        .faces
+        .get_mut(&face)
+        .expect("plan_face planned the face it was handed");
+    planned.name = PersistentName::new(
+        planned.name.from(),
+        NameRole::Face(FaceRole::Lifted { source_face: 0 }),
+    );
+    graph.remint(feature)?;
+
+    let built = graph.build(topo)?;
+    let refused = TransformError::BuilderRefusedHandle {
+        entity: EntityRef::Face(face),
+    };
+    let lifted = *built.faces.get(&face).ok_or(refused)?;
+    topo.add_open_shell(vec![lifted], PersistentName::new(feature, NameRole::Body))
+        .ok_or(refused)
 }
 
 /// The scale-free measure of how close `m` is to collapsing space:
@@ -445,23 +511,43 @@ struct PlannedFace {
     name: PersistentName,
 }
 
-/// A fully checked transform: every point and carrier already mapped, so
-/// [`Plan::build`] only ever calls builders.
-///
-/// It carries no [`Tolerance`] and no [`DAffine3`], which is the property that
-/// makes `build` infallible in practice — every tolerant comparison happened in
-/// [`Plan::new`], while the topology was borrowed immutably and therefore could
-/// not have been half-modified.
+/// The planned image of an entity **subgraph** — every point and carrier
+/// already mapped, every name recorded — shared by the two walks that exist:
+/// a solid's ([`Plan`], for [`transform_solid`] / [`copy_solid`]) and a single
+/// face's ([`copy_face_as_shell`], `TOOL-421`). One walk, whoever scopes it,
+/// which is the module header's own argument extended to the third operation:
+/// a face-scoped copy re-implementing `plan_face` would be a second entity
+/// walk for the operations to disagree about.
 ///
 /// The maps are `BTreeMap`s keyed by the *source* handles: entities are shared
 /// (an edge by two loops, a vertex by several edges), so each is planned once
 /// and looked up by the id it had, and the sorted iteration order makes the
 /// handles the build issues a function of the input rather than of a hash seed.
-struct Plan {
+#[derive(Default)]
+struct PlannedGraph {
     vertices: BTreeMap<VertexId, (DVec3, PersistentName)>,
     edges: BTreeMap<EdgeId, PlannedEdge>,
     loops: BTreeMap<LoopId, Vec<PlannedUse>>,
     faces: BTreeMap<FaceId, PlannedFace>,
+}
+
+/// The handles [`PlannedGraph::build`] issued, keyed by the source handles the
+/// plan was walked from — what a caller needs to assemble shells and solids
+/// over the freshly built entities.
+struct BuiltGraph {
+    faces: BTreeMap<FaceId, FaceId>,
+}
+
+/// A fully checked transform of a whole solid: the shared subgraph walk plus
+/// the shell/solid structure above it, so [`Plan::build`] only ever calls
+/// builders.
+///
+/// It carries no [`Tolerance`] and no [`DAffine3`], which is the property that
+/// makes `build` infallible in practice — every tolerant comparison happened in
+/// [`Plan::new`], while the topology was borrowed immutably and therefore could
+/// not have been half-modified.
+struct Plan {
+    graph: PlannedGraph,
     /// Face order within a shell is preserved, so the image's arenas differ from
     /// the source's only in the handles.
     shells: BTreeMap<ShellId, Vec<FaceId>>,
@@ -482,10 +568,7 @@ impl Plan {
         admissible(trans, tol)?;
         let body = topo.solid(solid).ok_or(TransformError::DeadSolid)?;
         let mut plan = Self {
-            vertices: BTreeMap::new(),
-            edges: BTreeMap::new(),
-            loops: BTreeMap::new(),
-            faces: BTreeMap::new(),
+            graph: PlannedGraph::default(),
             shells: BTreeMap::new(),
             outer: body.outer(),
             voids: body.voids().to_vec(),
@@ -500,12 +583,14 @@ impl Plan {
                 })?;
             plan.shells.insert(shell_id, shell.faces().to_vec());
             for &face_id in shell.faces() {
-                plan.plan_face(topo, face_id, trans, tol)?;
+                plan.graph.plan_face(topo, face_id, trans, tol)?;
             }
         }
         Ok(plan)
     }
+}
 
+impl PlannedGraph {
     /// Plan one face and everything under it, unless it is already planned —
     /// two shells of one solid may name the same face, and every edge below is
     /// reached twice by construction.
@@ -651,7 +736,7 @@ impl Plan {
 
     /// Re-derive every planned name from `feature`, keeping each entity's
     /// [`NameRole`]: the copy's half of the operation, and the only thing that
-    /// differs between the two ops by the time [`Plan::build`] runs.
+    /// differs between move and copy by the time the build runs.
     ///
     /// **The whole plan is checked before the caller can build any of it**, and
     /// for the usual reason: a plan is not the topology, so a refusal here has
@@ -660,8 +745,9 @@ impl Plan {
     /// [`transform_solid`]'s "on any `Err` the topology is untouched" contract
     /// without a rollback it could not have.
     ///
-    /// Loops and shells are absent because they carry no name — the same reason
-    /// `name_index.rs` has four maps and not six.
+    /// Loops are absent because they carry no name; the body name — the
+    /// solid's, or an open shell root's — is the scoping caller's, minted
+    /// where the body is assembled.
     fn remint(&mut self, feature: FeatureId) -> Result<(), TransformError> {
         // One set, cleared between kinds rather than three declared: see
         // `remint_one`'s own doc for why the scope is per kind at all.
@@ -677,15 +763,14 @@ impl Plan {
         for (&id, planned) in &mut self.faces {
             planned.name = remint_one(planned.name, feature, EntityRef::Face(id), &mut taken)?;
         }
-        // The plan builds exactly one solid, so the body name has nothing
-        // within the copy to collide with.
-        self.name = PersistentName::new(feature, self.name.role());
         Ok(())
     }
 
-    /// Insert the image, bottom up, mapping source handles to the ones the
-    /// builders issue.
-    fn build(&self, topo: &mut Topology) -> Result<SolidId, TransformError> {
+    /// Insert the planned entities, bottom up — vertices, edges, loops, faces —
+    /// mapping source handles to the ones the builders issue. The structure
+    /// above the faces (shells, a solid) is the caller's to assemble from the
+    /// returned map.
+    fn build(&self, topo: &mut Topology) -> Result<BuiltGraph, TransformError> {
         let mut vertices: BTreeMap<VertexId, VertexId> = BTreeMap::new();
         for (&old, &(point, name)) in &self.vertices {
             vertices.insert(old, topo.add_vertex(point, name));
@@ -745,6 +830,25 @@ impl Plan {
             faces.insert(old, new);
         }
 
+        Ok(BuiltGraph { faces })
+    }
+}
+
+impl Plan {
+    /// [`PlannedGraph::remint`], plus the body name only a solid plan holds.
+    fn remint(&mut self, feature: FeatureId) -> Result<(), TransformError> {
+        self.graph.remint(feature)?;
+        // The plan builds exactly one solid, so the body name has nothing
+        // within the copy to collide with.
+        self.name = PersistentName::new(feature, self.name.role());
+        Ok(())
+    }
+
+    /// Insert the image — the shared subgraph, then the shells and the solid
+    /// over it, mapping source handles to the ones the builders issue.
+    fn build(&self, topo: &mut Topology) -> Result<SolidId, TransformError> {
+        let built = self.graph.build(topo)?;
+
         let mut shells: BTreeMap<ShellId, ShellId> = BTreeMap::new();
         for (&old, planned) in &self.shells {
             let refused = TransformError::BuilderRefusedHandle {
@@ -752,7 +856,7 @@ impl Plan {
             };
             let members = planned
                 .iter()
-                .map(|id| faces.get(id).copied().ok_or(refused))
+                .map(|id| built.faces.get(id).copied().ok_or(refused))
                 .collect::<Result<Vec<FaceId>, TransformError>>()?;
             shells.insert(old, topo.add_shell(members).ok_or(refused)?);
         }
@@ -1443,5 +1547,223 @@ mod tests {
             8,
             "the second copy is the first stepped once more"
         );
+    }
+
+    // ---- `copy_face_as_shell` (`TOOL-421`) ----
+
+    /// The named face of the box the fixtures build under feature 1.
+    fn box_face(topo: &Topology, role: FaceRole) -> FaceId {
+        NameIndex::build(topo)
+            .face(PersistentName::new(FeatureId::new(1), NameRole::Face(role)))
+            .expect("the box carries this face")
+    }
+
+    /// The lift, end to end: an open, named, valid sheet body beside an
+    /// untouched source — geometry copied in place, the face reminted as what
+    /// it now is ([`FaceRole::Lifted`]), edges and vertices keeping their
+    /// source derivations under the fresh feature.
+    #[test]
+    fn a_lifted_face_becomes_a_named_open_sheet_that_validates() {
+        use crate::kernel::topo::id::{CapEnd, FaceRole};
+        use crate::kernel::topo::validate::validate_shell_root;
+
+        let (mut topo, solid) = box_solid(2.0, 3.0, 4.0);
+        let source = box_face(&topo, FaceRole::Cap(CapEnd::End));
+        let source_points = topo.loop_polygon(topo.face(source).expect("live").outer());
+        let before = entity_counts(&topo);
+
+        let sheet = copy_face_as_shell(&mut topo, source, COPY, &tol()).expect("admissible");
+
+        // The sheet: open, named as a body of the fresh feature, valid.
+        let shell = topo.shell(sheet).expect("live");
+        assert!(shell.is_open());
+        assert_eq!(
+            shell.name(),
+            Some(PersistentName::new(COPY, NameRole::Body))
+        );
+        assert_eq!(validate_shell_root(&topo, sheet, &tol()), vec![]);
+        assert_eq!(shell.faces().len(), 1);
+
+        // The lifted face says what it is, and sits exactly where the source
+        // sits: a lift copies in place.
+        let lifted = shell.faces()[0];
+        assert_ne!(lifted, source, "a copy, not a second reference");
+        let face = topo.face(lifted).expect("live");
+        assert_eq!(
+            face.name(),
+            PersistentName::new(COPY, NameRole::Face(FaceRole::Lifted { source_face: 0 }))
+        );
+        assert_eq!(
+            topo.loop_polygon(face.outer()),
+            source_points,
+            "identical geometry, fresh entities"
+        );
+
+        // The source body is untouched and still fully valid.
+        assert_eq!(validate_solid(&topo, solid, &tol()), vec![], "source");
+        assert_eq!(
+            entity_counts(&topo),
+            [
+                before[0] + 4, // vertices: the face's corners
+                before[1] + 4, // edges: its boundary
+                before[2] + 1, // loops: the outer ring
+                before[3] + 1, // faces: the lifted copy
+                before[4] + 1, // shells: the sheet root
+                before[5],     // solids: none minted
+            ],
+            "exactly one face's closure was copied"
+        );
+
+        // Edges and vertices keep their source derivations, reminted: every
+        // name under the fresh feature, roles preserved, and all resolvable.
+        let index = NameIndex::build(&topo);
+        assert_eq!(index.collisions(), vec![]);
+        for edge in topo.shell_edges(sheet).expect("live") {
+            let name = topo.edge(edge).expect("live").name();
+            assert_eq!(name.from(), COPY);
+            assert!(matches!(name.role(), NameRole::Edge { .. }));
+            assert_eq!(index.edge(name), Some(edge), "reachable by its name");
+        }
+        for vertex in topo.shell_vertices(sheet).expect("live") {
+            assert_eq!(topo.vertex(vertex).expect("live").name().from(), COPY);
+        }
+    }
+
+    /// **The brief's injectivity clause**: N calls with N distinct features
+    /// produce N sheet bodies with zero name collisions — the per-piece
+    /// fresh-feature input `copy_solid`'s header reserved, exercised across
+    /// every face of a box. Then the sweeps: the source's deletion strands no
+    /// sheet, and each sheet removes cleanly.
+    #[test]
+    fn n_lifts_under_n_features_produce_n_sheets_with_zero_collisions() {
+        use crate::kernel::topo::validate::validate_shell_root;
+        use crate::kernel::topo::ShellId;
+
+        let (mut topo, solid) = box_solid(1.0, 2.0, 3.0);
+        let faces: Vec<FaceId> = topo
+            .shell_faces(topo.solid(solid).expect("live").outer())
+            .expect("live")
+            .into_iter()
+            .collect();
+        assert_eq!(faces.len(), 6);
+
+        let sheets: Vec<ShellId> = faces
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &face)| {
+                let feature = FeatureId::new(10 + ordinal as u32);
+                copy_face_as_shell(&mut topo, face, feature, &tol()).expect("admissible")
+            })
+            .collect();
+
+        let index = NameIndex::build(&topo);
+        assert_eq!(
+            index.collisions(),
+            vec![],
+            "zero collisions across seven bodies"
+        );
+        for (ordinal, &sheet) in sheets.iter().enumerate() {
+            let name = PersistentName::new(FeatureId::new(10 + ordinal as u32), NameRole::Body);
+            assert_eq!(index.shell(name), Some(sheet), "each piece by its own name");
+            assert_eq!(validate_shell_root(&topo, sheet, &tol()), vec![]);
+        }
+
+        // The source goes; every sheet stands, because each is a root.
+        assert!(topo.remove_solid(solid));
+        for &sheet in &sheets {
+            assert!(topo.shell(sheet).is_some(), "a sheet outlives its source");
+        }
+        for &sheet in &sheets {
+            assert!(topo.remove_shell(sheet));
+        }
+        assert_eq!(topo.vertices().len(), 0, "and nothing is left behind");
+    }
+
+    /// The refusals, and the untouched-on-`Err` contract they share with the
+    /// other two operations: a dead face, and a source face whose edges alias
+    /// under one feature (the same two faces meeting twice — D27's reserved
+    /// ordinal is the future acceptance; today the plan refuses).
+    #[test]
+    fn a_refused_lift_changes_nothing() {
+        use crate::kernel::topo::handle::TopoHandle;
+        use crate::kernel::topo::id::EntityId;
+
+        // A dead handle.
+        let (mut topo, _) = box_solid(1.0, 1.0, 1.0);
+        let untouched = topo.clone();
+        let dead = FaceId::from_entity(EntityId::new(99, 0));
+        assert_eq!(
+            copy_face_as_shell(&mut topo, dead, COPY, &tol()),
+            Err(TransformError::BrokenReference {
+                entity: EntityRef::Face(dead)
+            })
+        );
+        assert_eq!(topo, untouched);
+
+        // Two boundary edges of one face carrying one derivation: reminting
+        // under a single fresh feature would alias them, so the plan refuses
+        // before anything is built. Built by hand — no producer mints this.
+        let mut topo = Topology::new();
+        let name = PersistentName::new(FeatureId::new(1), NameRole::Body);
+        let colliding = PersistentName::new(
+            FeatureId::new(1),
+            NameRole::edge(
+                FaceRole::Sweep { profile_edge: 0 },
+                FaceRole::Cap(crate::kernel::topo::id::CapEnd::Start),
+            )
+            .expect("distinct"),
+        );
+        let corners = [
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        let vertices: Vec<VertexId> = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                topo.add_vertex(
+                    p,
+                    PersistentName::new(FeatureId::new(10 + i as u32), NameRole::Body),
+                )
+            })
+            .collect();
+        let edges: Vec<EdgeId> = (0..4)
+            .map(|i| {
+                let curve = Curve::Line(crate::kernel::geom::Line3::new(
+                    corners[i],
+                    corners[(i + 1) % 4],
+                ));
+                // Edges 0 and 2 carry ONE name: the aliasing input.
+                let edge_name = if i % 2 == 0 { colliding } else { name };
+                topo.add_edge(vertices[i], vertices[(i + 1) % 4], curve, edge_name)
+                    .expect("live vertices")
+            })
+            .collect();
+        let boundary = topo
+            .add_loop(
+                edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let plane = Surface::Plane(
+            crate::kernel::geom::Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol())
+                .expect("independent axes"),
+        );
+        let face = topo
+            .add_face(plane, Orientation::Forward, boundary, vec![], name)
+            .expect("live loop");
+        let untouched = topo.clone();
+
+        let err = copy_face_as_shell(&mut topo, face, COPY, &tol())
+            .expect_err("one feature cannot name two identical derivations");
+        assert!(
+            matches!(err, TransformError::AliasedName { .. }),
+            "wrong refusal: {err}"
+        );
+        assert_eq!(topo, untouched, "refused before anything was built");
     }
 }

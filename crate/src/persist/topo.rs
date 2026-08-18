@@ -58,7 +58,33 @@
 //! and a document that has no boolean face still encodes to the bytes it did
 //! yesterday. A bump costs a frozen fixture, a widened window and a migration
 //! arm, and P6 says to spend those when a *released* file's bytes change
-//! meaning — which is not this.
+//! meaning — which is not this. [`FaceRole::Lifted`] takes face-role tag `3`
+//! (`TOOL-421`) on the same reasoning, retold below with its shell.
+//!
+//! ## The shell-root tail is additive, absent when empty (`TOOL-421`)
+//!
+//! An **open** shell — a sheet body root, [`Shell::open`] — is two facts the
+//! six arenas above have nowhere to put: that the shell does not close, and
+//! the body [`PersistentName`] it carries. Both ride a **tail block** after
+//! the solids arena: a count, then one `(shell handle, name)` entry per open
+//! shell, in arena slot order. Every shell *record* still encodes as the face
+//! list it always was and decodes closed; the tail is what patches the named
+//! slots open before the arena is sealed.
+//!
+//! **Absence is the compatibility mechanism, and it is spent deliberately.**
+//! The tail is written only when at least one open shell exists, so a
+//! document of ordinary solids still encodes to the bytes it did yesterday —
+//! `TOOL-108`'s property, kept — and every file written before this row
+//! decodes exactly as before, the reader finding zero remaining bytes where
+//! the tail would start. A file that *does* carry sheet bodies refuses on a
+//! pre-`TOOL-421` build as `TrailingBytes`, which is the honest verdict for a
+//! build that cannot represent what the file holds — better than decoding the
+//! sheets closed and silently changing what the document means. The cost,
+//! recorded so the next extender is not surprised (`doc.rs`'s v3 note is the
+//! same lesson learned the hard way): **this spends the TOPO chunk's one
+//! optional tail.** A second optional block after it would be indistinguishable
+//! from this one on the same version number, so the next TOPO extension pays
+//! the schema bump this row did not need.
 //!
 //! ## The name-keyed canonical form (`TOOL-291`)
 //!
@@ -211,6 +237,23 @@ pub(super) fn encode(topology: &Topology) -> Result<Vec<u8>, SaveError> {
         put_solid,
     )?;
 
+    // The shell-root tail (`TOOL-421`): one `(handle, name)` entry per OPEN
+    // shell, in arena slot order, absent when the topology has none — see the
+    // module header for why absence, not a zero count, is the compatibility
+    // mechanism.
+    let roots: Vec<(ShellId, PersistentName)> = shells
+        .iter()
+        .filter(|(_, shell)| shell.is_open())
+        .filter_map(|(id, shell)| shell.name().map(|name| (id, name)))
+        .collect();
+    if !roots.is_empty() {
+        put_count(&mut out, Part::Shells, roots.len())?;
+        for (id, name) in roots {
+            put_entity(&mut out, id.entity());
+            put_name(&mut out, name);
+        }
+    }
+
     Ok(out)
 }
 
@@ -229,8 +272,17 @@ pub(super) fn decode(payload: &[u8], tolerance: &Tolerance) -> Result<Topology, 
     let faces = take_typed_arena(&mut reader, Part::Faces, |reader| {
         take_face(reader, tolerance)
     })?;
-    let shells = take_typed_arena(&mut reader, Part::Shells, take_shell)?;
+    // The shell arena is held raw across the solids so the shell-root tail —
+    // which sits after them — can patch its records before the arena is
+    // sealed. Every record decodes closed; the tail is what says otherwise.
+    let (mut shell_slots, shell_free) = take_arena(&mut reader, Part::Shells, take_shell)?;
     let solids = take_typed_arena(&mut reader, Part::Solids, take_solid)?;
+
+    if reader.remaining() != 0 {
+        take_shell_roots(&mut reader, &mut shell_slots)?;
+    }
+    let shells = Arena::from_raw_parts(shell_slots, shell_free)
+        .ok_or(LoadError::MalformedArena { part: Part::Shells })?;
 
     if reader.remaining() != 0 {
         return Err(LoadError::TrailingBytes {
@@ -244,6 +296,44 @@ pub(super) fn decode(payload: &[u8], tolerance: &Tolerance) -> Result<Topology, 
     ))
 }
 
+/// Fewest bytes one shell-root tail entry can occupy: a shell handle plus the
+/// smallest name (a feature id and a role tag).
+const SHELL_ROOT_BYTES: usize = 4 + 4 + 4 + 1;
+
+/// Read the shell-root tail (`TOOL-421`) and patch the named slots from the
+/// closed records they decoded as into the open, named shells they were saved
+/// from.
+///
+/// Hostile-input rules throughout (§4.3.3): the count is checked against the
+/// remaining bytes before the loop, every handle must resolve into the decoded
+/// arena — right slot, right generation, occupied — and a slot named twice
+/// refuses rather than letting the second entry win. `LoadError::Refused` on
+/// any of those, attributed to the shells.
+fn take_shell_roots(
+    reader: &mut Reader<'_>,
+    slots: &mut [(u32, Option<Shell>)],
+) -> Result<(), LoadError> {
+    let refused = LoadError::Refused { part: Part::Shells };
+    let count = take_len(reader, Part::Shells, SHELL_ROOT_BYTES)?;
+    for _ in 0..count {
+        let id = take_entity(reader)?;
+        let name = take_name(reader)?;
+        let (generation, value) = slots.get_mut(id.index() as usize).ok_or(refused)?;
+        if *generation != id.generation() {
+            return Err(refused);
+        }
+        let Some(shell) = value.take() else {
+            return Err(refused);
+        };
+        if shell.is_open() {
+            // The slot was already patched: a name carried twice.
+            return Err(refused);
+        }
+        *value = Some(Shell::open(shell.faces().to_vec(), name));
+    }
+    Ok(())
+}
+
 /// The largest [`FeatureId`] any name in this topology carries, or `None` if it
 /// holds no named entity.
 ///
@@ -255,10 +345,14 @@ pub(super) fn highest_feature(topology: &Topology) -> Option<u32> {
     let vertices = topology.vertices().iter().map(|(_, v)| v.name());
     let edges = topology.edges().iter().map(|(_, e)| e.name());
     let faces = topology.faces().iter().map(|(_, f)| f.name());
+    // Named shells — open roots — carry a feature like any body (`TOOL-421`);
+    // a counter behind one would re-mint a sheet body's name.
+    let shells = topology.shells().iter().filter_map(|(_, s)| s.name());
     let solids = topology.solids().iter().map(|(_, s)| s.name());
     vertices
         .chain(edges)
         .chain(faces)
+        .chain(shells)
         .chain(solids)
         .map(|name| name.from().get())
         .max()
@@ -585,11 +679,15 @@ fn put_face_role(out: &mut Vec<u8>, role: FaceRole) {
             put_u8(out, 2);
             put_u32(out, operand_face);
         }
+        FaceRole::Lifted { source_face } => {
+            put_u8(out, 3);
+            put_u32(out, source_face);
+        }
     }
 }
 
 fn take_face_role(reader: &mut Reader<'_>) -> Result<FaceRole, LoadError> {
-    Ok(match reader.tag(Part::FaceRole, 3)? {
+    Ok(match reader.tag(Part::FaceRole, 4)? {
         0 => FaceRole::Cap(if reader.tag(Part::CapEnd, 2)? == 0 {
             CapEnd::Start
         } else {
@@ -598,8 +696,11 @@ fn take_face_role(reader: &mut Reader<'_>) -> Result<FaceRole, LoadError> {
         1 => FaceRole::Sweep {
             profile_edge: reader.u32()?,
         },
-        _ => FaceRole::Boolean {
+        2 => FaceRole::Boolean {
             operand_face: reader.u32()?,
+        },
+        _ => FaceRole::Lifted {
+            source_face: reader.u32()?,
         },
     })
 }
@@ -1165,6 +1266,13 @@ mod face_role_tests {
                 },
                 2,
             ),
+            (FaceRole::Lifted { source_face: 0 }, 3),
+            (
+                FaceRole::Lifted {
+                    source_face: u32::MAX,
+                },
+                3,
+            ),
         ] {
             let (bytes, read) = round_trip(role);
             assert_eq!(read, role, "{role:?} came back changed");
@@ -1184,19 +1292,33 @@ mod face_role_tests {
     }
 
     /// A tag past what this build knows is refused rather than taken for the
-    /// last variant — the property `Reader::tag` exists for, restated here
-    /// because this row is what moved the bound from 2 to 3.
+    /// last variant — the property `Reader::tag` exists for, restated at each
+    /// widening: `TOOL-108` moved the bound from 2 to 3, `TOOL-421` from 3
+    /// to 4.
     #[test]
     fn a_face_role_tag_from_a_newer_build_is_refused() {
-        let bytes = [3u8, 0, 0, 0, 0];
-        let error = take_face_role(&mut Reader::new(&bytes)).expect_err("tag 3 is unknown");
+        let bytes = [4u8, 0, 0, 0, 0];
+        let error = take_face_role(&mut Reader::new(&bytes)).expect_err("tag 4 is unknown");
         assert!(matches!(
             error,
             LoadError::UnknownVariant {
                 part: Part::FaceRole,
-                tag: 3
+                tag: 4
             }
         ));
+    }
+
+    /// A lifted face and the other ordinal-carrying roles with the same ordinal
+    /// are different names, and the file keeps them apart — [`FaceRole`]'s D84
+    /// argument, re-pinned at the tag `TOOL-421` spent.
+    #[test]
+    fn a_lifted_role_is_not_stored_as_another_ordinal_role() {
+        let (lifted, _) = round_trip(FaceRole::Lifted { source_face: 3 });
+        let (cut, _) = round_trip(FaceRole::Boolean { operand_face: 3 });
+        let (swept, _) = round_trip(FaceRole::Sweep { profile_edge: 3 });
+        assert_ne!(lifted, cut);
+        assert_ne!(lifted, swept);
+        assert_eq!(lifted.len(), cut.len(), "same payload, different tag");
     }
 }
 
@@ -1628,5 +1750,180 @@ mod canonical_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_root_tests {
+    use super::*;
+    use crate::kernel::ops::transform::copy_face_as_shell;
+    use crate::kernel::topo::id::EntityId;
+    use crate::kernel::topo::test_shapes::box_solid;
+    use crate::kernel::topo::validate::validate_shell_root;
+    use crate::kernel::topo::NameIndex;
+
+    fn tol() -> Tolerance {
+        Tolerance::default()
+    }
+
+    /// A box plus one sheet body lifted off its first face — the smallest
+    /// topology whose encoding needs the shell-root tail.
+    fn lifted_fixture() -> Topology {
+        let (mut topo, solid) = box_solid(1.0, 2.0, 3.0);
+        let face = *topo
+            .shell(topo.solid(solid).expect("live").outer())
+            .expect("live")
+            .faces()
+            .first()
+            .expect("a box has faces");
+        copy_face_as_shell(&mut topo, face, FeatureId::new(9), &tol()).expect("admissible");
+        topo
+    }
+
+    /// §4.3.4's `decode(encode(s)) == s`, at the topology the tail exists
+    /// for: the open flag and the body name both survive, the sheet is still
+    /// reachable by name afterwards, and the bytes are deterministic.
+    #[test]
+    fn a_topology_with_a_sheet_body_round_trips() {
+        let topo = lifted_fixture();
+        let bytes = encode(&topo).expect("encodes");
+        assert_eq!(bytes, encode(&topo).expect("encodes"), "deterministic");
+
+        let back = decode(&bytes, &tol()).expect("decodes");
+        assert_eq!(back, topo, "PartialEq covers the flag and the name");
+
+        let name = PersistentName::new(FeatureId::new(9), NameRole::Body);
+        let index = NameIndex::build(&back);
+        let sheet = index.shell(name).expect("the sheet came back");
+        let shell = back.shell(sheet).expect("live");
+        assert!(shell.is_open());
+        assert_eq!(shell.name(), Some(name));
+        assert_eq!(validate_shell_root(&back, sheet, &tol()), vec![]);
+        assert_eq!(
+            encode(&back).expect("encodes"),
+            bytes,
+            "and the round trip is a fixed point"
+        );
+    }
+
+    /// A topology with no open shell writes **no tail** — its bytes are what
+    /// yesterday's writer produced, which is the whole compatibility
+    /// mechanism: every pre-`TOOL-421` file decodes because it is
+    /// byte-indistinguishable from a closed-only document saved today.
+    #[test]
+    fn a_closed_only_topology_writes_no_tail_and_round_trips() {
+        let (topo, _) = box_solid(1.0, 1.0, 1.0);
+        let bytes = encode(&topo).expect("encodes");
+        let back = decode(&bytes, &tol()).expect("decodes");
+        assert_eq!(back, topo);
+
+        // The pin that the tail is genuinely absent, not merely empty: a
+        // trailing zero count would decode too, so assert the byte lengths
+        // agree with the arenas alone by re-encoding the decoded form and
+        // by the sheet fixture being strictly longer.
+        assert_eq!(encode(&back).expect("encodes"), bytes);
+        assert!(
+            encode(&lifted_fixture()).expect("encodes").len() > bytes.len(),
+            "the tail costs bytes only when sheets exist"
+        );
+    }
+
+    /// Hostile tails refuse: a slot past the arena, a stale generation, and a
+    /// slot named twice are each `Refused` against the shells — never a
+    /// panic, never a silent guess (§4.3.3).
+    #[test]
+    fn a_tampered_shell_root_tail_refuses() {
+        let (topo, _) = box_solid(1.0, 1.0, 1.0);
+        let base = encode(&topo).expect("encodes");
+        let name = PersistentName::new(FeatureId::new(9), NameRole::Body);
+        let refused = |bytes: &[u8]| {
+            assert_eq!(
+                decode(bytes, &tol()).expect_err("a tampered tail must refuse"),
+                LoadError::Refused { part: Part::Shells }
+            );
+        };
+
+        // A slot the arena does not have.
+        let mut bytes = base.clone();
+        put_count(&mut bytes, Part::Shells, 1).expect("small");
+        put_entity(&mut bytes, EntityId::new(99, 0));
+        put_name(&mut bytes, name);
+        refused(&bytes);
+
+        // The right slot at the wrong generation.
+        let mut bytes = base.clone();
+        put_count(&mut bytes, Part::Shells, 1).expect("small");
+        put_entity(&mut bytes, EntityId::new(0, 7));
+        put_name(&mut bytes, name);
+        refused(&bytes);
+
+        // One slot named twice.
+        let mut bytes = base.clone();
+        put_count(&mut bytes, Part::Shells, 2).expect("small");
+        for _ in 0..2 {
+            put_entity(&mut bytes, EntityId::new(0, 0));
+            put_name(&mut bytes, name);
+        }
+        refused(&bytes);
+
+        // And the well-formed patch of the same slot decodes: the tail is
+        // bytes like any other — the *validators* judge what it claims.
+        let mut bytes = base;
+        put_count(&mut bytes, Part::Shells, 1).expect("small");
+        put_entity(&mut bytes, EntityId::new(0, 0));
+        put_name(&mut bytes, name);
+        let back = decode(&bytes, &tol()).expect("a claim, not a corruption");
+        let patched = back
+            .shells()
+            .iter()
+            .next()
+            .map(|(_, shell)| (shell.is_open(), shell.name()))
+            .expect("the box's one shell");
+        assert_eq!(patched, (true, Some(name)));
+    }
+
+    /// A tail whose count the remaining bytes cannot back is refused before
+    /// any allocation — `take_len`'s guard, pointed at the tail.
+    #[test]
+    fn a_tail_count_past_the_bytes_is_refused() {
+        let (topo, _) = box_solid(1.0, 1.0, 1.0);
+        let mut bytes = encode(&topo).expect("encodes");
+        put_count(&mut bytes, Part::Shells, 3).expect("small");
+        // Three entries declared, zero present.
+        assert!(matches!(
+            decode(&bytes, &tol()).expect_err("the count is a lie"),
+            LoadError::ImplausibleCount { .. }
+        ));
+    }
+
+    /// The feature-counter cross-check sees a sheet body's name: a file whose
+    /// highest feature lives on an open shell must report it, or a counter
+    /// behind the file would re-mint that name on the first regeneration.
+    #[test]
+    fn highest_feature_reads_shell_names() {
+        let topo = lifted_fixture();
+        // Feature 9 (the lift) outranks the box's feature 1, and it reaches
+        // the walk through the shell even though the lifted face carries it
+        // too — assert via a topology whose ONLY feature-9 entity is the
+        // shell itself.
+        assert_eq!(highest_feature(&topo), Some(9));
+
+        let (mut bare, solid) = box_solid(1.0, 1.0, 1.0);
+        let face = *bare
+            .shell(bare.solid(solid).expect("live").outer())
+            .expect("live")
+            .faces()
+            .first()
+            .expect("faces");
+        bare.add_open_shell(
+            vec![face],
+            PersistentName::new(FeatureId::new(40), NameRole::Body),
+        )
+        .expect("live face");
+        assert_eq!(
+            highest_feature(&bare),
+            Some(40),
+            "the shell's own name is walked"
+        );
     }
 }

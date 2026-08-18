@@ -147,6 +147,32 @@ pub enum FaceRole {
         /// operation derives its cut faces from.
         operand_face: u32,
     },
+    /// A face lifted out of another body: the copy `copy_face_as_shell` mints
+    /// when a face of a solid becomes a sheet body of its own (`TOOL-421`,
+    /// the substrate of Explode's solid→sheets step).
+    ///
+    /// Nothing swept it, it closes no sweep, and no boolean cut it — the same
+    /// argument that earned [`FaceRole::Boolean`] its variant (**D84**) earns
+    /// this one: borrowing the source face's role would make the fresh feature
+    /// claim a derivation ("swept from profile edge 2") that feature never
+    /// performed. The variant says what the face is instead. Added last, so
+    /// every ordering among the existing variants is unchanged, and — per this
+    /// enum's own rule — it invalidates no stored name.
+    ///
+    /// `source_face` distinguishes the lifted faces of **one** feature from
+    /// each other, with `Boolean`'s two load-bearing properties: it is derived
+    /// from the **inputs** — the ordinal of the source face among the faces
+    /// the lift takes, `0` for today's single-face lift — never from an arena
+    /// slot or a position in the result; and it is scoped by the
+    /// [`PersistentName`] that carries it, so the same ordinal minted by two
+    /// features is two names. A multi-face lift (an imported patch landing as
+    /// one sheet, a connected region extracted whole) is the extension the
+    /// field leaves room for (**D12**): it assigns ordinals from its input
+    /// face order, and no single-face name changes meaning.
+    Lifted {
+        /// Ordinal of the source face among the faces the lift derives from.
+        source_face: u32,
+    },
 }
 
 /// Storage bound for [`FaceSet`]. Private because the array length is
@@ -711,6 +737,34 @@ mod name_tests {
         let second = PersistentName::new(FeatureId::new(5), role);
         assert_ne!(first, second);
         assert_eq!(first.role(), second.role());
+    }
+
+    /// The fourth derivation (`TOOL-421`), by [`FaceRole::Boolean`]'s argument:
+    /// a face lifted out of another body is not a swept face, not a cap and
+    /// not a cut, and its ordinal discriminates within one feature while the
+    /// feature scopes it — two lifts of ordinal 0 by two features are two
+    /// names, which is exactly what lets Explode mint one piece per source
+    /// face with no collisions.
+    #[test]
+    fn a_lifted_face_is_a_distinct_derivation_with_a_scoped_ordinal() {
+        let lifted = |source_face: u32| FaceRole::Lifted { source_face };
+        assert_ne!(lifted(0), wall(0), "same ordinal, different derivation");
+        assert_ne!(lifted(0), FaceRole::Cap(CapEnd::Start));
+        assert_ne!(lifted(0), FaceRole::Boolean { operand_face: 0 });
+        assert_ne!(lifted(0), lifted(1), "the ordinal still discriminates");
+
+        let role = NameRole::Face(lifted(0));
+        let first = PersistentName::new(FeatureId::new(7), role);
+        let second = PersistentName::new(FeatureId::new(8), role);
+        assert_ne!(first, second, "the feature scopes the ordinal");
+        assert_eq!(first.role(), second.role());
+
+        // And the derivation composes into edge and vertex names like any
+        // other, so a future multi-face lift can name its interior edges.
+        let seam = NameRole::edge(lifted(0), lifted(1)).expect("distinct derivations");
+        let mut expected = [lifted(0), lifted(1)];
+        expected.sort_unstable();
+        assert_eq!(seam.generators(), &expected);
     }
 
     /// The general forms keep the minimum arity the fixed forms enforced by

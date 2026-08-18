@@ -56,6 +56,31 @@
 //! order: a broken solid usually has several, and fixing them one round trip at a
 //! time is how a rebuild loop turns into an afternoon.
 //!
+//! # Open shell roots are validated under relaxed rules (`TOOL-421`)
+//!
+//! [`validate_shell_root`] is the entry point for the second root kind — an
+//! **open** shell standing as its own body (a sheet lifted out of a solid, an
+//! imported patch). Closure is *exempt* there, because openness is what the
+//! type states; everything that does not presuppose closure **holds**: every
+//! per-face check, orientation consistency where two faces do share an edge,
+//! the ≤2-manifold edge rule (three uses is as non-manifold on a sheet as on a
+//! solid), connectedness, the link condition read as manifold-*with-boundary*,
+//! and coincident vertices. What is deliberately not asked: signed volume and
+//! Euler genus (both are statements about closed surfaces), and the
+//! edge/vertex **name-adjacency** checks — a lifted piece's edge names record
+//! the derivation they had in the source body, which the piece's own adjacency
+//! can no longer witness (one face where the name says two met), so the
+//! agreement question has no honest answer on a sheet. Injectivity of the
+//! piece's names is still enforced where it lives: `copy_face_as_shell`
+//! refuses an aliasing plan, and [`NameIndex`](super::NameIndex) reports any
+//! collision that reaches an arena.
+//!
+//! **The closed vocabulary is untouched.** An open shell reached *through a
+//! [`Solid`](super::entity::Solid)* is still the defect it always was —
+//! [`validate_solid`] runs the closed rules on every shell a solid owns, so
+//! its boundary edges report [`Defect::NonManifoldEdge`] exactly as before.
+//! Only a shell **root** is read under the relaxed rules.
+//!
 //! # The degenerate-edge refusals, and their completeness (TOOL-325)
 //!
 //! This module holds one of the kernel's **two** degenerate-edge refusal sites:
@@ -1355,9 +1380,12 @@ fn triangle_solid_angle(a: DVec3, b: DVec3, c: DVec3) -> f64 {
 /// Check one closed shell.
 ///
 /// Every shell reachable from a [`Solid`](super::entity::Solid) must be closed,
-/// so this reports an edge with anything other than two face uses. Open shells
-/// are not representable yet by design — see
-/// [`Shell`](super::entity::Shell).
+/// so this reports an edge with anything other than two face uses — an **open**
+/// shell handed here is measured against closure and fails it, which is exactly
+/// what an open shell under a solid still means (`TOOL-421` changed nothing
+/// about this path). A shell standing as its own *root* is
+/// [`validate_shell_root`]'s, where openness is the stated contract rather
+/// than a defect.
 pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<Defect> {
     let Some(entity) = topo.shell(shell) else {
         return vec![Defect::Unknown(EntityRef::Shell(shell))];
@@ -1377,7 +1405,7 @@ pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<D
         return defects;
     };
     check_shell_connectedness(shell, entity.faces(), &adjacency, &mut defects);
-    check_vertex_links(topo, shell, &adjacency, &mut defects);
+    check_vertex_links(topo, shell, &adjacency, EdgePairing::Closed, &mut defects);
     let mut vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>> = BTreeMap::new();
 
     for (&edge_id, uses) in &adjacency {
@@ -1422,6 +1450,116 @@ pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<D
             defects.push(Defect::EulerInconsistent { shell, counts });
         }
     }
+    defects
+}
+
+/// Check one shell standing as its own **root** — the second root kind
+/// (`TOOL-421`): a sheet body, outside any solid.
+///
+/// The arm split is on what the shell *states*. A closed shell root is handed
+/// to [`validate_shell`] whole — a body that claims closure is held to it. An
+/// **open** shell root is validated under the relaxed rules the module header
+/// lists, closure exempt because openness is the type's own statement
+/// ([`Shell::open`](super::entity::Shell::open)):
+///
+/// - every per-face check runs unchanged — loops close (an open *shell* is not
+///   an open *loop*), wind correctly, lie on their surfaces, carry their
+///   pcurves, contain their holes;
+/// - the **≤2-manifold rule holds**: an edge used by three or more faces is
+///   [`Defect::NonManifoldEdge`] on a sheet exactly as on a solid — only the
+///   "exactly two" floor is waived, a boundary edge being what open *means*;
+/// - **orientation consistency holds** where two faces do share an edge
+///   ([`Defect::InconsistentOrientation`]), which is what keeps a sheet
+///   orientable and its two sides meaningful;
+/// - connectedness ([`Defect::DisconnectedShell`]) and the link condition
+///   ([`Defect::VertexPinchedShell`]) hold, the latter read as
+///   manifold-**with-boundary**: a boundary vertex's faces form one fan
+///   rather than one cycle, so a one-use edge pairs nothing and breaks
+///   nothing, while two sheets welded at a single vertex still report;
+/// - coincident vertices ([`Defect::CoincidentVertices`]) and the per-edge
+///   geometry checks ([`Defect::DegenerateCurve`],
+///   [`Defect::VertexOffCurve`]) hold;
+/// - a named root must be named as what it is — a body
+///   ([`Defect::NameRoleMismatch`] otherwise).
+///
+/// **Exempt, and why.** Signed volume and the Euler genus are statements about
+/// closed surfaces — a disk's characteristic is 1, which the closed formula
+/// reads as inconsistent, and an open sheet encloses nothing — so neither is
+/// asked. The edge/vertex **name-adjacency** checks are exempt because a
+/// lifted piece's names record the derivation each entity had in its *source*
+/// body (`copy_face_as_shell` remints the feature and keeps the roles); the
+/// piece's own adjacency cannot witness that derivation — its boundary edges
+/// have one face where the name says two met — so the agreement question has
+/// no honest answer here. Name *injectivity* is still enforced at the mint
+/// (`copy_face_as_shell` refuses an aliasing plan) and reported by
+/// [`NameIndex::collisions`](super::NameIndex::collisions).
+///
+/// Returns every defect found, deterministically ordered, or an empty vector —
+/// same contract as [`validate_solid`].
+pub fn validate_shell_root(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<Defect> {
+    let Some(entity) = topo.shell(shell) else {
+        return vec![Defect::Unknown(EntityRef::Shell(shell))];
+    };
+    if !entity.is_open() {
+        return validate_shell(topo, shell, tol);
+    }
+    let mut defects = Vec::new();
+    if let Some(name) = entity.name() {
+        if !matches!(name.role(), NameRole::Body) {
+            defects.push(Defect::NameRoleMismatch(EntityRef::Shell(shell)));
+        }
+    }
+    if entity.is_empty() {
+        defects.push(Defect::EmptyShell(shell));
+    }
+
+    for &face in entity.faces() {
+        check_face(topo, EntityRef::Shell(shell), face, tol, &mut defects);
+    }
+
+    let Some(adjacency) = topo.edge_adjacency(shell) else {
+        return defects;
+    };
+    check_shell_connectedness(shell, entity.faces(), &adjacency, &mut defects);
+    check_vertex_links(
+        topo,
+        shell,
+        &adjacency,
+        EdgePairing::ManifoldWithBoundary,
+        &mut defects,
+    );
+
+    let mut vertices: BTreeSet<VertexId> = BTreeSet::new();
+    for (&edge_id, uses) in &adjacency {
+        let Some(edge) = topo.edge(edge_id) else {
+            continue;
+        };
+        if edge.curve().is_degenerate(tol) {
+            defects.push(Defect::DegenerateCurve(edge_id));
+        } else {
+            check_edge_endpoints(topo, edge_id, tol, &mut defects);
+        }
+        vertices.insert(edge.start());
+        vertices.insert(edge.end());
+
+        if uses.len() > 2 {
+            defects.push(Defect::NonManifoldEdge {
+                edge: edge_id,
+                uses: uses.len(),
+            });
+            continue;
+        }
+        if uses.len() == 2 && uses[0].orientation() == uses[1].orientation() {
+            defects.push(Defect::InconsistentOrientation { edge: edge_id });
+        }
+    }
+
+    check_coincident_vertices(
+        topo,
+        &vertices.into_iter().collect::<Vec<_>>(),
+        tol,
+        &mut defects,
+    );
     defects
 }
 
@@ -1508,6 +1646,19 @@ fn check_shell_connectedness(
     }
 }
 
+/// What a one-use edge means to the link condition — the only clause on which
+/// the closed and the open ([`validate_shell_root`]) walks disagree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgePairing {
+    /// A closed shell: every edge must pair two faces, so any other use count
+    /// voids the premise at both endpoint vertices.
+    Closed,
+    /// An open shell root: a one-use edge is boundary, admissible by
+    /// definition — it pairs nothing. Two uses pair as ever; three or more
+    /// still void the premise.
+    ManifoldWithBoundary,
+}
+
 /// The **link condition** at every vertex of a closed shell: the faces meeting
 /// at a vertex must form exactly **one** cycle, consecutive faces paired by an
 /// edge incident at that vertex. On a 2-manifold the link of a vertex is a
@@ -1534,10 +1685,19 @@ fn check_shell_connectedness(
 /// edge, and a verdict stacked on a broken premise would read as a second
 /// fault where there is one. One defect per vertex, in the adjacency map's
 /// deterministic key order, and a shell with no edges has no vertices to walk.
+///
+/// `pairing` is the one place the closed and the open walks differ
+/// (`TOOL-421`): under [`EdgePairing::Closed`] a one-use edge breaks the
+/// premise exactly as three uses do, while under
+/// [`EdgePairing::ManifoldWithBoundary`] it pairs nothing and breaks nothing —
+/// the link of a boundary vertex is a *fan*, one connected piece, so the same
+/// component count reads it correctly, and two sheets welded at a single
+/// vertex still form two pieces and report.
 fn check_vertex_links(
     topo: &Topology,
     shell: ShellId,
     adjacency: &super::topology::EdgeAdjacency,
+    pairing: EdgePairing,
     defects: &mut Vec<Defect>,
 ) {
     // Faces meeting at each vertex, and the partner each incident edge pairs
@@ -1566,9 +1726,11 @@ fn check_vertex_links(
                 let (a, b) = (uses[0].face(), uses[1].face());
                 partners.entry((vertex, a)).or_default().insert(b);
                 partners.entry((vertex, b)).or_default().insert(a);
-            } else {
+            } else if uses.len() != 1 || pairing == EdgePairing::Closed {
                 broken.insert(vertex);
             }
+            // A one-use edge under `ManifoldWithBoundary` pairs nothing and
+            // breaks nothing: it is the boundary the policy admits.
         }
     }
 
@@ -6058,6 +6220,323 @@ mod tests {
         assert!(
             real < t.join(),
             "the true surface is {real} away — inside the band the answers above ignored"
+        );
+    }
+
+    // ---- open shell roots (`TOOL-421`) ----
+
+    /// A rectangle sheet face on the XY plane over fresh entities, its loop
+    /// anticlockwise about +Z. Vertices and edges are named `name` (their
+    /// name checks are exempt on an open root); the face itself carries a
+    /// proper `Face` role under `name`'s feature, because `check_face`'s
+    /// role check holds open and closed alike.
+    fn sheet_face(
+        topo: &mut Topology,
+        low: DVec2,
+        high: DVec2,
+        orientation: Orientation,
+        name: PersistentName,
+    ) -> FaceId {
+        let corners = [
+            DVec3::new(low.x, low.y, 0.0),
+            DVec3::new(high.x, low.y, 0.0),
+            DVec3::new(high.x, high.y, 0.0),
+            DVec3::new(low.x, high.y, 0.0),
+        ];
+        let vertices: Vec<_> = corners.iter().map(|&p| topo.add_vertex(p, name)).collect();
+        let edges: Vec<_> = (0..4)
+            .map(|i| {
+                let line = Line3::new(corners[i], corners[(i + 1) % 4]);
+                topo.add_edge(vertices[i], vertices[(i + 1) % 4], Curve::Line(line), name)
+                    .expect("live vertices")
+            })
+            .collect();
+        let boundary = topo
+            .add_loop(
+                edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let plane = Surface::Plane(
+            Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol()).expect("independent axes"),
+        );
+        let face_name = PersistentName::new(
+            name.from(),
+            NameRole::Face(FaceRole::Lifted { source_face: 0 }),
+        );
+        topo.add_face(plane, orientation, boundary, vec![], face_name)
+            .expect("live loop")
+    }
+
+    /// **The arm split, pinned from both sides.** One and the same shape — a
+    /// single bounded face — is a defective *closed* shell (four boundary
+    /// edges, each used once where closure demands two: the defect an open
+    /// shell under a [`Solid`] still is today) and a clean *open root*. The
+    /// closed vocabulary is exercised through `validate_solid`, unchanged;
+    /// the relaxed rules only ever apply through [`validate_shell_root`].
+    #[test]
+    fn a_single_face_is_defective_closed_and_clean_as_an_open_root() {
+        let t = tol();
+        let mut topo = Topology::new();
+        let face = sheet_face(
+            &mut topo,
+            DVec2::ZERO,
+            DVec2::splat(1.0),
+            Orientation::Forward,
+            body(),
+        );
+
+        // Closed reading: a solid over the same single face.
+        let closed = topo.add_shell(vec![face]).expect("live face");
+        let solid = topo.add_solid(closed, vec![], body()).expect("live shell");
+        let defects = validate_solid(&topo, solid, &t);
+        let non_manifold = defects
+            .iter()
+            .filter(|d| matches!(d, Defect::NonManifoldEdge { uses: 1, .. }))
+            .count();
+        assert_eq!(
+            non_manifold,
+            4,
+            "each boundary edge fails closure under the closed rules: {}",
+            report(&defects)
+        );
+
+        // Open reading: the same face as a sheet body root.
+        let sheet = topo.add_open_shell(vec![face], body()).expect("live face");
+        assert_eq!(
+            validate_shell_root(&topo, sheet, &t),
+            vec![],
+            "boundary edges are what open means"
+        );
+    }
+
+    /// A **closed** shell asked as a root is held to the closed rules whole:
+    /// the arm split keys on what the shell states, not on where it stands.
+    #[test]
+    fn a_closed_shell_root_is_validated_under_the_closed_rules() {
+        let (topo, solid) = box_solid(1.0, 2.0, 3.0);
+        let boundary = topo.solid(solid).expect("live").outer();
+        assert_eq!(
+            validate_shell_root(&topo, boundary, &tol()),
+            vec![],
+            "a sound closed shell passes as a root too"
+        );
+        assert_eq!(
+            validate_shell_root(&topo, boundary, &tol()),
+            validate_shell(&topo, boundary, &tol()),
+            "same verdict, same path"
+        );
+
+        let mut topo = Topology::new();
+        let face = sheet_face(
+            &mut topo,
+            DVec2::ZERO,
+            DVec2::splat(1.0),
+            Orientation::Forward,
+            body(),
+        );
+        let closed = topo.add_shell(vec![face]).expect("live face");
+        assert_ne!(
+            validate_shell_root(&topo, closed, &tol()),
+            vec![],
+            "a closed shell that does not close is still broken as a root"
+        );
+    }
+
+    /// The two rules the brief says HOLD on an open root, each observed
+    /// firing: two faces walking a shared edge the same way in space are
+    /// inconsistently oriented, and an edge with three uses is non-manifold
+    /// on a sheet exactly as on a solid. Closure stays exempt beside both —
+    /// the same shell with one face reports nothing.
+    ///
+    /// The fixture stacks extra faces over ONE loop: each stacked face adds a
+    /// same-direction use of every edge (composition of `Forward` face and
+    /// the use's own sense), which is precisely the double- and triple-walk
+    /// the two rules exist to catch, with no other defect in the way —
+    /// vertices are shared by identity, winding reads the surface normal, and
+    /// containment sees identical rings.
+    #[test]
+    fn an_open_root_still_reports_nonmanifold_and_inconsistent_edges() {
+        let t = tol();
+        let mut topo = Topology::new();
+        let first = sheet_face(
+            &mut topo,
+            DVec2::ZERO,
+            DVec2::splat(1.0),
+            Orientation::Forward,
+            body(),
+        );
+        let boundary = topo.face(first).expect("live").outer();
+        let plane = || {
+            Surface::Plane(
+                Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &t).expect("independent axes"),
+            )
+        };
+        let stacked = |ordinal: u32| {
+            PersistentName::new(
+                FeatureId::new(1),
+                NameRole::Face(FaceRole::Lifted {
+                    source_face: ordinal,
+                }),
+            )
+        };
+
+        // One face alone: four one-use boundary edges, and nothing to report.
+        let alone = topo.add_open_shell(vec![first], body()).expect("live");
+        assert_eq!(validate_shell_root(&topo, alone, &t), vec![]);
+
+        // A second face over the SAME loop, same orientation: every edge is
+        // walked twice the same way — inconsistent, but not non-manifold.
+        let doubled = topo
+            .add_face(plane(), Orientation::Forward, boundary, vec![], stacked(1))
+            .expect("live loop");
+        let pair = topo
+            .add_open_shell(vec![first, doubled], body())
+            .expect("live faces");
+        let defects = validate_shell_root(&topo, pair, &t);
+        assert!(
+            defects
+                .iter()
+                .any(|d| matches!(d, Defect::InconsistentOrientation { .. })),
+            "same-direction double walking must still report on a sheet: {}",
+            report(&defects)
+        );
+        assert!(
+            !defects
+                .iter()
+                .any(|d| matches!(d, Defect::NonManifoldEdge { .. })),
+            "two uses is not a manifold violation, open or closed: {}",
+            report(&defects)
+        );
+
+        // A third face over the loop: three uses, and the ≤2 rule fires on a
+        // sheet exactly as on a solid.
+        let tripled = topo
+            .add_face(plane(), Orientation::Forward, boundary, vec![], stacked(2))
+            .expect("live loop");
+        let triple = topo
+            .add_open_shell(vec![first, doubled, tripled], body())
+            .expect("live faces");
+        let defects = validate_shell_root(&topo, triple, &t);
+        assert!(
+            defects
+                .iter()
+                .any(|d| matches!(d, Defect::NonManifoldEdge { uses: 3, .. })),
+            "three uses is non-manifold, open or closed: {}",
+            report(&defects)
+        );
+    }
+
+    /// The link condition, read as manifold-**with-boundary**: two sheets
+    /// welded at a single vertex are still a pinch — the fan at that vertex
+    /// falls into two pieces — while an ordinary boundary vertex (a fan, not a
+    /// cycle) passes. Also the coincident-vertex rule holding on a sheet.
+    #[test]
+    fn an_open_root_still_reports_a_vertex_pinch_and_coincident_vertices() {
+        let t = tol();
+        let mut topo = Topology::new();
+
+        // Two triangles sharing exactly one vertex.
+        let apex = topo.add_vertex(DVec3::ZERO, body());
+        let mut triangle = |ordinal: u32, second: DVec3, third: DVec3| {
+            let b = topo.add_vertex(second, body());
+            let c = topo.add_vertex(third, body());
+            let line = |p: DVec3, q: DVec3| Curve::Line(Line3::new(p, q));
+            let ab = topo
+                .add_edge(apex, b, line(DVec3::ZERO, second), body())
+                .expect("live");
+            let bc = topo
+                .add_edge(b, c, line(second, third), body())
+                .expect("live");
+            let ca = topo
+                .add_edge(c, apex, line(third, DVec3::ZERO), body())
+                .expect("live");
+            let boundary = topo
+                .add_loop(vec![
+                    EdgeUse::new(ab, Orientation::Forward),
+                    EdgeUse::new(bc, Orientation::Forward),
+                    EdgeUse::new(ca, Orientation::Forward),
+                ])
+                .expect("live edges");
+            let plane = Surface::Plane(
+                Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &t).expect("independent axes"),
+            );
+            let face_name = PersistentName::new(
+                FeatureId::new(1),
+                NameRole::Face(FaceRole::Lifted {
+                    source_face: ordinal,
+                }),
+            );
+            topo.add_face(plane, Orientation::Forward, boundary, vec![], face_name)
+                .expect("live loop")
+        };
+        let first = triangle(0, DVec3::new(1.0, 0.0, 0.0), DVec3::new(0.0, 1.0, 0.0));
+        let second = triangle(1, DVec3::new(-1.0, 0.0, 0.0), DVec3::new(0.0, -1.0, 0.0));
+
+        let welded = topo
+            .add_open_shell(vec![first, second], body())
+            .expect("live faces");
+        let defects = validate_shell_root(&topo, welded, &t);
+        assert!(
+            defects
+                .iter()
+                .any(|d| matches!(d, Defect::VertexPinchedShell { pieces: 2, .. })),
+            "a single-vertex weld is a pinch on a sheet too: {}",
+            report(&defects)
+        );
+        assert!(
+            defects
+                .iter()
+                .any(|d| matches!(d, Defect::DisconnectedShell { components: 2, .. })),
+            "and the faces share no edge, so the sheet is two components: {}",
+            report(&defects)
+        );
+
+        // A lone triangle passes: its three corners are boundary vertices,
+        // each fan one piece.
+        let alone = topo.add_open_shell(vec![first], body()).expect("live face");
+        assert_eq!(validate_shell_root(&topo, alone, &t), vec![]);
+    }
+
+    /// A named root must be named as what it is — a body. A sheet named as a
+    /// face is a [`Defect::NameRoleMismatch`] against the shell.
+    #[test]
+    fn an_open_root_named_off_role_reports_the_mismatch() {
+        let mut topo = Topology::new();
+        let face = sheet_face(
+            &mut topo,
+            DVec2::ZERO,
+            DVec2::splat(1.0),
+            Orientation::Forward,
+            body(),
+        );
+        let mislabelled = PersistentName::new(
+            FeatureId::new(1),
+            NameRole::Face(FaceRole::Cap(CapEnd::Start)),
+        );
+        let sheet = topo
+            .add_open_shell(vec![face], mislabelled)
+            .expect("live face");
+        let defects = validate_shell_root(&topo, sheet, &tol());
+        assert!(
+            defects.iter().any(
+                |d| matches!(d, Defect::NameRoleMismatch(EntityRef::Shell(id)) if *id == sheet)
+            ),
+            "{}",
+            report(&defects)
+        );
+    }
+
+    /// A dead handle answers exactly as [`validate_solid`] answers one.
+    #[test]
+    fn a_dead_shell_root_is_unknown() {
+        let topo = Topology::new();
+        let dead = ShellId::from_entity(EntityId::new(3, 0));
+        assert_eq!(
+            validate_shell_root(&topo, dead, &tol()),
+            vec![Defect::Unknown(EntityRef::Shell(dead))]
         );
     }
 }

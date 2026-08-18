@@ -298,6 +298,30 @@ impl Topology {
         Some(self.shells.insert(Shell::new(faces)))
     }
 
+    /// Add an **open** shell bounded by `faces`, named `name` — a sheet body
+    /// standing as its own root (`TOOL-421`).
+    ///
+    /// The sibling [`add_shell`](Topology::add_shell) reserved: same reference
+    /// checks, same refusals, and the result is a [`Root`] in its own right —
+    /// reachable, and so it survives every mark-and-sweep no solid vouches
+    /// for it through. Whether the shell *validates* under the open rules is
+    /// [`validate_shell_root`](super::validate::validate_shell_root)'s
+    /// question, exactly as closure is `validate`'s for `add_shell`.
+    ///
+    /// `None` if `faces` is empty, contains a dead handle, or lists a face
+    /// twice.
+    pub fn add_open_shell(&mut self, faces: Vec<FaceId>, name: PersistentName) -> Option<ShellId> {
+        let distinct: BTreeSet<FaceId> = faces.iter().copied().collect();
+        if faces.is_empty()
+            || distinct.len() != faces.len()
+            || !distinct.iter().all(|id| self.faces.contains(*id))
+        {
+            return None;
+        }
+        self.bump();
+        Some(self.shells.insert(Shell::open(faces, name)))
+    }
+
     /// Add a solid bounded outside by `outer`, with `voids` hollowed out.
     ///
     /// `None` if any shell handle is dead or listed twice.
@@ -487,6 +511,35 @@ impl Topology {
         let doomed = self.reachable_from(std::iter::once(target));
         let kept = self.reachable_from(self.roots().filter(|&root| root != target));
 
+        self.sweep(&doomed, &kept);
+        true
+    }
+
+    /// Delete an **open** shell root and everything only it could reach — the
+    /// second root kind's [`Topology::remove_solid`], same mark-and-sweep
+    /// (**D26**), same sharing rules: an entity another root still reaches
+    /// outlives this one, and no survivor is left holding a dead handle.
+    ///
+    /// Returns `false` — having changed nothing — when the handle is dead *or*
+    /// the shell is closed. A closed shell is not a root: it is interior
+    /// structure of whatever solid owns it, deleting it alone would leave that
+    /// solid dangling, and the operation that removes it correctly is
+    /// [`Topology::remove_solid`]'s cascade.
+    pub fn remove_shell(&mut self, shell: ShellId) -> bool {
+        if !self.shells.get(shell).is_some_and(Shell::is_open) {
+            return false;
+        }
+        self.bump();
+        let target = Root::Shell(shell);
+        let doomed = self.reachable_from(std::iter::once(target));
+        let kept = self.reachable_from(self.roots().filter(|&root| root != target));
+        self.sweep(&doomed, &kept);
+        true
+    }
+
+    /// Remove everything in `doomed` that `kept` does not vouch for, one arena
+    /// at a time — the sweep half both root removals share.
+    fn sweep(&mut self, doomed: &Reachable, kept: &Reachable) {
         for &id in doomed.solids.difference(&kept.solids) {
             self.solids.remove(id);
         }
@@ -505,20 +558,28 @@ impl Topology {
         for &id in doomed.vertices.difference(&kept.vertices) {
             self.vertices.remove(id);
         }
-        true
     }
 
     /// Every root of this topology — the entities nothing else refers to, and
     /// therefore the set reachability is measured from.
     ///
-    /// Asking here rather than reading `self.solids` inside the walk is the
-    /// **D12** move: "root" and "solid" are the same set *today*, and
-    /// [`Shell`](super::entity::Shell) already names `Shell::open` as its
-    /// additive extension — an open shell outside any solid is a root with no
-    /// [`SolidId`]. A second root kind is then one variant and one match arm,
-    /// not a rewrite of the traversal.
+    /// Two kinds since `TOOL-421`, exactly as the **D12** note here promised
+    /// when there was one: every [`Solid`], and every **open** [`Shell`] — a
+    /// sheet body is a root with no [`SolidId`]. The second kind arrived as
+    /// one variant and one match arm, not a rewrite of the traversal, which
+    /// is what asking here rather than reading `self.solids` inside the walk
+    /// bought. A *closed* shell is never a root: it is interior structure,
+    /// and the solid above it vouches for it. An open shell is a root even
+    /// when a (defective) solid also references it — rootness is what keeps a
+    /// sheet body alive through its neighbours' deletions, and a defect must
+    /// not change who owns whom.
     fn roots(&self) -> impl Iterator<Item = Root> + '_ {
-        self.solids.ids().map(Root::Solid)
+        self.solids.ids().map(Root::Solid).chain(
+            self.shells
+                .iter()
+                .filter(|(_, shell)| shell.is_open())
+                .map(|(id, _)| Root::Shell(id)),
+        )
     }
 
     /// Everything `roots` can reach, marked **totally**: a handle that does not
@@ -534,6 +595,7 @@ impl Topology {
         for root in roots {
             match root {
                 Root::Solid(id) => self.mark_solid(id, &mut marked),
+                Root::Shell(id) => self.mark_shell(id, &mut marked),
             }
         }
         marked
@@ -880,13 +942,16 @@ impl Topology {
 
 /// One entity that nothing else refers to, from which reachability is measured.
 ///
-/// One variant, because today every root is a [`Solid`]. It is an enum rather
-/// than a bare [`SolidId`] so that the second root kind — an open shell, once
-/// `Shell::open` exists — arrives as a variant and a match arm instead of a
-/// second traversal (**D12**; see [`Topology::roots`]).
+/// Two variants since `TOOL-421`: the second root kind this enum existed to
+/// receive — an open shell, a sheet body outside any solid — arrived exactly
+/// as the **D12** note said it would, as a variant and a match arm instead of
+/// a second traversal (see [`Topology::roots`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Root {
     Solid(SolidId),
+    /// An **open** shell standing as its own root. Closed shells never appear
+    /// here — they are interior structure, vouched for by a [`Solid`].
+    Shell(ShellId),
 }
 
 /// Everything a set of roots can reach, one set per arena.
@@ -2409,5 +2474,159 @@ mod tests {
         assert_eq!(restored.topology_revision(), checkpoint.topology_revision());
         assert_ne!(restored.instance_stamp(), checkpoint.instance_stamp());
         assert_ne!(restored.instance_stamp(), session.instance_stamp());
+    }
+
+    /// A square sheet: one face on the XY plane over a fresh unit-square loop,
+    /// standing as an **open shell root** named `name`.
+    fn add_sheet(topo: &mut Topology, name: PersistentName) -> (ShellId, FaceId) {
+        let corners = [
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        let vertices: Vec<VertexId> = corners.iter().map(|&p| topo.add_vertex(p, name)).collect();
+        let edges: Vec<EdgeId> = (0..4)
+            .map(|i| {
+                let (a, b) = (vertices[i], vertices[(i + 1) % 4]);
+                let line = Line3::new(corners[i], corners[(i + 1) % 4]);
+                topo.add_edge(a, b, Curve::Line(line), name).expect("live")
+            })
+            .collect();
+        let boundary = topo
+            .add_loop(
+                edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let face = topo
+            .add_face(plane_xy(), Orientation::Forward, boundary, vec![], name)
+            .expect("live loop");
+        let shell = topo.add_open_shell(vec![face], name).expect("live face");
+        (shell, face)
+    }
+
+    /// **The second root kind, against D26's mark-and-sweep** (`TOOL-421`).
+    /// Before this row, reachability was keyed on solid roots alone, so a
+    /// parentless shell was garbage by construction — the exact sentence the
+    /// brief quotes. Now an open shell is a root: it survives a neighbouring
+    /// solid's deletion, keeps alive whatever it shares with one, and dies by
+    /// [`Topology::remove_shell`] — which refuses closed shells, because they
+    /// are interior structure whose deletion is the owning solid's cascade.
+    #[test]
+    fn an_open_shell_is_a_root_that_survives_sweeps_and_shares_entities() {
+        let mut topo = Topology::new();
+        let parts = add_prism(
+            &mut topo,
+            &[&rectangle(DVec2::ZERO, DVec2::splat(1.0))],
+            0.0,
+            1.0,
+            1,
+            false,
+        );
+        let boundary = topo.add_shell(parts.faces.clone()).expect("live faces");
+        let solid = topo.add_solid(boundary, vec![], body()).expect("live");
+
+        // A sheet body over one of the SOLID'S OWN faces — sharing, not a
+        // copy, which is what makes the kept-walk observable: only a root of
+        // the second kind can vouch for this face once the solid is gone.
+        let shared = parts.faces[0];
+        let sheet_name = PersistentName::new(FeatureId::new(2), NameRole::Body);
+        let sheet = topo
+            .add_open_shell(vec![shared], sheet_name)
+            .expect("live face");
+        assert!(topo.shell(sheet).expect("live").is_open());
+        assert_eq!(topo.shell(sheet).expect("live").name(), Some(sheet_name));
+
+        assert!(topo.remove_solid(solid), "the neighbour goes");
+        assert!(
+            topo.face(shared).is_some(),
+            "the shared face outlives the solid: the sheet root vouches for it"
+        );
+        assert!(
+            topo.shell(sheet).is_some(),
+            "the sheet itself survived the sweep"
+        );
+        assert!(topo.solid(solid).is_none(), "the solid is gone");
+        assert_eq!(
+            topo.faces().len(),
+            1,
+            "the five faces only the solid reached went with it"
+        );
+
+        // remove_shell is the sheet's own deletion, and only the sheet's.
+        assert!(!topo.remove_shell(boundary), "a dead handle is a no-op");
+        let revision = topo.topology_revision();
+        assert!(topo.remove_shell(sheet));
+        assert!(
+            topo.topology_revision() > revision,
+            "deletion is a mutation"
+        );
+        assert_eq!(topo.shells().len(), 0);
+        assert_eq!(topo.faces().len(), 0);
+        assert_eq!(topo.loops().len(), 0);
+        assert_eq!(topo.edges().len(), 0);
+        assert_eq!(topo.vertices().len(), 0, "nothing was left behind");
+        assert!(!topo.remove_shell(sheet), "deleting twice is a no-op");
+    }
+
+    /// The refusal half of [`Topology::remove_shell`]: a **closed** shell is
+    /// not a root, so removal through this path is refused with nothing
+    /// changed — the owning solid's cascade is the operation that ends it.
+    #[test]
+    fn remove_shell_refuses_a_closed_shell_and_changes_nothing() {
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let boundary = topo.solid(solid).expect("live").outer();
+        let untouched = topo.clone();
+
+        assert!(!topo.remove_shell(boundary));
+        assert_eq!(topo, untouched, "a refusal mutates nothing");
+        assert!(topo.solid(solid).is_some());
+    }
+
+    /// Two sheets sharing one face: removing the first must keep everything
+    /// the second still reaches — the same sharing rule two solids enjoy,
+    /// stated for the root kind that has no solid above it.
+    #[test]
+    fn two_sheets_over_one_face_share_all_of_it() {
+        let mut topo = Topology::new();
+        let name = |feature: u32| PersistentName::new(FeatureId::new(feature), NameRole::Body);
+        let (first, face) = add_sheet(&mut topo, name(1));
+        let second = topo.add_open_shell(vec![face], name(2)).expect("live");
+
+        assert!(topo.remove_shell(first));
+        assert!(topo.face(face).is_some(), "the second sheet vouches");
+        assert!(topo.shell(second).is_some());
+        assert_eq!(topo.shells().len(), 1);
+
+        assert!(topo.remove_shell(second));
+        assert_eq!(topo.vertices().len(), 0, "the last root took everything");
+    }
+
+    /// `add_open_shell` holds `add_shell`'s line: same reference checks, same
+    /// refusals, and a refused call moves nothing — revision included.
+    #[test]
+    fn add_open_shell_refuses_what_add_shell_refuses() {
+        let mut topo = Topology::new();
+        let (_, face) = add_sheet(&mut topo, body());
+        let revision = topo.topology_revision();
+
+        assert!(topo.add_open_shell(vec![], body()).is_none(), "empty");
+        assert!(
+            topo.add_open_shell(vec![face, face], body()).is_none(),
+            "duplicate face"
+        );
+        let dead = {
+            use crate::kernel::topo::handle::TopoHandle;
+            FaceId::from_entity(EntityId::new(99, 0))
+        };
+        assert!(topo.add_open_shell(vec![dead], body()).is_none());
+        assert_eq!(
+            topo.topology_revision(),
+            revision,
+            "refusals do not move the revision"
+        );
     }
 }

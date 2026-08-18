@@ -1,0 +1,1 @@
+TOOL-506	TOOL-421	crate/src/persist/file.rs	file.rs decode validates open shell roots: run validate_shell_root over every open shell the way validate_solid already runs per solid (TOOL-421) -- today a hostile file's sheet bodies enter unvalidated through the one path whose contract (PERSISTENCE.md 4.3 rule 3) is that no invariant-violating state enters the app by load

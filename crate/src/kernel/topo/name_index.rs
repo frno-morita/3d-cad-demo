@@ -40,13 +40,25 @@
 //!    (**D27**) and gains a disambiguating ordinal later, so the *key* is
 //!    expected to change and the index is not.
 //!
-//! Loops and shells are absent because they carry no name at all — see
-//! [`entity`](super::entity)'s third shape decision. If `Shell::open` ever makes
-//! a shell nameable, this module gains a fifth map and [`EntityRef`] already has
-//! the variant.
+//! Loops are absent because they carry no name at all — see
+//! [`entity`](super::entity)'s third shape decision. Shells were absent for
+//! the same reason until `Shell::open` made an **open** shell nameable
+//! (`TOOL-421`): this module gained the fifth map that sentence reserved, and
+//! [`EntityRef`] already had the variant. Only *named* shells are indexed —
+//! the anonymous closed shells under every solid stay out, so a document of
+//! ordinary solids indexes exactly what it did before.
+//!
+//! **`Body` names two arenas since that change**, and [`NameIndex::resolve`]
+//! keeps decision 2 honest across the pair: a solid body and a sheet body are
+//! both `NameRole::Body`, so the role alone no longer picks one arena. The
+//! lookup answers when exactly one of the two arenas carries the name and
+//! declines when both do — the same refusal-over-guessing rule decision 3
+//! applies within an arena, applied across two. The typed lookups
+//! ([`NameIndex::solid`], [`NameIndex::shell`]) still answer each side
+//! honestly.
 
-use super::entity::{Edge, Face, Solid, Vertex};
-use super::handle::{EdgeId, FaceId, SolidId, TopoHandle, VertexId};
+use super::entity::{Edge, Face, Shell, Solid, Vertex};
+use super::handle::{EdgeId, FaceId, ShellId, SolidId, TopoHandle, VertexId};
 use super::id::{NameRole, PersistentName};
 use super::store::Arena;
 use super::topology::Topology;
@@ -76,6 +88,9 @@ pub struct Collision {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameIndex {
     solids: BTreeMap<PersistentName, Entries<SolidId>>,
+    /// The fifth map (`TOOL-421`): open shell roots, by the body name each
+    /// carries. Closed shells are anonymous and absent.
+    shells: BTreeMap<PersistentName, Entries<ShellId>>,
     faces: BTreeMap<PersistentName, Entries<FaceId>>,
     edges: BTreeMap<PersistentName, Entries<EdgeId>>,
     vertices: BTreeMap<PersistentName, Entries<VertexId>>,
@@ -92,6 +107,7 @@ impl NameIndex {
     pub fn build(topo: &Topology) -> Self {
         Self {
             solids: index_by_name(topo.solids(), Solid::name),
+            shells: index_by_optional_name(topo.shells(), Shell::name),
             faces: index_by_name(topo.faces(), Face::name),
             edges: index_by_name(topo.edges(), Edge::name),
             vertices: index_by_name(topo.vertices(), Vertex::name),
@@ -113,7 +129,22 @@ impl NameIndex {
         // `validate::check_edge_name` states: D27's named extension is a field
         // addition, and `{ .. }` is what keeps it free at this site.
         match name.role() {
-            NameRole::Body => self.solid(name).map(EntityRef::Solid),
+            // `Body` is the one role naming two arenas — a solid body or a
+            // sheet body (an open shell root, `TOOL-421`). Presence decides,
+            // not uniqueness: a name present in both arenas is declined even
+            // when one side is itself aliased, because answering with the
+            // resolvable side would be choosing between kinds — the guess
+            // this module exists to refuse (module doc, decision 3, applied
+            // across arenas).
+            NameRole::Body => {
+                let in_solids = !self.solids_named(name).is_empty();
+                let in_shells = !self.shells_named(name).is_empty();
+                match (in_solids, in_shells) {
+                    (true, false) => self.solid(name).map(EntityRef::Solid),
+                    (false, true) => self.shell(name).map(EntityRef::Shell),
+                    _ => None,
+                }
+            }
             NameRole::Face(_) => self.face(name).map(EntityRef::Face),
             NameRole::Edge { .. } => self.edge(name).map(EntityRef::Edge),
             NameRole::Vertex { .. } => self.vertex(name).map(EntityRef::Vertex),
@@ -123,6 +154,12 @@ impl NameIndex {
     /// The one solid carrying `name`, if exactly one does.
     pub fn solid(&self, name: PersistentName) -> Option<SolidId> {
         self.solids.get(&name)?.one()
+    }
+
+    /// The one **named** shell carrying `name`, if exactly one does — a sheet
+    /// body root; closed shells are anonymous and never found here.
+    pub fn shell(&self, name: PersistentName) -> Option<ShellId> {
+        self.shells.get(&name)?.one()
     }
 
     /// The one face carrying `name`, if exactly one does.
@@ -149,6 +186,11 @@ impl NameIndex {
         self.solids.get(&name).map_or(&[], Entries::all)
     }
 
+    /// Every **named** shell carrying `name`, in arena order.
+    pub fn shells_named(&self, name: PersistentName) -> &[ShellId] {
+        self.shells.get(&name).map_or(&[], Entries::all)
+    }
+
     /// Every face carrying `name`, in arena order.
     pub fn faces_named(&self, name: PersistentName) -> &[FaceId] {
         self.faces.get(&name).map_or(&[], Entries::all)
@@ -164,7 +206,8 @@ impl NameIndex {
         self.vertices.get(&name).map_or(&[], Entries::all)
     }
 
-    /// Every aliased name, solids first, then faces, edges and vertices.
+    /// Every aliased name, in downward entity order: solids first, then named
+    /// shells, faces, edges and vertices.
     ///
     /// Empty for a topology whose names are what they claim to be, which is what
     /// makes this the honest report rather than a debugging aid: a non-empty
@@ -176,6 +219,7 @@ impl NameIndex {
     pub fn collisions(&self) -> Vec<Collision> {
         let mut out = Vec::new();
         collect_collisions(&self.solids, EntityRef::Solid, &mut out);
+        collect_collisions(&self.shells, EntityRef::Shell, &mut out);
         collect_collisions(&self.faces, EntityRef::Face, &mut out);
         collect_collisions(&self.edges, EntityRef::Edge, &mut out);
         collect_collisions(&self.vertices, EntityRef::Vertex, &mut out);
@@ -189,6 +233,7 @@ impl NameIndex {
     /// injective, which is the property every consumer depends on.
     pub fn len(&self) -> usize {
         resolvable(&self.solids)
+            + resolvable(&self.shells)
             + resolvable(&self.faces)
             + resolvable(&self.edges)
             + resolvable(&self.vertices)
@@ -248,9 +293,23 @@ fn index_by_name<I: TopoHandle, T>(
     arena: &Arena<I, T>,
     name_of: impl Fn(&T) -> PersistentName,
 ) -> BTreeMap<PersistentName, Entries<I>> {
+    index_by_optional_name(arena, |value| Some(name_of(value)))
+}
+
+/// [`index_by_name`] for an arena whose records are only *sometimes* named —
+/// shells, where an open root carries a body name and a closed shell carries
+/// none. An anonymous record is simply not indexed, which is the honest
+/// reading: there is no name to resolve it by.
+fn index_by_optional_name<I: TopoHandle, T>(
+    arena: &Arena<I, T>,
+    name_of: impl Fn(&T) -> Option<PersistentName>,
+) -> BTreeMap<PersistentName, Entries<I>> {
     let mut out = BTreeMap::new();
     for (id, value) in arena.iter() {
-        match out.entry(name_of(value)) {
+        let Some(name) = name_of(value) else {
+            continue;
+        };
+        match out.entry(name) {
             MapEntry::Vacant(slot) => {
                 slot.insert(Entries::One(id));
             }
@@ -614,5 +673,119 @@ mod tests {
         let (topo, _) = holed_prism();
         assert_eq!(NameIndex::build(&topo), NameIndex::build(&topo));
         assert_eq!(NameIndex::build(&Topology::new()), NameIndex::default());
+    }
+
+    /// A face for a sheet-body fixture. Geometry is irrelevant to the index;
+    /// what matters is that no two entities of one kind share a name, so each
+    /// takes its own feature from `base` up (four consumed).
+    fn bare_face(topo: &mut Topology, base: u32) -> crate::kernel::topo::FaceId {
+        use crate::kernel::geom::{Line3, Plane};
+        use crate::kernel::tol::Tolerance;
+        use crate::kernel::topo::carrier::{Curve, Surface};
+        use crate::kernel::topo::entity::{EdgeUse, Orientation};
+
+        let a = topo.add_vertex(DVec3::ZERO, body(base));
+        let b = topo.add_vertex(DVec3::X, body(base + 1));
+        let edge = topo
+            .add_edge(
+                a,
+                b,
+                Curve::Line(Line3::new(DVec3::ZERO, DVec3::X)),
+                body(base + 2),
+            )
+            .expect("live vertices");
+        let boundary = topo
+            .add_loop(vec![EdgeUse::new(edge, Orientation::Forward)])
+            .expect("live edge");
+        let plane = Surface::Plane(
+            Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &Tolerance::default())
+                .expect("independent axes"),
+        );
+        topo.add_face(
+            plane,
+            Orientation::Forward,
+            boundary,
+            vec![],
+            body(base + 3),
+        )
+        .expect("live loop")
+    }
+
+    /// **The fifth map** (`TOOL-421`): an open shell root is reachable by its
+    /// body name — through the typed lookup and through `resolve` — while the
+    /// anonymous closed shells under every solid stay unindexed, so a document
+    /// of ordinary solids counts exactly what it did before.
+    #[test]
+    fn a_sheet_body_resolves_by_its_body_name() {
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let sheet_name = body(2);
+        let face = bare_face(&mut topo, 90);
+        let sheet = topo.add_open_shell(vec![face], sheet_name).expect("live");
+
+        let index = NameIndex::build(&topo);
+        assert_eq!(index.shell(sheet_name), Some(sheet));
+        assert_eq!(index.resolve(sheet_name), Some(EntityRef::Shell(sheet)));
+        assert_eq!(index.shells_named(sheet_name), &[sheet]);
+        assert!(index.collisions().is_empty());
+        // The box's 27, plus the sheet's shell and the four entities minted
+        // under it — every one resolvable, so the count says the fifth map
+        // adds entries without disturbing the other four.
+        assert_eq!(index.len(), 27 + 5);
+        assert_eq!(index.solid(body(1)), Some(solid), "the solid is untouched");
+
+        // The closed shell under the solid is anonymous: nothing indexes it.
+        let boundary = topo.solid(solid).expect("live").outer();
+        assert!(index.shells_named(body(1)).is_empty());
+        assert_ne!(index.resolve(body(1)), Some(EntityRef::Shell(boundary)));
+    }
+
+    /// `Body` names two arenas since `TOOL-421`, and `resolve` refuses to
+    /// choose between them: a name present on a solid *and* a shell answers
+    /// `None` — presence, not uniqueness, is the test — while the typed
+    /// lookups answer each side and `collisions` stays per kind (a solid and
+    /// a shell under one name are not a collision, exactly as a body and a
+    /// vertex never were).
+    #[test]
+    fn a_body_name_on_both_kinds_is_refused_not_guessed() {
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let shared = body(1); // the solid's own name, reused for the sheet
+        let face = bare_face(&mut topo, 90);
+        let sheet = topo.add_open_shell(vec![face], shared).expect("live");
+
+        let index = NameIndex::build(&topo);
+        assert_eq!(index.resolve(shared), None, "two kinds carry it");
+        assert_eq!(
+            index.solid(shared),
+            Some(solid),
+            "typed lookups still answer"
+        );
+        assert_eq!(index.shell(shared), Some(sheet));
+        assert!(
+            index.collisions().is_empty(),
+            "cross-kind sharing is not a collision"
+        );
+    }
+
+    /// Two sheets under one name are the ordinary within-kind collision: the
+    /// lookup declines, the report names both shells, and the entities stay
+    /// reachable through `shells_named`.
+    #[test]
+    fn two_sheets_under_one_name_collide_like_any_kind() {
+        let mut topo = Topology::new();
+        let name = body(3);
+        let face = bare_face(&mut topo, 90);
+        let first = topo.add_open_shell(vec![face], name).expect("live");
+        let second = topo.add_open_shell(vec![face], name).expect("live");
+
+        let index = NameIndex::build(&topo);
+        assert_eq!(index.shell(name), None);
+        assert_eq!(index.resolve(name), None);
+        assert_eq!(index.shells_named(name), &[first, second]);
+        let collisions = index.collisions();
+        assert!(
+            collisions.iter().any(|c| c.name == name
+                && c.entities == vec![EntityRef::Shell(first), EntityRef::Shell(second)]),
+            "the aliased shells are reported: {collisions:?}"
+        );
     }
 }

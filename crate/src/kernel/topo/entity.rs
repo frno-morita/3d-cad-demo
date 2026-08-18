@@ -26,11 +26,16 @@
 //! 2. **Orientation is an [`Orientation`], not a `bool`** (**D12**): a bare flag
 //!    whose meaning depends on the field name is exactly what invariant 8 warns
 //!    against, and `Face` and `EdgeUse` both carry one.
-//! 3. **Loops and Shells carry no [`PersistentName`], and everything else
-//!    does.** That is not an omission — `0.3`'s `NameRole` is
-//!    `Body | Face | Edge | Vertex`, so a loop is simply not a nameable thing in
-//!    the scheme. Giving one a name would mean inventing a role, which
-//!    invalidates nothing today but would have to mean something forever.
+//! 3. **Loops carry no [`PersistentName`], and everything else does.** That is
+//!    not an omission — `0.3`'s `NameRole` is `Body | Face | Edge | Vertex`, so
+//!    a loop is simply not a nameable thing in the scheme. Giving one a name
+//!    would mean inventing a role, which invalidates nothing today but would
+//!    have to mean something forever. A *shell* was on this list until
+//!    `TOOL-421`: an **open** shell is a root — a sheet body, the whole thing a
+//!    feature produced — so [`Shell::open`] carries the body's name under the
+//!    existing `Body` role, no new role invented. A closed shell stays
+//!    anonymous: it is interior structure of a [`Solid`], and the solid carries
+//!    the body name.
 
 use super::carrier::{Curve, PCurve, Surface};
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, VertexId};
@@ -338,25 +343,70 @@ impl Face {
 /// is. Adjacency runs through shared **edges** — two components welded at a
 /// single vertex are a different fault, and a different check.
 ///
-/// Phase 0 only builds **closed** shells, since only a solid's boundary is
-/// needed; `validate` requires closure of any shell reached through a
-/// [`Solid`]. Open shells (a wall's surface, an imported patch) are the
-/// extension this leaves room for, and adding `Shell::open` alongside
-/// [`Shell::new`] is additive (**D12**).
+/// A shell is **closed** ([`Shell::new`]) or **open** ([`Shell::open`]), and
+/// says which — carried as data, not derived, because openness is a statement
+/// of intent the geometry cannot make for itself: a closed shell missing a face
+/// is a *defect*, an open shell with the same boundary is a *sheet body*, and
+/// only the constructor knows which one the producer meant. `validate` still
+/// requires closure of any shell reached through a [`Solid`]; the relaxed rules
+/// apply only to an open shell standing as its own root
+/// (`validate_shell_root`). This was the extension the Phase 0 doc here
+/// reserved — "open shells (a wall's surface, an imported patch)" — and
+/// `TOOL-421` built it, additively as promised (**D12**).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shell {
     faces: Vec<FaceId>,
+    /// Whether every edge is claimed to be interior (two uses). `Shell::new`
+    /// says yes, `Shell::open` says no; nothing mutates it after birth.
+    closed: bool,
+    /// The body name of an open shell root; `None` for the anonymous closed
+    /// shells a [`Solid`] owns. See the module doc's third shape decision.
+    name: Option<PersistentName>,
 }
 
 impl Shell {
-    /// A shell bounded by `faces`.
+    /// A **closed** shell bounded by `faces` — a solid's boundary, exactly as
+    /// every Phase 0 producer builds it. Anonymous: the [`Solid`] above it
+    /// carries the body name.
     pub const fn new(faces: Vec<FaceId>) -> Self {
-        Self { faces }
+        Self {
+            faces,
+            closed: true,
+            name: None,
+        }
+    }
+
+    /// An **open** shell bounded by `faces` — a sheet body standing as its own
+    /// root, carrying its body `name` the way a [`Solid`] carries its own.
+    ///
+    /// Open means the closure rule is *waived*, not violated: boundary edges
+    /// with a single face use are what the type states, and
+    /// `validate_shell_root` holds everything else — orientation consistency
+    /// and the ≤2-manifold edge rule included.
+    pub const fn open(faces: Vec<FaceId>, name: PersistentName) -> Self {
+        Self {
+            faces,
+            closed: false,
+            name: Some(name),
+        }
     }
 
     /// The faces, in the order given.
     pub fn faces(&self) -> &[FaceId] {
         &self.faces
+    }
+
+    /// Whether this shell states that it does **not** close — a sheet body,
+    /// validated under `validate_shell_root`'s relaxed rules when it stands as
+    /// a root.
+    pub const fn is_open(&self) -> bool {
+        !self.closed
+    }
+
+    /// The body name of an open shell root, or `None` for the anonymous closed
+    /// shells a [`Solid`] owns.
+    pub const fn name(&self) -> Option<PersistentName> {
+        self.name
     }
 
     /// Number of faces.
@@ -567,6 +617,8 @@ mod tests {
         assert_eq!(shell.len(), 2);
         assert_eq!(shell.faces(), faces.as_slice());
         assert!(Shell::new(vec![]).is_empty());
+        assert!(!shell.is_open(), "Shell::new states closure");
+        assert_eq!(shell.name(), None, "a closed shell is anonymous");
 
         let body = name(NameRole::Body);
         let solid = Solid::new(shells[0], vec![shells[1]], body);
@@ -578,5 +630,30 @@ mod tests {
         let vertex = Vertex::new(DVec3::new(1.0, 2.0, 3.0), body);
         assert_eq!(vertex.point(), DVec3::new(1.0, 2.0, 3.0));
         assert_eq!(vertex.name(), body);
+    }
+
+    /// `Shell::open` is the statement, carried as data: the same face list as a
+    /// closed shell, distinguishable by construction and named like the body it
+    /// is. `PartialEq` must see all three fields — a closed and an open shell
+    /// over one face list are different values, or the persistence round trip
+    /// could not detect losing the flag.
+    #[test]
+    fn an_open_shell_states_its_openness_and_carries_its_body_name() {
+        let faces: Vec<FaceId> = ids(2);
+        let body = name(NameRole::Body);
+
+        let sheet = Shell::open(faces.clone(), body);
+        assert!(sheet.is_open());
+        assert_eq!(sheet.name(), Some(body));
+        assert_eq!(sheet.faces(), faces.as_slice());
+        assert_eq!(sheet.len(), 2);
+        assert!(!sheet.is_empty());
+        assert!(Shell::open(vec![], body).is_empty());
+
+        let boundary = Shell::new(faces);
+        assert_ne!(
+            boundary, sheet,
+            "openness is content, not presentation: the two must not compare equal"
+        );
     }
 }
