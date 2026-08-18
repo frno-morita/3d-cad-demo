@@ -2594,8 +2594,8 @@ impl App {
                     None => String::new(),
                 };
                 return Err(format!(
-                    "this import would retain ~{} — grid, display and pick meshes, \
-                     bounds cache and undo records — past the {} ceiling the WASM tab \
+                    "this import would retain ~{} — the grid, its display meshes \
+                     and undo records — past the {} ceiling the WASM tab \
                      holds (~4 GB; the measured 8192² tile is 5.7 GB at display \
                      stride 8 and ~16 GB at full resolution){advice}",
                     format_bytes(estimate.retained_bytes),

@@ -1,4 +1,4 @@
-### TOOL-358 -- ImportTerrain refusal sentence: drop 'pick meshes, bounds cache' from the retained-set wording (place_import_terrain, crate-wasm/src/wasm_api/commands.rs:2610) -- TOOL-226 deleted the pick structures; the refusal lies about what the retained set holds (IDEA-280)
+### TOOL-358 -- ImportTerrain refusal sentence: drop 'pick meshes, bounds cache' from the retained-set wording (place_import_terrain, crate-wasm/src/wasm_api/commands.rs:2610) -- TOOL-226 deleted the pick structures; the refusal lies about what the retained set holds (IDEA-280) … done 2026-08-18
 
 Filed by aurora.20260816-183751-a33 on 2026-08-16 via `task.sh file` (TOOL-98),
 promoting IDEA-280 in the 2026-08-16 ideas pass.
