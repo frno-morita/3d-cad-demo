@@ -2037,10 +2037,11 @@ Board order, and why it is this order:
   `PLAN.d/TOOL-436.md`), so the AO constants stand for `TOOL-412`.
   `TOOL-412` landed 2026-08-18: a depth-only pass draws the culled walk
   from the sun's fitted orthographic frame (pure f64 fit in
-  `uniforms.rs#light_view_projection`, host-tested) into a fixed 2048² map;
-  `mesh.wgsl` receives with 3x3 PCF over a comparison sampler, slope-scaled
-  texel bias, shadowing the direct sun only. Its own visual acceptance
-  (acne/peter-pan at the default sun) is a browser look, not a gate number.
+  `crate/src/uniforms.rs#fn light_view_projection`, host-tested) into a
+  fixed 2048² map; `mesh.wgsl` receives with 3x3 PCF over a comparison
+  sampler, slope-scaled texel bias, shadowing the direct sun only. Its own
+  visual acceptance (acne/peter-pan at the default sun) is a browser look,
+  not a gate number.
 - **`TOOL-430` high-res snapshot** — offscreen re-render through the full
   pass chain at print resolution, PNG out. Deliberately after `TOOL-415` so
   the first picture already carries AO, shadows and the solar sun.
