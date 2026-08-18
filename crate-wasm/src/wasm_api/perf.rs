@@ -18,6 +18,7 @@
 //! | frame time | the rAF closure in [`super::app`], timestamped by `Performance.now` | [`PerfProbe::frame_ms`], EMA + worst |
 //! | draw calls, uniform/overlay upload bytes | [`Renderer::render`](crate::renderer::Renderer::render)'s own per-frame fields | [`PerfProbe::frame_draw_calls`], [`PerfProbe::frame_upload_bytes`] |
 //! | mesh upload bytes/time | [`App::sync_scene`](super::draw::App::sync_scene), around the one line that uploads | [`PerfProbe::mesh_upload_*`], cumulative since the last reset |
+//! | wasm heap | [`CountingAllocator`] (every alloc/free in the module) and `memory_size` | `wasmHeapBytes` (linear-memory footprint), `wasmHeapLiveBytes` / `wasmHeapPeakBytes` (live bytes now / worst since reset) |
 //!
 //! Nothing here crosses the JS/WASM boundary per frame (invariant 6): the
 //! counters live in the `App`, the rAF loop updates them, and the chrome reads
@@ -35,10 +36,98 @@
 //! (D12: a browser-side baseline `--check` and D46's deferred headless smoke
 //! test both ride these counters).
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use wasm_bindgen::prelude::*;
 use wgpu::util::DeviceExt;
 
 use super::app::Aurora;
+
+/// Live heap bytes right now, maintained by [`CountingAllocator`].
+///
+/// `u64`, not `usize`: wasm32's `usize` tops out one byte short of the 4 GiB
+/// linear-memory wall this counter exists to watch (`TOOL-500` — the 10k-box
+/// build died *at* that wall), and the arithmetic here must not be the next
+/// thing that overflows beside it.
+static HEAP_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Worst [`HEAP_LIVE`] since the last [`Aurora::perf_reset`].
+static HEAP_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// The module's global allocator: dlmalloc (what `System` is on
+/// `wasm32-unknown-unknown`) behind two atomic counters.
+///
+/// **Why an allocator wrapper and not a `memory_size` sample per frame**
+/// (`TOOL-500`): wasm linear memory only ever grows, so the page count is the
+/// session's high-water and nothing else — it cannot fall when the model
+/// shrinks, and a peak that happens *inside* one long JS task (the `/perf`
+/// build probe holds the main thread for minutes; the 10k-box death happens
+/// mid-task) is invisible to any frame-tick sample. The two counters here are
+/// maintained by the allocation calls themselves, so `wasmHeapLiveBytes` is
+/// exact at any read and `wasmHeapPeakBytes` catches a mid-task spike no
+/// frame ever saw. Cost: two relaxed atomic ops per alloc/free on a
+/// single-threaded target — noise beside dlmalloc's own bookkeeping.
+///
+/// The unconditional `#[global_allocator]` is safe *here* because this whole
+/// module tree is `#[cfg(target_arch = "wasm32")]` (invariant 1's converse,
+/// D40): no host build ever compiles it, so the host test binaries keep their
+/// own allocator.
+struct CountingAllocator;
+
+/// Record `size` bytes appearing, and ratchet the peak.
+fn note_alloc(size: usize) {
+    let now = HEAP_LIVE.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+    HEAP_PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+// SAFETY: defers every allocation to `System` unchanged; the counters carry
+// no allocation of their own, so there is no reentrancy.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = System.alloc(layout);
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        System.dealloc(p, layout);
+        HEAP_LIVE.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = System.alloc_zeroed(layout);
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let q = System.realloc(p, layout, new_size);
+        if !q.is_null() {
+            if new_size >= layout.size() {
+                note_alloc(new_size - layout.size());
+            } else {
+                HEAP_LIVE.fetch_sub((layout.size() - new_size) as u64, Ordering::Relaxed);
+            }
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// The wasm linear memory's byte size: `memory_size` pages × 64 KiB.
+///
+/// Monotone by construction (wasm memory never shrinks), so this single
+/// number is both "footprint now" and "the session's high-water footprint" —
+/// the same number the OS charges the tab for, which is what dies at the
+/// 4 GiB wasm32 wall. In `u64` for the same one-byte-short reason as
+/// [`HEAP_LIVE`].
+fn linear_memory_bytes() -> u64 {
+    (core::arch::wasm32::memory_size(0) as u64) * 65536
+}
 
 /// The counters one probe session accumulates, owned by `App` and reset by
 /// [`Aurora::perf_reset`].
@@ -174,6 +263,17 @@ export interface PerfSnapshot {
     readonly meshQueuePending: number;
     /** Charged bytes the drain has spent since the last `perfReset()`. */
     readonly meshQueueBytes: number;
+    /**
+     * The wasm linear memory's size in bytes (`TOOL-500`). Monotone: wasm
+     * memory never shrinks, so this is simultaneously the footprint now and
+     * the session's high-water — the number that hits the 4 GiB wasm32 wall.
+     * `perfReset()` cannot lower it.
+     */
+    readonly wasmHeapBytes: number;
+    /** Live heap bytes allocated right now (allocator-exact, falls on free). */
+    readonly wasmHeapLiveBytes: number;
+    /** Worst `wasmHeapLiveBytes` since the last `perfReset()`. */
+    readonly wasmHeapPeakBytes: number;
 }
 "#;
 
@@ -211,10 +311,17 @@ export interface UploadProbeResult {
 impl Aurora {
     /// Zero the perf counters. The `/perf` page resets before a measurement
     /// run so the numbers describe the run, not the session so far.
+    ///
+    /// The heap counters follow the same rule as far as physics allows:
+    /// `wasmHeapPeakBytes` restarts from the current live level, so a probe's
+    /// peak is its own; `wasmHeapBytes` (linear memory) and
+    /// `wasmHeapLiveBytes` (what is actually held) are levels, not tallies,
+    /// and a reset that zeroed them would be a lie.
     #[wasm_bindgen(js_name = perfReset)]
     pub fn perf_reset(&self) {
         let mut app = self.inner.borrow_mut();
         app.perf = super::perf::PerfProbe::new();
+        HEAP_PEAK.store(HEAP_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// One snapshot of the counters, as a plain object the page prints.
@@ -289,6 +396,21 @@ impl Aurora {
             &obj,
             "meshQueueBytes",
             &JsValue::from_f64(perf.mesh_queue_bytes as f64),
+        );
+        super::set_value(
+            &obj,
+            "wasmHeapBytes",
+            &JsValue::from_f64(linear_memory_bytes() as f64),
+        );
+        super::set_value(
+            &obj,
+            "wasmHeapLiveBytes",
+            &JsValue::from_f64(HEAP_LIVE.load(Ordering::Relaxed) as f64),
+        );
+        super::set_value(
+            &obj,
+            "wasmHeapPeakBytes",
+            &JsValue::from_f64(HEAP_PEAK.load(Ordering::Relaxed) as f64),
         );
         obj.into()
     }

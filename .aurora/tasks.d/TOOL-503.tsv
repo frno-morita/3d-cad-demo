@@ -1,0 +1,1 @@
+TOOL-503	TOOL-326	crate/src/command/history.rs,crate/src/kernel/budget.rs	Bound the undo ring by full snapshot bytes: 65 Document+Topology clones are 97.6% of wasm heap, the 4 GiB death at 8554 boxes (TOOL-500); snapshot_bytes() + PlatformBudget gate via TOOL-326, oldest-first eviction, typed notice
