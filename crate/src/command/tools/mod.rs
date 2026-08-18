@@ -76,6 +76,7 @@ pub mod mint;
 pub mod offset;
 pub mod opening;
 pub mod polyline;
+pub mod properties;
 pub mod rectangle;
 pub mod runner;
 pub mod transform;
@@ -95,6 +96,7 @@ pub use mint::{ElementOptions, FeatureSeq};
 pub use offset::Offset;
 pub use opening::{Door, OpeningKind, OpeningTool, Window};
 pub use polyline::Polyline;
+pub use properties::SetPropertyTool;
 pub use rectangle::Rectangle;
 pub use runner::{
     apply_alias_plan_and_reservations, BuildRefusal, Outcome, ToolContext, ToolRunner,

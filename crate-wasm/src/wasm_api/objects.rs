@@ -98,7 +98,7 @@ use aurora::kernel::topo::validate_solid;
 use aurora::kernel::topo::{Heightfield, SolidId, Topology};
 use aurora::model::{
     CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, Level, LevelId,
-    MapConversion, ProjectedCrs, Recipe, VerticalDatum,
+    MapConversion, ProjectedCrs, PropertyValue, Recipe, VerticalDatum,
 };
 use aurora::persist::{
     import_dem_tiled, import_dem_with_prj, DemGrid, DemImportError, DemQuery, NodataFill,
@@ -355,6 +355,62 @@ export interface RecipeSummary {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`PropertySetSummary`] (TOOL-455).
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
+/// [`OBJECT_SUMMARY_TS`]'s rule applied one field at a time: **the model's own
+/// words and magnitudes cross; the form is the chrome's.** A property set is
+/// the model's record — `Pset_WallCommon` and friends — so the set name and
+/// each property's key cross unchanged, and a typed value crosses as its kind
+/// plus its magnitude in the model's own storage (metres for a length), never
+/// a pre-formatted string the panel would have to parse back.
+///
+/// A value is a **discriminated union** (`kind` is the tag), which is the
+/// honest shape of `PropertyValue`: a `Text("3")` and a `Length(3)` are
+/// different facts the model keeps distinct, and flattening them to one
+/// string would be the coercion `property.rs` exists to refuse. The panel
+/// switches on `kind` to render the right field — a checkbox for `boolean`,
+/// a number for `length` — exactly as it switches on `RecipeSummary.op`.
+#[wasm_bindgen(typescript_custom_section)]
+const PROPERTY_SET_SUMMARY_TS: &str = r#"
+/**
+ * One property set attached to an element, as the object panel's pset editor
+ * reads and edits it: the set's name and its properties, in the set's own
+ * key order.
+ *
+ * `null` from `psetsOf` is an answer, not an omission: the handle names no
+ * live element (stale, or one an undo retired), which the panel renders as
+ * no form rather than as an error. Numbers and words cross; the sentence is
+ * the chrome's.
+ */
+export interface PropertySetSummary {
+    /** The set's name — conventionally an IFC pset name such as `Pset_WallCommon`. */
+    readonly name: string;
+    /** The set's properties, in key order (the model's `BTreeMap` order, so two refreshes of equal content order identically). */
+    readonly properties: readonly PropertyEntry[];
+}
+
+/**
+ * One property in a set: its key and its typed value. `kind` discriminates
+ * the union — exactly one of the value fields is present for a given `kind`,
+ * matching the `PropertyValue` variant the model holds.
+ */
+export interface PropertyEntry {
+    /** The property's key — what `Key=` names in `SetProperty`. */
+    readonly key: string;
+    /** The value's kind: the `PropertyValue` variant's own word. */
+    readonly kind: "text" | "boolean" | "length" | "number" | "area" | "volume" | "count";
+    /** The text, present exactly when `kind` is `"text"`. */
+    readonly text?: string;
+    /** The flag, present exactly when `kind` is `"boolean"`. */
+    readonly boolean?: boolean;
+    /** The magnitude in metres (or m²/m³), present exactly when `kind` is a quantity. */
+    readonly magnitude?: number;
+    /** The count, present exactly when `kind` is `"count"`. */
+    readonly count?: number;
+}
+"#;
+
 /// The TypeScript the chrome sees for [`TerrainSummary`] (`F9d`).
 ///
 /// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
@@ -539,6 +595,14 @@ extern "C" {
     /// class would owe a `free()` per row per refresh.
     #[wasm_bindgen(typescript_type = "QuantityRow")]
     pub type QuantityRow;
+
+    /// One property set on an element (TOOL-455): `{name, properties}`.
+    ///
+    /// A plain object for [`ImportSummary`]'s reason: the panel re-reads the
+    /// sets after every model change and drops them, so a class would owe a
+    /// `free()` per set per refresh.
+    #[wasm_bindgen(typescript_type = "PropertySetSummary")]
+    pub type PropertySetSummary;
 }
 
 impl TerrainSummary {
@@ -722,6 +786,69 @@ impl RecipeSummary {
             &js_sys::Float64Array::from(&recipe.sweep().to_array()[..]),
         );
         set_value(&summary, "profile", &JsValue::from_str("curve"));
+        summary.unchecked_into()
+    }
+}
+
+impl PropertySetSummary {
+    /// Build one summary from the set the element carries (TOOL-455).
+    ///
+    /// A helper rather than a `From`, for `ObjectSummary::new`'s reason: the
+    /// summary composes values that have no reason to be a tuple anywhere else
+    /// in the crate. The words and magnitudes are the model's own — the set
+    /// name, each key, and each value's kind plus magnitude in metres — so a
+    /// second value variant is a new `kind` here and a field in the chrome,
+    /// not a redesign. The display unit rides along only to compute nothing
+    /// here: magnitudes cross in metres (D8), and the panel converts at render
+    /// exactly as `ObjectEntry.detail` does, so the unit argument is the
+    /// boundary's acknowledgement that conversion is the chrome's, not a thing
+    /// this side does. It is named and unused to keep the call honest about
+    /// that split.
+    fn new(set: &aurora::model::PropertySet, unit: aurora::model::Unit) -> Self {
+        let _ = unit;
+        let summary = js_sys::Object::new();
+        set_value(&summary, "name", &JsValue::from_str(set.name()));
+        let properties = js_sys::Array::new();
+        for (key, value) in set.iter() {
+            let entry = js_sys::Object::new();
+            set_value(&entry, "key", &JsValue::from_str(key));
+            // The kind tag and its one value field, written for every variant
+            // so a new `PropertyValue` variant is a compile error here until
+            // it is named — the pin that stops a new variant crossing as an
+            // unlabelled `"text"`.
+            match value {
+                PropertyValue::Text(text) => {
+                    set_value(&entry, "kind", &JsValue::from_str("text"));
+                    set_value(&entry, "text", &JsValue::from_str(text));
+                }
+                PropertyValue::Boolean(flag) => {
+                    set_value(&entry, "kind", &JsValue::from_str("boolean"));
+                    set_value(&entry, "boolean", &JsValue::from_bool(*flag));
+                }
+                PropertyValue::Length(metres) => {
+                    set_value(&entry, "kind", &JsValue::from_str("length"));
+                    set_value(&entry, "magnitude", &JsValue::from_f64(*metres));
+                }
+                PropertyValue::Number(value) => {
+                    set_value(&entry, "kind", &JsValue::from_str("number"));
+                    set_value(&entry, "magnitude", &JsValue::from_f64(*value));
+                }
+                PropertyValue::Area(square_metres) => {
+                    set_value(&entry, "kind", &JsValue::from_str("area"));
+                    set_value(&entry, "magnitude", &JsValue::from_f64(*square_metres));
+                }
+                PropertyValue::Volume(cubic_metres) => {
+                    set_value(&entry, "kind", &JsValue::from_str("volume"));
+                    set_value(&entry, "magnitude", &JsValue::from_f64(*cubic_metres));
+                }
+                PropertyValue::Count(count) => {
+                    set_value(&entry, "kind", &JsValue::from_str("count"));
+                    set_value(&entry, "count", &JsValue::from_f64(*count as f64));
+                }
+            }
+            properties.push(entry.as_ref());
+        }
+        set_value(&summary, "properties", &properties);
         summary.unchecked_into()
     }
 }
@@ -1674,6 +1801,94 @@ impl App {
         }
     }
 
+    /// The property sets one `{index, generation}` pair names, or `None` when
+    /// the pair names no live entry — the answer the ObjectPanel's pset editor
+    /// is built from (TOOL-455).
+    ///
+    /// A pull, like every read here (D1): the panel asks after doing something
+    /// that could have changed the model, and re-reads rather than caching, so
+    /// a stale handle is the same `None` as a malformed one rather than a panic
+    /// across the boundary. The sets cross as data — name, key, typed value —
+    /// with the magnitudes in the model's own storage (metres), and the
+    /// document's display unit beside them so the panel formats a length at
+    /// render exactly as `ObjectEntry.detail` does.
+    pub(super) fn psets_by_handle(
+        &self,
+        index: u32,
+        generation: u32,
+    ) -> Option<Vec<PropertySetSummary>> {
+        let element = self.element_by_handle(index, generation)?;
+        let element = self.state.document.element(element)?;
+        let unit = self.state.document.display_unit();
+        Some(
+            element
+                .property_sets()
+                .iter()
+                .map(|set| PropertySetSummary::new(set, unit))
+                .collect(),
+        )
+    }
+
+    /// Set one typed property on the element a panel row names — the reserved
+    /// sibling call `set_object_name`'s D12 note leaves room for (TOOL-455).
+    ///
+    /// **The write half of the pset editor**, in `set_object_name`'s exact
+    /// shape: address the element by its object handle, set one document fact,
+    /// take one undo record *after* the change, gated on the value actually
+    /// changing so a re-affirmation costs no Ctrl+Z. The set is created if the
+    /// element has none by that name — IFC allows several, and
+    /// `Element::property_set_mut` resolves the first. The value arrives
+    /// already a [`PropertyValue`]: the boundary constructs the variant the
+    /// `kind` names, so the typed-ness `property.rs` guarantees is never a
+    /// string parsed here. A `length` magnitude is in **metres**, converted
+    /// chrome-side from the display unit — the model stores metres (D8) and
+    /// the conversion is the panel's, as it is for every typed length.
+    ///
+    /// The answer is whether the document changed, with `set_object_name`'s
+    /// contract: `true` means an undo record was taken and the chrome should
+    /// re-read what a model edit alters. A malformed handle, one naming no
+    /// live element, or a value identical to the one held is `false` —
+    /// ordinary, for `set_object_name`'s reason: the row the chrome holds can
+    /// be one an undo retired since it was drawn.
+    pub(super) fn set_element_property(
+        &mut self,
+        index: u32,
+        generation: u32,
+        set: &str,
+        key: &str,
+        value: PropertyValue,
+    ) -> bool {
+        let Some(element) = self.element_by_handle(index, generation) else {
+            log::warn!("aurora: setObjectProperty names no live object; nothing set");
+            return false;
+        };
+        let changed = self
+            .state
+            .document
+            .element_mut(element)
+            .is_some_and(|element| {
+                if element.property_set(set).is_none() {
+                    element.add_property_set(aurora::model::PropertySet::new(set));
+                }
+                element
+                    .property_set_mut(set)
+                    .expect("just ensured")
+                    .set(key, value.clone())
+                    != Some(value)
+            });
+        if changed {
+            // After the change, which is `History::push`'s contract, and the
+            // primitive rather than a tool because this edit comes from a
+            // panel (`setObjectName`'s pattern, `Delete`'s and `Units`'
+            // precedent). No adoption scan and no re-tessellation: a property
+            // is not a display channel, exactly as `setObjectName` states —
+            // every reader (the IFC/glTF exports, this panel) goes to the
+            // element, so there is nothing on screen to re-derive.
+            self.history.push(&self.state);
+        }
+        changed
+    }
+
     /// Run one terrain import to completion: the pipeline, one undo record,
     /// the adoption scan, and the record the chrome shows.
     ///
@@ -2289,6 +2504,86 @@ impl Aurora {
         let mut app = self.inner.borrow_mut();
         app.refuse_while_running().map_err(super::js_error)?;
         Ok(app.set_recipe_sweep_z(index, generation, z))
+    }
+
+    /// The property sets one panel row's element carries, or `null` when the
+    /// handle names no live element — the answer the ObjectPanel's pset editor
+    /// is built from (TOOL-455).
+    ///
+    /// **A pull, like every read here (D1).** The panel asks after doing
+    /// something that could have changed the model — a selection, an edit, an
+    /// undo — and re-reads rather than caching, so `null` (a stale handle) and
+    /// an empty list (no sets yet) are equally answers, never a panic across
+    /// the boundary. The sets cross as data — name, key, and each value's kind
+    /// plus magnitude in metres — never a pre-formatted string, so the panel
+    /// renders the right field for the kind and converts a length at render
+    /// against the display unit, exactly as `ObjectEntry.detail` does.
+    #[wasm_bindgen(js_name = psetsOf)]
+    pub fn psets_of(&self, id: ObjectHandle) -> Option<Vec<PropertySetSummary>> {
+        let (index, generation) = handle_parts(&id)?;
+        self.inner.borrow().psets_by_handle(index, generation)
+    }
+
+    /// Set one typed property on the element a panel row names, taking exactly
+    /// one undo record (TOOL-455) — the reserved sibling call
+    /// [`Aurora::set_object_name`]'s D12 note leaves room for.
+    ///
+    /// **The write the pset editor makes.** `kind` names the
+    /// [`PropertyValue`] variant — `"text"`, `"boolean"` or `"length"` today —
+    /// and `value` is its payload: the text, `"true"`/`"false"`, or the length
+    /// **in metres** (the chrome converts from the display unit before
+    /// calling, as it does for every typed length). The boundary constructs
+    /// the variant, so the typed-ness `property.rs` guarantees is never a
+    /// string coerced here — a `"length"` with a non-numeric payload, or a
+    /// `kind` nothing knows, is refused with the reason logged and `false`,
+    /// never a best guess.
+    ///
+    /// `true` means the document changed and the chrome should re-read what a
+    /// model edit alters (the panel's own pull, the dirty flag, the autosave
+    /// clock). `false` — a stale handle, a re-affirmation of the value already
+    /// held, or a malformed payload — writes nothing and records nothing.
+    ///
+    /// Refuses while a command is running, for [`App::refuse_while_running`]'s
+    /// reason: an edit that landed under a half-answered command would take
+    /// its undo record in the middle of the command's own.
+    #[wasm_bindgen(js_name = setObjectProperty)]
+    pub fn set_object_property(
+        &self,
+        id: ObjectHandle,
+        set: &str,
+        key: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<bool, JsValue> {
+        let Some((index, generation)) = handle_parts(&id) else {
+            log::warn!(
+                "aurora: setObjectProperty was passed something that is not an object handle"
+            );
+            return Ok(false);
+        };
+        let parsed = match kind {
+            "text" => Some(PropertyValue::text(value)),
+            "boolean" => match value {
+                "true" => Some(PropertyValue::boolean(true)),
+                "false" => Some(PropertyValue::boolean(false)),
+                _ => None,
+            },
+            // The payload is in metres, converted chrome-side from the display
+            // unit — the model stores metres (D8) and the conversion is the
+            // panel's. `PropertyValue::length` refuses a non-finite, which is
+            // the `None` arm below.
+            "length" => value.parse::<f64>().ok().and_then(PropertyValue::length),
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
+            log::warn!(
+                "aurora: setObjectProperty got kind `{kind}` with payload `{value}`; nothing set"
+            );
+            return Ok(false);
+        };
+        let mut app = self.inner.borrow_mut();
+        app.refuse_while_running().map_err(super::js_error)?;
+        Ok(app.set_element_property(index, generation, set, key, parsed))
     }
 
     /// Import `bytes` as a DEM, minting one `Site` element whose solid is the

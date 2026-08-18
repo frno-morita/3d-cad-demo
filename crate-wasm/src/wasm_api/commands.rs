@@ -92,7 +92,8 @@ use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
     apply_alias_plan_and_reservations, BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool,
     Distance, Door, Drape, Effect, Extend, ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome,
-    Polyline, Rectangle, RotateTool, Selection, ToolContext, ToolRunner, Trim, WallTool, Window,
+    Polyline, Rectangle, RotateTool, Selection, SetPropertyTool, ToolContext, ToolRunner, Trim,
+    WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -763,6 +764,13 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // silent collision the reservation was filed to prevent.
         runner.register::<Trim>(&mut registry),
         runner.register::<Extend>(&mut registry),
+        // `TOOL-455`'s `SetProperty`: the typed property-set edit the model
+        // has had the value types for since `0.6` — one-shot and
+        // options-driven (`Name=`/`Set=`/`Key=` plus one of `Text=`/`Bool=`/
+        // `Length=`), so a real export carries a pset a BEP check can read.
+        // No alias: `SetP` resolves by unique prefix today (`Section` shares
+        // only `Se`), and the D12 argument is `SiteLocation`'s.
+        runner.register::<SetPropertyTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");

@@ -266,8 +266,8 @@ so this list is a map, not a schedule:
 - **Truth** — nothing silent, data you can submit: TOOL-426/TOOL-427
   pinned as trust-killers, TOOL-439 save-path quarantine, TOOL-464
   mutation-revalidation invariant, the data floor (TOOL-453 space
-  quantities, TOOL-455 property pen, TOOL-454 deterministic IFC,
-  TOOL-458 classification).
+  quantities, TOOL-455 property pen — done 2026-08-18, TOOL-454
+  deterministic IFC, TOOL-458 classification).
 - **Reach** — releases, links, openness: TOOL-468, TOOL-470 (server =
   sibling repo), the published format/grammar spec riding TOOL-297.
 - **Language** — the Grasshopper-asymmetric programme: the tape is an ISA,

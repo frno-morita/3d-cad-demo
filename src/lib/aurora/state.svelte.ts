@@ -25,6 +25,7 @@ import type {
   ObjectSummary,
   PointerReadout,
   PromptState,
+  PropertySetSummary,
   QuantityRow,
   RecipeSummary,
   SectionSummary,
@@ -2318,6 +2319,51 @@ export class AuroraState {
    */
   setRecipeParam(id: ObjectHandle, z: number): void {
     if (this.#aurora?.setRecipeParam(id, z)) this.#afterModelChange();
+  }
+
+  /**
+   * The property sets one panel row's element carries, or `null` when the
+   * handle names no live element — the answer the ObjectPanel's pset editor
+   * is built from (TOOL-455).
+   *
+   * A pull, exactly as `recipeOf` is on the core: the panel asks when a row
+   * is selected and after every model change, and `null` (a stale handle) and
+   * a list (possibly empty) are equally answers. The sets cross as data —
+   * name, key, and each value's kind plus magnitude in metres — never a
+   * pre-formatted string, so the panel renders the right field for the kind
+   * and converts a length at render against `displayUnit`, exactly as
+   * `ObjectEntry.detail` does.
+   */
+  psetsOf(id: ObjectHandle): PropertySetSummary[] | null {
+    return this.#aurora?.psetsOf(id) ?? null;
+  }
+
+  /**
+   * Set one typed property on the element a panel row names, taking exactly
+   * one undo record (TOOL-455).
+   *
+   * `kind` names the `PropertyValue` variant — `"text"`, `"boolean"` or
+   * `"length"` — and `value` is its payload as the core expects it: the text,
+   * `"true"`/`"false"`, or the length **in metres** (the panel converts from
+   * `displayUnit` before calling, as it does for every typed length). The
+   * core constructs the variant, so the typed-ness the model guarantees is
+   * never a string coerced on this side.
+   *
+   * A property edit **is** a model edit, so the answer is acted on exactly as
+   * `setObjectName`'s is: `true` means the core took an undo record and
+   * everything a model change can alter is re-read — the panel's own fields,
+   * the dirty flag, the autosave clock. `false` — a stale handle, a
+   * re-affirmation of the value already held, or a malformed payload —
+   * re-reads nothing.
+   */
+  setObjectProperty(
+    id: ObjectHandle,
+    set: string,
+    key: string,
+    kind: "text" | "boolean" | "length",
+    value: string,
+  ): void {
+    if (this.#aurora?.setObjectProperty(id, set, key, kind, value)) this.#afterModelChange();
   }
 
   /**

@@ -4,7 +4,7 @@
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
   import { Separator } from "$lib/components/ui/separator";
-  import type { RecipeSummary } from "../../../pkg/aurora.js";
+  import type { PropertySetSummary, RecipeSummary } from "../../../pkg/aurora.js";
 
   // -------------------------------------------------------------------------
   // This panel reads the document; it does not create geometry (`2.13`)
@@ -166,6 +166,118 @@
 
   function cancelRecipeEdit() {
     recipeKey = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Property sets (TOOL-455)
+  //
+  // The pset editor — the panel half of the row whose typed command is
+  // `SetProperty`. The model has carried typed `PropertySet`s since `0.6` and
+  // the IFC export transcribes them, but until this form nothing in the app
+  // could write one, so a real export carried zero psets and answered no BEP
+  // compliance check.
+  //
+  // The data is a **pull** (`psetsOf`), like every read here: the panel asks
+  // after every model change and re-reads rather than caching, so the sets on
+  // screen can never disagree with the document. What crosses is the model's
+  // own data — set name, property key, and each value's `kind` plus magnitude
+  // in metres — never a pre-formatted string, so this side renders the right
+  // field for the kind and converts a length at render against `displayUnit`,
+  // exactly as `ObjectEntry.detail` does.
+  //
+  // The editor is a **single "add / set a property" form**, not a per-row
+  // inline edit: one set-name field, one key field, one kind selector and one
+  // value field, committed as one `setObjectProperty` (one undo record). That
+  // is the honest shape of the gesture — the same value, set — and it is what
+  // keeps the typed boundary the core enforces (text/bool/length) visible
+  // rather than hidden behind a free-text field that would coerce.
+  // -------------------------------------------------------------------------
+
+  // The psets of the *single* selected row, pulled after every model change.
+  // Editing a pset is a one-element gesture, so the form renders only when
+  // exactly one row is selected — a marquee over six rows is a selection the
+  // form cannot honestly edit, exactly as the recipe form is selected-only.
+  const selectedObject = $derived(
+    aurora.selectionCount === 1 ? (aurora.selectedObjects[0] ?? null) : null,
+  );
+  const psets = $derived<PropertySetSummary[] | null>(
+    selectedObject ? aurora.psetsOf(selectedObject) : null,
+  );
+
+  // The add/set form's draft fields. The kind switches which value field is
+  // shown; the value is the display-unit text for a length (converted to
+  // metres at commit), the raw string for text, and a checkbox for boolean.
+  let psetSet = $state("Pset_WallCommon");
+  let psetKey = $state("");
+  let psetKind = $state<"text" | "boolean" | "length">("text");
+  let psetValue = $state("");
+  let psetBool = $state(false);
+
+  /** The length the draft field holds, in metres, or `null` when it is not a
+   *  finite number — the same refusal the core makes, checked here so the
+   *  button can stay honest rather than fire a refused write. */
+  function draftLengthMetres(): number | null {
+    const parsed = Number(psetValue);
+    if (!Number.isFinite(parsed)) return null;
+    // `displayUnit` converts the display magnitude to metres by the value's
+    // own dimension (1 for a length), exactly as a typed length in the
+    // command line reads. `displayUnitScale` is the unit's own factor.
+    return parsed * Math.pow(aurora.displayUnitScale, 1);
+  }
+
+  /** Whether the draft is committable: a set name, a key, and a value the
+   *  kind accepts. The core re-checks every rule; this only keeps the button
+   *  from firing a write that is refused on arrival. */
+  function psetDraftValid(): boolean {
+    if (psetSet.trim() === "" || psetKey.trim() === "") return false;
+    if (psetKind === "length") return draftLengthMetres() !== null;
+    if (psetKind === "text") return true; // empty text is a legitimate value
+    return true; // boolean needs nothing but the checkbox
+  }
+
+  /** Commit the add/set form as one undo record, through the core's typed
+   *  boundary. The payload is the kind's own: the text, `"true"`/`"false"`,
+   *  or the length in metres. */
+  function commitPset() {
+    const object = selectedObject;
+    if (object === null || !psetDraftValid()) return;
+    const set = psetSet.trim();
+    const key = psetKey.trim();
+    if (psetKind === "text") {
+      aurora.setObjectProperty(object, set, key, "text", psetValue);
+    } else if (psetKind === "boolean") {
+      aurora.setObjectProperty(object, set, key, "boolean", psetBool ? "true" : "false");
+    } else {
+      const metres = draftLengthMetres();
+      if (metres === null) return;
+      aurora.setObjectProperty(object, set, key, "length", String(metres));
+    }
+    // Clear the key and value, keep the set: a second property on the same
+    // pset is the common next gesture (`Pset_WallCommon` holds several).
+    psetKey = "";
+    psetValue = "";
+  }
+
+  /** How a property's value is shown in the read list: text verbatim, a flag
+   *  as yes/no, a length converted to the display unit — the one conversion
+   *  the level rows already make. */
+  function propertyText(entry: PropertySetSummary["properties"][number]): string {
+    switch (entry.kind) {
+      case "text":
+        return entry.text ?? "";
+      case "boolean":
+        return entry.boolean ? "yes" : "no";
+      case "length":
+        return lengthText(entry.magnitude ?? 0, aurora.displayUnit, aurora.displayUnitScale);
+      case "area":
+        return `${(entry.magnitude ?? 0).toFixed(2)} m²`;
+      case "volume":
+        return `${(entry.magnitude ?? 0).toFixed(2)} m³`;
+      case "number":
+        return String(entry.magnitude ?? 0);
+      case "count":
+        return String(entry.count ?? 0);
+    }
   }
 
   function onRecipeKey(event: KeyboardEvent, object: ObjectEntry) {
@@ -618,4 +730,127 @@
       </ul>
     {/if}
   </div>
+
+  <Separator />
+
+  <!--
+    Property sets (TOOL-455). The pset editor — the panel half of the row
+    whose typed command is `SetProperty`. Shown only when exactly one row is
+    selected (editing a pset is a one-element gesture, exactly as the recipe
+    form is), and built from `psetsOf` — a pull, re-read after every model
+    change — never from a list cached at click time, so the sets on screen
+    cannot disagree with the document.
+
+    The read half lists each set and its typed values; the write half is a
+    single add/set form whose kind selector switches the value field, so the
+    typed boundary the core enforces (text/bool/length) is visible rather
+    than hidden behind a free-text field that would coerce. The commit is one
+    `setObjectProperty` — one undo record.
+  -->
+  {#if selectedObject !== null && psets !== null}
+    <div class="space-y-1">
+      <div class="flex items-baseline justify-between">
+        <h2 class="text-sm font-medium">Properties</h2>
+        <span class="text-muted-foreground font-mono text-xs">
+          {psets.reduce((n, set) => n + set.properties.length, 0)}
+        </span>
+      </div>
+
+      {#if psets.length === 0}
+        <p class="text-muted-foreground text-xs">
+          No property sets yet. Add one below, or type
+          <code class="font-mono">SetProperty</code> in the command line.
+        </p>
+      {:else}
+        <div class="space-y-1.5">
+          {#each psets as set (set.name)}
+            <div class="bg-muted/40 space-y-0.5 rounded-md px-2 py-1.5">
+              <p class="font-mono text-[11px] font-medium">{set.name}</p>
+              {#if set.properties.length === 0}
+                <p class="text-muted-foreground text-[11px]">empty</p>
+              {:else}
+                <ul class="space-y-0.5">
+                  {#each set.properties as entry (entry.key)}
+                    <li class="flex items-baseline justify-between gap-2 text-[11px]">
+                      <span class="text-muted-foreground shrink-0">{entry.key}</span>
+                      <span class="font-mono">{propertyText(entry)}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- The add/set form: one set name, one key, one kind, one value. -->
+      <div class="bg-muted/40 space-y-1 rounded-md p-1.5">
+        <label class="flex items-center gap-1.5 px-0.5">
+          <span class="text-muted-foreground w-14 shrink-0 text-[11px]">set</span>
+          <Input
+            bind:value={psetSet}
+            class="h-7 font-mono text-xs"
+            aria-label="Property set name"
+            spellcheck="false"
+            placeholder="Pset_WallCommon"
+          />
+        </label>
+        <label class="flex items-center gap-1.5 px-0.5">
+          <span class="text-muted-foreground w-14 shrink-0 text-[11px]">key</span>
+          <Input
+            bind:value={psetKey}
+            class="h-7 font-mono text-xs"
+            aria-label="Property key"
+            spellcheck="false"
+            placeholder="IsExternal"
+          />
+        </label>
+        <label class="flex items-center gap-1.5 px-0.5">
+          <span class="text-muted-foreground w-14 shrink-0 text-[11px]">kind</span>
+          <select
+            bind:value={psetKind}
+            class="border-input bg-background h-7 flex-1 rounded-md border px-1.5 font-mono text-xs"
+            aria-label="Value kind"
+          >
+            <option value="text">text</option>
+            <option value="boolean">boolean</option>
+            <option value="length">length</option>
+          </select>
+        </label>
+        {#if psetKind === "boolean"}
+          <label class="flex items-center gap-1.5 px-0.5">
+            <span class="text-muted-foreground w-14 shrink-0 text-[11px]">value</span>
+            <input
+              type="checkbox"
+              bind:checked={psetBool}
+              class="size-3.5"
+              aria-label="Boolean value"
+            />
+          </label>
+        {:else}
+          <label class="flex items-center gap-1.5 px-0.5">
+            <span class="text-muted-foreground w-14 shrink-0 text-[11px]">value</span>
+            <Input
+              bind:value={psetValue}
+              class="h-7 font-mono text-xs"
+              aria-label="Property value"
+              inputmode={psetKind === "length" ? "decimal" : undefined}
+              spellcheck="false"
+              placeholder={psetKind === "length" ? `in ${aurora.displayUnit}` : ""}
+            />
+          </label>
+        {/if}
+        <Button
+          variant="ghost"
+          size="sm"
+          class="w-full"
+          disabled={!psetDraftValid()}
+          title="Set the property as one undo record"
+          onclick={commitPset}
+        >
+          Set property
+        </Button>
+      </div>
+    </div>
+  {/if}
 </aside>
