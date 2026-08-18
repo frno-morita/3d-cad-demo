@@ -1,4 +1,4 @@
-### TOOL-336 -- snap.rs:553 doc: SnapCandidate::point's 'derived from it later, with the constraints in, by Acquired' names a landed hop -- re-point the citation at command::acquire::project_onto_hit (acquire.rs:600) so the seam contract reads as the implemented rule, not a forward reference (doc-only, one comment)
+### TOOL-336 -- snap.rs:553 doc: SnapCandidate::point's 'derived from it later, with the constraints in, by Acquired' names a landed hop -- re-point the citation at command::acquire::project_onto_hit (acquire.rs:600) so the seam contract reads as the implemented rule, not a forward reference (doc-only, one comment) ... done 2026-08-18
 
 Filed by evalmenu.20260816-114340-48f on 2026-08-16 via `task.sh file` (TOOL-98).
 Proposed by the Kernel & invariants seat of the 2026-08-16 General evaluation panel;

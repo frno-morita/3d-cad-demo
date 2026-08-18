@@ -552,8 +552,10 @@ impl SnapCandidate {
     ///
     /// For a [`SnapKind::Surface`] candidate this is the *display* point — the
     /// marker's position, evaluated by [`surface_display_point`] at the ray's
-    /// own footprint. The point a tool receives is derived from it later, with
-    /// the constraints in, by [`Acquired`](crate::command::acquire::Acquired).
+    /// own footprint. The point a tool receives is re-derived from it at the
+    /// constrained footprint by
+    /// [`project_onto_hit`](crate::command::acquire::project_onto_hit)
+    /// (acquire.rs:600), the `TOOL-141` re-seat.
     pub const fn point(&self) -> DVec3 {
         self.point
     }
