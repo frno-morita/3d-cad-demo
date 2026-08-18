@@ -293,6 +293,39 @@ now honest to the model: commit everything in YOUR OWN worktree with plain
 `git add -A` and `git commit -m "<id>: …"` — never in a tree another session
 might share — and leave landing for a re-run of `task.sh land`.
 
+### Claimless filings and the busy board (TOOL-423)
+
+A session holding no claim still files rows — task-proposal follow-ups after
+`land`, an evaluation's "Do now" filings, user-ordered roadmap work — and its
+landing route is `task.sh file … --land`, which works under a BUSY board:
+the artifacts are new, path-disjoint files (enforced — a path already in
+HEAD refuses), the lost-push race retries itself, and the only refusals left
+are a dirty tree and a filer that itself holds a live claim (a claimed
+filing rides the finishing commit instead). Do not hand-commit a filing the
+route can land — the hand route below exists for the one thing `--land`
+refuses to touch.
+
+**The one shared-file edit a claimless filing may need** is the ordering
+edge lint demands when the new row overlaps an existing row that must run
+AFTER it (blocking a near-term row behind a wave-90 one is not ordering, it
+is burying). That edit goes in the FOREIGN row — a dep added, a dated note
+appended to its title naming who and why (the TOOL-305 in-row shape) — and
+it takes the guarded hand route, measured twice on 2026-08-17:
+
+1. verify the primary agrees with the board (`git fetch board` — the tips
+   must match; `task.sh sync` if behind);
+2. `git add` ONLY the enumerated filing artifacts and the amended row, then
+   commit;
+3. `./scripts/task.sh land <new-id> <who>` in the same breath;
+4. re-verify the tips agree. A lost race is: `git stash -u`, `task.sh sync`,
+   `git stash pop`, re-verify, re-commit, land again — never `git rebase` by
+   hand (D58), and never leave the commit sitting unlanded: an unlanded
+   primary commit plus a neighbour's landing is exactly the main/board
+   divergence that needed a human on 2026-08-17.
+
+Anything wider than an ordering edge — rewriting another row's scope, a
+brief you did not file, `PLAN.md` — still needs a claim (TOOL-247).
+
 ### Report the queue, every session, whatever the task was (D18)
 
 **This is unconditional and it does not depend on any skill**, and since D41 it

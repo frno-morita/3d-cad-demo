@@ -123,7 +123,10 @@ and runs `lint` on the result — in **one call** (TOOL-98). The text is one
 line and stays under ~500 characters; `file` refuses a tab, a newline, or
 500+ characters and burns the mint in the same call, so nothing is ever left
 reserved unfilled. An idea has **no** `PLAN.d` brief and names no
-`--deps`/`--files` — a triage pass shapes it. Then stop.
+`--deps`/`--files` — a triage pass shapes it. Filing claimless (an ideas
+pass, a session between claims)? Add `--land`: it lands the row in the same
+call and works under a busy board since TOOL-423 — only a dirty tree or your
+own live claim refuses it, so the row never strands untracked. Then stop.
 
 ## Format (the hand-written route)
 

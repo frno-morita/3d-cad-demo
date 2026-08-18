@@ -7623,6 +7623,57 @@ expect_out "FILED $FI255" "as FILED <id>"
 expect_file "$COMMITBOX/.aurora/ideas.d/$FI255.tsv" \
   "the claimless row is in THIS tree -- no workspace is invented for it"
 
+section "file --land: a filer HOLDING a live claim is refused at the land leg"
+echo    "(the claimed route exists; TOOL-423 keeps this refusal)"
+
+# corona holds NG, so the TOOL-255 tree guard requires it to file from its
+# claim's workspace -- where the filing itself succeeds and the LAND leg is
+# what refuses, naming the finishing commit as the claimed route.
+wbox "$WS_N255" file idea corona.20260809-000000-aaa --land \
+  -- a landed filing attempted by a live claim holder
+FLH423="$(file_minted_id)"
+expect_ne "$FLH423" "" "the row was written before the land leg refused"
+expect_out "the CLAIMLESS route" \
+  "--land refuses the claim HOLDER by name and points at the finishing commit"
+expect_file "$WS_N255/.aurora/ideas.d/$FLH423.tsv" \
+  "the refusal is the LAND's, not the filing's -- the row stays on disk"
+
+section "file --land: lands under a BUSY board (TOOL-423) -- corona's claim is"
+echo    "live, the quiet-board leg is gone, and the filing's own artifacts do"
+echo    "not trip the dirty-tree leg (the self-refusal found mid-TOOL-423)"
+
+# The box carries fixture dirt (NG.tsv, FI255's row) that the dirty-tree leg
+# must still refuse as FOREIGN -- stash it away for the landing, restore after.
+PRE423="$(cgit rev-parse HEAD)"
+BR423="$(cgit rev-parse --abbrev-ref HEAD)"
+PREBOARD423="$(cenv git -C "$COMMITBOX" ls-remote board "refs/heads/$BR423" | cut -f1)"
+S0423="$(cgit stash list 2>/dev/null | wc -l)"
+cgit stash push -u -q -m t423-fixture-dirt 2>/dev/null || true
+cbox file idea borealis.20260809-000000-bbb --land \
+  -- a claimless filing landed beside a live claim
+FLB423="$(file_minted_id)"
+expect_ne "$FLB423" "" "the filing minted an id with a live claim on the board"
+expect_out "committed ${FLB423}'s filing" \
+  "the artifacts were committed -- the filing's own row is not 'dirty tree'"
+expect_out "LANDED ${FLB423}'s filing" \
+  "and LANDED on the integration line, the live claim notwithstanding"
+expect_ne "$(cgit rev-parse HEAD)" "$PRE423" \
+  "the box HEAD advanced by exactly the filing's commit"
+
+# Put the box back as this chapter found it: HEAD off the landed commit, the
+# fixture board branch back to its pre-landing tip (or deleted if it did not
+# exist), and the stashed fixture dirt restored -- the chapters below inherit
+# this tree under --jobs 1 and expect the same state the chapter set up.
+cgit reset --hard "$PRE423" >/dev/null 2>&1
+if [[ -n "$PREBOARD423" ]]; then
+  cenv git -C "$COMMITBOX" push --quiet --force board "$PREBOARD423:refs/heads/$BR423" 2>/dev/null || true
+else
+  cenv git -C "$COMMITBOX" push --quiet board ":refs/heads/$BR423" 2>/dev/null || true
+fi
+if [[ "$(cgit stash list 2>/dev/null | wc -l)" -gt "$S0423" ]]; then
+  cgit stash pop -q 2>/dev/null || true
+fi
+
 # Clean up EVERYTHING this chapter wrote, and nothing else: the workspaces from
 # the workspace chapter stay exactly as it left them, for the reclamation
 # chapter's floor.

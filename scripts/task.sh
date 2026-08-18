@@ -8513,14 +8513,16 @@ file_usage() {
   echo "  the artifacts this filing created (the new row + a task's brief)" >&2
   echo "  and land them on the integration line, so a filing by a run with no" >&2
   echo "  claim (an evaluation or ideas pass) never strands uncommitted." >&2
-  echo "  --land asserts the QUIET-TREE precondition (TOOL-247) and refuses" >&2
-  echo "  unless: no live claims exist on the board under ANY stem, and the" >&2
-  echo "  tree is clean. A claimed filing instead rides its own finishing" >&2
-  echo "  commit, and a dirty tree means work in flight no land may sweep up." >&2
-  echo "  --land only ever lands the NEW row+brief (path-disjoint, D69)." >&2
+  echo "  --land works under a BUSY board (TOOL-423): the artifacts are NEW," >&2
+  echo "  path-disjoint files (enforced -- a path already in HEAD refuses), so" >&2
+  echo "  landing them collides with no claim, and a lost push race retries" >&2
+  echo "  itself. Two refusals remain: a dirty tree (work in flight no land" >&2
+  echo "  may sweep up or publish past), and a filer HOLDING a live claim (a" >&2
+  echo "  claimed filing rides its session's finishing commit instead)." >&2
   echo "  AMENDING an existing coordination file (another task's brief, a dep" >&2
-  echo "  edge, PLAN.md) is a shared-file edit and is NOT covered: it needs a" >&2
-  echo "  claim, because two agents amending one file genuinely can collide." >&2
+  echo "  edge, PLAN.md) is a shared-file edit and is NOT covered: an ordering" >&2
+  echo "  amendment YOUR filing needs takes the guarded hand route in AGENTS.md" >&2
+  echo "  ('Claimless filings and the busy board'); anything wider needs a claim." >&2
   return 0
 }
 
@@ -9028,53 +9030,80 @@ file_land_artifacts() { # <id> <kind> <who> <abspath...>
     fi
   done
 
-  # The quiet-tree assertion (TOOL-247), leg 1: NO live claims on the board at
-  # all, under any stem. The claimless filing model is that evaluations and
-  # ideas passes run only on a QUIET board -- today that is a convention, and
-  # this is what makes it an enforced invariant: a filing that lands while
-  # another agent holds a claim re-bases that agent's workspace across a commit
-  # it never saw, and a conclusion drawn about a file half-rewritten is stale
-  # on arrival. Refuse and say so, naming the holders so the filer knows to
-  # wait. The single-claim check above is subsumed by this one (a claim under
-  # the filer's own stem is a live claim), but kept for its clearer message.
-  local other=0
-  for cid in $CLAIM_IDS; do
-    [[ -n "$cid" ]] || continue
-    other=1
-    break
-  done
-  if [[ "$other" -eq 1 ]]; then
-    echo "error: --land requires a QUIET board (TOOL-247), but live claims" >&2
-    echo "  exist. A claimless filing lands on the integration line at once," >&2
-    echo "  which re-bases every claimed workspace across a commit it never" >&2
-    echo "  saw. Wait for the holders to land, or claim the work yourself." >&2
-    echo "  Live claims:" >&2
-    for cid in $CLAIM_IDS; do
-      [[ -n "$cid" ]] || continue
-      echo "    $cid  ($(owner_of "$cid"))" >&2
-    done
-    echo "  The row is written: ${id} is on disk and its id stays minted." >&2
-    return 1
-  fi
+  # NO quiet-board leg any more (TOOL-423; it was TOOL-247's leg 1). The
+  # refusal it carried -- "no live claims exist on the board under ANY stem" --
+  # guarded against a filing re-basing a claimed workspace across a commit it
+  # never saw. But that is what EVERY land does to every workspace, claimed or
+  # not, and the claimed flow already absorbs it: `land` replays the workspace
+  # onto the moved tip and re-gates. What made a coordination filing special
+  # was never the rebase; it is that the artifacts are path-disjoint NEW files
+  # (D69), so the replay cannot even conflict -- enforced below by refusing
+  # any artifact already in HEAD, so this route cannot quietly widen into
+  # amending shared files. The measured cost of the old leg: on a busy board
+  # (2026-08-17 held a live claim nearly continuously) every claimless filer
+  # fell back to hand commits on the primary, and one landed main/board
+  # DIVERGED with no agent-legal exit. TOOL-247 still governs claimless
+  # shared-file EDITS -- that rule is untouched; this route never makes one.
 
-  # The quiet-tree assertion (TOOL-247), leg 2: the tree the land commits from
-  # must be CLEAN. A dirty tree means work in flight no coordination land may
-  # sweep up or publish past -- and for a claimless run (an evaluation in the
-  # primary), a dirty primary is exactly the not-quiet condition the model
-  # assumes away. The land commits exactly the new row+brief, so anything else
-  # uncommitted is foreign to the filing and refuses it. One rebase in the
-  # shared git dir is also visible work -- refuse it the same way.
+  # One rebase in the shared git dir is visible work in flight -- refuse it
+  # before reading anything else.
   if rebase_in_progress; then
     echo "error: a rebase is in progress in this checkout. Finish or abort it" >&2
     echo "  before landing a coordination filing; the row stays on disk." >&2
     return 1
   fi
-  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+
+  # Resolve the artifacts FIRST -- the dirty-tree leg below needs to know
+  # which untracked paths are the filing's own. Path-disjointness is
+  # ENFORCED here, not assumed (TOOL-423): an artifact whose path already
+  # exists in HEAD is an amendment to a shared file, which is exactly what
+  # this claimless route must never land -- that is what made dropping the
+  # quiet-board leg safe. cmd_file always mints fresh ids, so this refusal
+  # is unreachable through the CLI today; it is the invariant a future edit
+  # trips loudly instead of widening the route silently.
+  local p rel
+  local -a rels=()
+  for p in "$@"; do
+    [[ -f "$p" ]] || continue
+    rel="${p#"$ROOT"/}"
+    if git -C "$ROOT" cat-file -e "HEAD:$rel" 2>/dev/null; then
+      echo "error: --land only lands NEW files, and '$rel' already exists in" >&2
+      echo "  HEAD -- amending a shared coordination file is not this route" >&2
+      echo "  (AGENTS.md 'Claimless filings and the busy board' has the hand" >&2
+      echo "  route for an ordering amendment; anything wider needs a claim)." >&2
+      echo "  The filing stays on disk uncommitted." >&2
+      return 1
+    fi
+    rels+=("$rel")
+  done
+  if [[ "${#rels[@]}" -eq 0 ]]; then
+    echo "error: nothing of ${id}'s filing is on disk to land." >&2
+    return 1
+  fi
+
+  # The quiet-tree assertion (TOOL-247), leg 2: the tree the land commits
+  # from must be CLEAN -- apart from the filing's own artifacts, which are
+  # ON DISK by the time this runs (cmd_file writes the row, then lands it).
+  # The unfiltered form of this check refused --land on its own row+brief
+  # every time, which is why the route had never once landed anything and
+  # every claimless filer fell back to hand commits (found mid-TOOL-423).
+  # Anything in status that is NOT the filing is foreign work in flight no
+  # coordination land may sweep up or publish past, and still refuses.
+  local sline spath foreign=""
+  while IFS= read -r sline; do
+    [[ -n "$sline" ]] || continue
+    spath="${sline:3}"
+    for rel in "${rels[@]}"; do
+      [[ "$spath" == "$rel" ]] && { spath=""; break; }
+    done
+    [[ -n "$spath" ]] && foreign="$foreign    $sline"$'\n'
+  done < <(git -C "$ROOT" status --porcelain 2>/dev/null)
+  if [[ -n "$foreign" ]]; then
     echo "error: --land refuses a dirty tree (TOOL-247's quiet-primary leg) --" >&2
     echo "  the land is exactly the new coordination row and brief, and" >&2
     echo "  uncommitted work in the tree is something in flight it must not" >&2
     echo "  sweep up or publish past:" >&2
-    git -C "$ROOT" status --short 2>/dev/null | sed 's/^/    /' >&2
+    printf '%s' "$foreign" >&2
     echo "  Commit or stash it, or file without --land and let the session's" >&2
     echo "  own finish carry the row. ${id} is on disk and its id stays minted." >&2
     return 1
@@ -9088,19 +9117,9 @@ file_land_artifacts() { # <id> <kind> <who> <abspath...>
   fi
 
   # Stage EXACTLY the artifacts and commit them on HEAD. The tree is clean
-  # and every path is one this filing created, so the commit holds nothing
-  # else -- not the whole-tree shape the primary guard exists to refuse.
-  local p rel
-  local -a rels=()
-  for p in "$@"; do
-    [[ -f "$p" ]] || continue
-    rel="${p#"$ROOT"/}"
-    rels+=("$rel")
-  done
-  if [[ "${#rels[@]}" -eq 0 ]]; then
-    echo "error: nothing of ${id}'s filing is on disk to land." >&2
-    return 1
-  fi
+  # of everything foreign and every path is one this filing created, so the
+  # commit holds nothing else -- not the whole-tree shape the primary guard
+  # exists to refuse.
   if ! git -C "$ROOT" add -- "${rels[@]}" 2>/dev/null; then
     echo "error: could not stage the filing's artifacts; the row stays on disk." >&2
     return 1

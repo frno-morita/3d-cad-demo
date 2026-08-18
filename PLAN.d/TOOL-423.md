@@ -1,4 +1,4 @@
-### TOOL-423 -- Claimless filing protocol: narrow file --land's quiet-board gate to the filing's own path-disjoint artifacts (D69); document the busy-board fallback and foreign-dep-amendment rule (AGENTS.md + filing skills) -- 2026-08-17's main/board divergence
+### TOOL-423 -- Claimless filing protocol: narrow file --land's quiet-board gate to the filing's own path-disjoint artifacts (D69); document the busy-board fallback and foreign-dep-amendment rule (AGENTS.md + filing skills) -- 2026-08-17's main/board divergence ... done 2026-08-17
 
 Filed by zenith.20260817-192517-ffe on 2026-08-17, at the user's direct
 question ("do we need a task on how agents should file tasks when they might
@@ -58,3 +58,40 @@ board-side filing ref — filings land as refs the way claims/burns do, no
 `main` commit at all — which TOOL-246's commit-exactly-the-artifacts shape
 already points at. Build it when a narrowed `--land` still loses races, not
 before.
+
+**What shipped (zenith.20260817-192517-ffe, 2026-08-17).** Three changes in
+`scripts/task.sh#file_land_artifacts`, the protocol section in AGENTS.md, and
+pointers in both filing skills — plus one defect this row did not know it was
+filed about:
+
+- **The quiet-board leg is gone** (was TOOL-247's leg 1). Its stated hazard —
+  a filing re-basing a claimed workspace across an unseen commit — is what
+  every land does to every workspace, and the claimed flow already absorbs it
+  (replay + regate). What made a coordination filing safe was never a quiet
+  board; it is that the artifacts are path-disjoint NEW files.
+- **Path-disjointness is now ENFORCED, not assumed**: an artifact whose path
+  already exists in HEAD refuses before anything is committed, so the route
+  cannot quietly widen into amending shared files. Unreachable through the
+  CLI today (ids are always minted fresh); it is the tripwire for a future
+  edit.
+- **The dirty-tree leg was self-refusing, found mid-implementation**: it read
+  `git status --porcelain` AFTER cmd_file wrote the row, so the filing's own
+  untracked artifacts reddened it on every call — `--land` had never once
+  landed anything, which is why it had zero selftest coverage and why
+  2026-08-17's claimless filers all fell back to hand commits before the
+  quiet-board leg even mattered. The leg now resolves the artifact paths
+  first and refuses only FOREIGN status lines, which keeps the actual
+  invariant (no in-flight work swept up or published past) intact.
+- **Selftest pins** (file chapter, chunk 11; `scripts/task_selftest.sh` added
+  to this row's files at build time — its four live owners are all ordered
+  after this row since the 400-deps-423 flip): the claim HOLDER is still
+  refused at the land leg by name; a claimless filing LANDS beside a live
+  claim with the box's fixture dirt stashed as the foreign-dirt case; the box
+  is restored afterwards (HEAD reset, fixture board branch force-restored or
+  deleted, stash popped) so the --jobs 1 inheritance stays byte-stable.
+- **AGENTS.md** gained "Claimless filings and the busy board (TOOL-423)": the
+  narrowed --land contract, and the guarded hand route for the one shared-file
+  edit a filing may need (the ordering edge in a foreign row, TOOL-305's
+  in-row shape): verify tips agree, commit only the enumerated artifacts,
+  land at once, re-verify; lost race = stash/sync/pop/re-commit, never
+  `git rebase` (D58). task-proposal and idea-capture each point at it.

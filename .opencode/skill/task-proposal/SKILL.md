@@ -94,6 +94,17 @@ brief's four sections is still your work.
 
 Then fill the brief (below), and stop. **Do not claim what you just filed.**
 
+**Claimless** (no live claim anywhere — an evaluation's filings, follow-ups
+after your `land`, user-ordered roadmap work): add `--land`, which lands the
+row and brief on the integration line in the same call, and works under a
+BUSY board since TOOL-423 — it commits exactly the filing's own new files
+and retries a lost push itself. Fill the brief BEFORE a `--land` filing when
+you can, or land the brief's flesh with the guarded hand route; and when
+lint demands an ordering edge in a row you did not file, that amendment is
+NOT `--land`'s to carry — follow "Claimless filings and the busy board" in
+`AGENTS.md` (verify tips agree, commit only the enumerated artifacts, land
+at once, re-verify).
+
 ## Row format (the hand-written route)
 
 A row is ONE FILE: `.aurora/tasks.d/<id>.tsv`, holding a single line of four
