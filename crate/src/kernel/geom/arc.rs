@@ -269,6 +269,21 @@ impl Arc {
 ///   epsilon. A scale factor has no units, so comparing scale factors against a
 ///   tolerance expressed in metres would be a category error — it would make the
 ///   check strictness depend on the model's unit choice.
+///
+/// The accepted non-similarity envelope is therefore a **box** in deformation
+/// space, far wider in stretch than in shear: a pure stretch `diag(1+d,1,1)` is
+/// invisible to the angular gate and is accepted for any `|d| <= linear()`
+/// (1e-7 by default), while shear shows in the angular gate at first order.
+/// Acceptance is **inclusive at both gates** — the tests are `>`, not `>=` —
+/// matching the repo's inclusive-boundary convention.
+///
+/// The returned scale is `lens[0]`, the FIRST column's length, deliberately:
+/// this is a similarity *test*, not a near-similarity projection, so no
+/// averaging is promised. Within the accepted stretch band the answer then
+/// depends on column order by up to `linear()` relative — a 90° rotation of
+/// the input can shift the reported radius by half the gate width. Callers
+/// needing a symmetric answer (mean, Frobenius-optimal) need a new function
+/// beside this one, not a change to it (TOOL-308).
 fn similarity_scale(m: DMat3, tol: &Tolerance) -> Option<f64> {
     let cols = [m.x_axis, m.y_axis, m.z_axis];
     let lens = cols.map(|c| c.length());
@@ -973,6 +988,40 @@ mod tests {
                 "a non-similarity must be refused"
             );
         }
+    }
+
+    /// The near-unity accepted band, pinned by TOOL-308: a pure stretch within
+    /// `linear()` is accepted (it is invisible to the angular gate), one beyond
+    /// it is refused. Both margins sit well clear of the boundary so the pin
+    /// records the band's position, not this platform's rounding of it.
+    #[test]
+    fn the_near_unity_stretch_band_is_pinned() {
+        let t = tol();
+        // |d| = 5e-8, inside the 1e-7 gate: accepted, scale returned.
+        let inside = similarity_scale(DMat3::from_diagonal(DVec3::new(1.0 + 5e-8, 1.0, 1.0)), &t)
+            .expect("a stretch inside the linear gate is accepted");
+        assert!((inside - (1.0 + 5e-8)).abs() < 1e-14);
+        // |d| = 1.5e-7, beyond the 1e-7 gate: refused.
+        assert!(
+            similarity_scale(DMat3::from_diagonal(DVec3::new(1.0 + 1.5e-7, 1.0, 1.0)), &t)
+                .is_none()
+        );
+    }
+
+    /// The returned scale is the FIRST column's length, not a mean (TOOL-308):
+    /// within the accepted band, rotating the stretch into another column
+    /// changes the answer by up to the gate width. Pinned as measured
+    /// behaviour, not endorsed as a projection — see the doc comment.
+    #[test]
+    fn the_returned_scale_is_column_zero_by_convention() {
+        let t = tol();
+        let d = 5e-8;
+        let on_x = similarity_scale(DMat3::from_diagonal(DVec3::new(1.0 + d, 1.0, 1.0)), &t)
+            .expect("inside the band");
+        let on_y = similarity_scale(DMat3::from_diagonal(DVec3::new(1.0, 1.0 + d, 1.0)), &t)
+            .expect("inside the band");
+        assert!((on_x - (1.0 + d)).abs() < 1e-14);
+        assert!((on_y - 1.0).abs() < 1e-14);
     }
 
     #[test]
