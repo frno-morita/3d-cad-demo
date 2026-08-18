@@ -32,3 +32,33 @@ for the numbers first (D90: the question goes before the claim).
 recorded number; the simpler design wins. TOOL-412 (shadows) deliberately
 waits on this row so the AO constants are settled before shadow cost lands on
 the same frame budget.
+
+**Measured 2026-08-18 (vulkan.20260818-061328-0da): ACCEPTED, no tuning.**
+The user's machine turned out to carry a usable browser+GPU after all: the
+D91 capture harness (`../aurora-perf-capture`) was taught to drive the
+flatpak Firefox 153 over WebDriver BiDi (its only browser; headless, RADV on
+the Steam Deck's RDNA2 — a compute fingerprint against the forced fallback
+adapter, 100 ms vs 712 ms, proved the default adapter is hardware). Both
+sides measured at a 1920x1080 canvas (harness-injected; `/perf`'s own canvas
+is a fixed 960x600 and nothing there calls `Aurora::resize`), cadence
+unlocked via `layout.frame_rate` because `frameMsMean` is wall-clock between
+rAF ticks and reads 16.66 for every under-budget scene at 60 Hz vsync.
+Before = 756adb8b (the commit preceding TOOL-411's land), after = e7a3eae6.
+
+| scale | frameMsMean before -> after | added | frameDrawCalls before -> after | drawn+2 |
+|---|---|---|---|---|
+| seeded scene (7 drawn solids) | 9.15 -> 10.28 | +1.13 ms | 10 -> 19 (+9) | 9 OK |
+| 100 boxes | 10.06 -> 10.62 | +0.56 ms | 103 -> 205 (+102) | 102 OK |
+| 1024 boxes | 10.78 -> 11.21 | +0.43 ms | 1027 -> 2053 (+1026) | 1026 OK |
+
+Added cost 0.43-1.13 ms/frame at 1080p — inside the ~2 ms budget — and the
+draw-call rise is exactly drawn+2 at every scale, so `AO_SAMPLE_COUNT = 12`
+and `AO_RADIUS_M` stand unchanged. `frameMsWorst` carries only first-orbit
+pipeline-compile jank on both sides (70/16/71 before, 81/16/88 after; the
+100-box worst identical). Artifacts:
+`aurora-perf-capture/captures/2026-08-18T06-53-57-398Z.tsv` (after),
+`...T07-06-22-286Z.tsv` (before), both marked PARTIAL because the 10k-box
+build probe dies in `unreachable executed` (content process at ~4 GB — the
+wasm32 heap cap) on BOTH builds: a pre-existing defect, filed as its own
+row, not TOOL-411 fallout. `baseline_web.tsv` has no 10k rows, so that
+probe has never completed anywhere.

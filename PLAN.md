@@ -2019,7 +2019,11 @@ Board order, and why it is this order:
   contour rings landed 2026-08-17; `TOOL-411` SSAO, `TOOL-412` sun shadow
   map, `TOOL-413` Display toolbox, `TOOL-414` house-on-terrain seed,
   `TOOL-415` solar study, `TOOL-416` draggable section follow. Filed by the
-  2026-08-17 session; their briefs stand untouched by D101.
+  2026-08-17 session; their briefs stand untouched by D101. `TOOL-411`
+  landed 2026-08-18 and its 2 ms budget is measured and met (`TOOL-436`:
+  +0.43-1.13 ms at 1080p on the dev box, draw calls exactly drawn+2, via
+  the D91 harness driving flatpak Firefox headless — numbers in
+  `PLAN.d/TOOL-436.md`), so the AO constants stand for `TOOL-412`.
 - **`TOOL-430` high-res snapshot** — offscreen re-render through the full
   pass chain at print resolution, PNG out. Deliberately after `TOOL-415` so
   the first picture already carries AO, shadows and the solar sun.
