@@ -1,0 +1,1 @@
+TOOL-434	TOOL-432,TOOL-433	crate-wasm/src/renderer.rs,crate-wasm/src/shaders,crate/src/uniforms.rs,crate-wasm/tests/shaders.rs	Environment lighting tier: procedural-sky/HDR IBL (irradiance + prefiltered specular) replacing the constant hemi ambient, sky pass unified with background.wgsl -- the presentation-grade step after materials

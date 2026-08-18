@@ -3,7 +3,7 @@
 Living document. Update the checklists and the decision log as work lands.
 Durable rules live in `AGENTS.md`.
 
-Last updated: 2026-08-12
+Last updated: 2026-08-18
 Baseline commit: `d283600 [WIP]: Initial commit.`
 
 ## You are here
@@ -340,6 +340,8 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D99 | **The wasm address-space contract is recorded in three columns and the answer today is the first: wasm32-only ships; dual-build (wasm32+memory64 preferred over wasm64) is the correctly-shaped destination, gated on BOTH wgpu v31 adopted AND a Safari-fallback policy (the wasm32 artifact the permanent floor); the reopening trigger is a landed streaming/tiled terrain renderer AND a measured workload still over budget — never "Safari ships memory64"; the capacity constants' owner is `PlatformBudget` (`crate/src/kernel/budget.rs`), whose constructor set is where a landed dual-build lands** | `TOOL-315`, 2026-08-16, taking the decision the 2026-08-16 Innovation panel's evidence made ripe (`PLAN.d/TOOL-315.md` — cited whole so the next pass does not re-verify). **Column one, wasm32-only — the choice.** The wall is terrain import only: an 8192² tile retains ~5.7 GB at stride 8, ~16 GB at stride 1 (formula numbers — the TOOL-176 probe machine OOM'd, exit 143, measuring one), ~9.0 GB whole against the 3 GiB ceiling (`crate/src/persist/import/dem.rs#const RETAINED_IMPORT_CEILING_BYTES`, "one tab-wall (~4 GB) minus the document"). No other code path nears it, and county-scale full resolution crosses the u32 mesh-index format (`crate/src/kernel/tess.rs#fn vertex_headroom`, a recorded decision) *before* any byte budget — full resolution × full extent is a tiling problem (TOOL-149), not an address-space problem, so the address space is not today's binding constraint. **Column two, dual-build — the destination, correctly shaped.** When the trigger fires, two artifacts ship behind a runtime pick (`pkg/` + `pkg64/` + `pickArtifact()` in `bridge.ts`, the shape `PLAN.d/TOOL-316.md`'s re-probe table is built to confirm): the memory64 build buys capacity, the wasm32 artifact stays the permanent floor. **wasm32+memory64 is preferred over wasm64-unknown-unknown**, on the kernel seat's measurement: under wasm64 every `usize`/pointer field doubles (`Vec` 24→48 B) while the three budgets' byte models price 32-bit layouts (`crate/src/persist/import/dem.rs#fn retained_import_bytes`, `crate/src/kernel/tess.rs#fn entry_charge`), so wasm64 reprices every constant at once; the memory64 flag on the existing target buys the same capacity with zero layout change, keeps `panic=unwind`, and needs no build-std — it strictly dominates a Tier-3 target for this codebase. **The preconditions are BOTH named, and today's stack meets neither**: wgpu's wasm64 web backend (PR #9836) merged 2026-07-15, *after* the pinned wgpu 30.0.0 (2026-07-01) — it ships in v31, and TOOL-316's 2026-08-16 checkpoint measured v31 NOT released — so a dual-build is not available on the current pin, full stop; and the Safari policy must be stated before any dual-build ships because Safari has NO memory64 row at all (WebKit bug 300538 NEW/unassigned, no standards position filed — an open-ended holdout, not a version-bounded one), which is exactly why the wasm32 artifact is the permanent floor rather than a migration step. The wasm-feature-detect npm dep stays un-added: D22 makes it a user decision, and it is recorded here as this column's open sub-question. **Column three, wasm64-required — empty, with the reason named**: no workload on the roadmap requires 64-bit *pointers* (as distinct from capacity); if one ever appears it arrives as a new brief with its evidence, and this column is where it lands. **The trigger is fixed as stated, and the refused form is recorded so nobody re-offers it**: "Safari ships memory64" would make this question return every January, because the holdout is open-ended; "import gets big" is already answered by `RetainedVerdict`'s stride advice and TOOL-149 tiling. Filing discipline follows the sequencing seat's conditional-branch rule: deps are unconditional, so the conditional P3 (dual-build runtime pick, `cfg(target_family = "wasm")` gate-widening, per `PLAN.d/TOOL-316.md`) is filed only by this row's claimer IF the trigger ever fires, and must not pre-exist a decision that may void it. **What this does NOT touch**: no code (TOOL-317's `from_address_space` constructor is the recorded extension and stays unbuilt until a column flips — adding it before this record existed would have been building the dual-build through the basement); the f64/f32 split (invariants 2-3 — precision is not the wall); the frame loop (invariant 6). D12's named extension IS the dual-build column: this entry's three-column shape, its two preconditions and its trigger are built so a future v31-era session flips one column instead of re-taking the decision; if the trigger never fires, the record stands as the answer and the room cost one paragraph. |
 
 | D100 | **Topology-resident heightfields are origin-anchored — grid origin x/y `(0, 0)` exactly — and every boundary that would mint one elsewhere refuses loudly BEFORE building: the terrain import shares ONE anchor per import (the georef base point, else the import window's own south-west corner), re-anchors a tile sitting within `join` of the anchor to its own corner, and refuses the rest naming the offset and the fix; off-origin placement is the named D12 extension (TOOL-428), reserved until the kernel holds it** | `TOOL-369` (user-ordered 2026-08-16), decided 2026-08-17. The convention was load-bearing but stated nowhere, and it binds deeper than the three sites the row's evidence named: `crate/src/kernel/topo/carrier.rs#fn refine_cell` seeds and returns projection parameters with `origin.x/y` added while `height()` reads them as parameters, so the frames cancel only at origin zero — measured both ways: a flat grid at origin `(100, 50)` fails validation with `UndeterminedProjection` on every heightfield edge, and a valid solid built at zero then translated by `(100, 50, 0)` through `transform_solid` (grid, curves and vertices verified correctly placed) reports `LoopOffSurface` ≈ 111.8 m = `|offset|` on every top edge. So the brief's option (a) — build at zero, carry placement through the kernel's own rigid motion — cannot land today from the import boundary, and (b) refusal is the only honest arm; the sub-`join` re-anchor keeps tolerance-identical placements importing rather than refusing over a nanometre (invariant 4's meaning of "same place" — not a TOOL-140 recenter, which is about moves the validator can measure). The shared anchor also fixes the ungeoreferenced TILED path, which re-anchored each tile to its own corner and silently stacked a whole tiled import at the model origin. Rider on the same contract sentence ("the document is only ever written with a complete import"): the mid-loop rollback now removes minted `Site` elements beside their solids — the history push happens only on success, so a leaked element was a panel ghost no undo could remove. Consequences on the board: TOOL-426 (refine_cell frame fix — the root enabler), TOOL-427 (transform pcurves are copied verbatim and are wrong under the quarter/half turns `try_transform_grid` accepts, and `move_element` never re-validates — a horizontal Move of imported or seeded terrain corrupts the document silently today, a path D88 accepted as user-reachable), TOOL-428 (lift the refusal end to end when those land). |
+
+| D101 | **The rendering ambition is HIGH and recorded: the viewport grows to presentation grade on its existing pass architecture (look chain TOOL-409..416, then TOOL-430 snapshot, TOOL-431 named views, TOOL-432 materials, TOOL-434 environment/IBL); rendering goes headless-native in-repo (TOOL-433, `crate-render`, cargo-only wgpu); the real-time SLAM/area-reconstruction product is a SEPARATE repository consuming Aurora as substrate + renderer in D91's dependency direction (TOOL-435 designs the offered contract); and the three.js shape — a general-purpose JS-driven scene-graph/rendering library — is rejected permanently on invariant 6** | User decision 2026-08-18 (prism.20260818-052040-9e4), following glacier.20260817-194528-0c0's "three.js rendering gap" Q&A, which filed the look chain without the long-term frame — so the ambition lived nowhere citeable and each session re-litigated it. What it settles: "an interactive renderer before taking the picture" is the viewport's own destination — compose live, then TOOL-430 captures through the full pass chain at print resolution; no second engine, no scene-graph API. The earlier middle ground survives as a PRODUCT boundary (Aurora is not a rendering library for other applications) while the visual ceiling is uncapped. Headless is honed HERE because wgpu-native is a cargo-only dependency — D22 never enters, which is exactly the line that keeps D91's browser-driver harness external. The perception half (SLAM, photogrammetry, point-cloud reconstruction) is out of scope in this repo permanently: the external repo hands Aurora structured products and Aurora hands back geometry services and images (TOOL-433 the image half, TOOL-435 the ingestion contract). Obligations recorded so they are not lost: TOOL-432 must carry materials through glTF export or compose-here-render-elsewhere silently breaks; TOOL-435's build rows are filed only on contract acceptance (D12 — rows against real need, once the external repo exists). Untouched: invariants 1/2/6 (the purity split is what makes `crate-render` possible at all; no per-frame JS ever), D22, D91's direction, and the live look chain's briefs. Phase 8 is the programme's home; the batch render queue over named views is the composition TOOL-430 and TOOL-431 both leave room for. |
 
 The long-form narratives behind the founding decisions **D8**, **D9** and
 **D25** — the only prose subsections this log ever grew — are frozen, not
@@ -951,6 +953,14 @@ ever built.
 material layer sets, regeneration, hosting, wall joins by layer priority. It
 follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phases
 1–6 may assume it exists.
+
+**Phase 8 — presentation rendering + headless service** is the D101 programme:
+the look chain to presentation grade, the take-a-picture snapshot, named views,
+materials with export carry-through, environment lighting, the native headless
+renderer, and the ingestion contract for the external real-time repo (D91
+direction). It grows the pass architecture the viewport already has; nothing in
+it adds a scene-graph API or per-frame JS (invariant 6), and none of Phases 1–7
+depend on it.
 
 ### Phase 1 — Command line
 
@@ -1917,6 +1927,54 @@ regeneration. The test fixtures now stamp the header the way a real save does
 through the production walks), which is why `parametric()` — whose
 `RECIPE_FEATURE` is deliberately huge — is a document that opens rather than
 one the loader must refuse.
+
+### Phase 8 — Presentation rendering + headless service
+
+The D101 programme (user-ordered 2026-08-18): Aurora's viewport IS the
+architect's interactive renderer — compose the shot live, then take the
+picture — and the same pass chain, factored, renders headlessly for the
+service and for the external real-time repo. Recorded here so the ambition is
+citeable; the designs live in the rows' briefs (D42/D71), not here.
+
+Board order, and why it is this order:
+
+- **Look chain (live board)** — `TOOL-409` tone map/sky/edges and `TOOL-410`
+  contour rings landed 2026-08-17; `TOOL-411` SSAO, `TOOL-412` sun shadow
+  map, `TOOL-413` Display toolbox, `TOOL-414` house-on-terrain seed,
+  `TOOL-415` solar study, `TOOL-416` draggable section follow. Filed by the
+  2026-08-17 session; their briefs stand untouched by D101.
+- **`TOOL-430` high-res snapshot** — offscreen re-render through the full
+  pass chain at print resolution, PNG out. Deliberately after `TOOL-415` so
+  the first picture already carries AO, shadows and the solar sun.
+- **`TOOL-431` named views** — a `NamedView` list in the ancillary view
+  chunk (outside identity, D8), save/restore/list, typed-first. With
+  `TOOL-430` it composes into the **batch render queue** — shoot every named
+  view at print resolution — which is both rows' recorded D12 extension and
+  the architect's actual deliverable set.
+- **`TOOL-432` materials v1** — flat PBR params beside `color_override`, doc
+  codec round-trip, palette UI, glTF carry-through (the compose-here,
+  render-elsewhere link). Deliberately after the explode/BIM rewrites that
+  own `element.rs`/`doc.rs`. Glass/OIT, textures/UVs and IFC materials are
+  named extensions, not v1.
+- **`TOOL-434` environment tier** — procedural-sky IBL replacing the
+  constant hemi ambient, the sky pass unified with lighting. Materials only
+  pay off under a real environment, hence the order.
+- **`TOOL-433` native headless (`crate-render`)** — pass composition
+  factored out of the wasm gate, WGSL shared, wgpu offscreen → PNG. The
+  "native viewer" second consumer the kernel manifest has named since
+  SETUP-3 (`crate/Cargo.toml#a native viewer`); cargo-only, so D22 never
+  enters — the contrast with D91's browser harness, which stays external.
+  The crate-service render endpoint is its named extension.
+- **`TOOL-435` SLAM-repo contract (design row)** — what Aurora offers the
+  separate real-time reconstruction repo (D91 direction): the live-layer
+  shape outside the undo ring, the mesh-as-element answer, the API seam,
+  the budget interplay. Build rows follow acceptance, not before.
+
+What this phase is NOT: a general-purpose rendering library (D101 rejects
+the three.js shape on invariant 6 — Rust owns the frame, the renderer reads
+the document, no public scene-graph API); a perception/photogrammetry engine
+(the external repo's half, permanently); and not a display-modes system yet
+(the `PLAN.d/1.4.md` rename waits for its own row, as that brief records).
 
 ## Parallel development (multi-agent)
 

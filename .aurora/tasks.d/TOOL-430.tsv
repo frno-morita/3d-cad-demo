@@ -1,0 +1,1 @@
+TOOL-430	TOOL-415,TOOL-406	crate-wasm/src/renderer.rs,crate-wasm/src/wasm_api/export.rs,src/lib/components,src/lib/aurora/state.svelte.ts	High-res snapshot: offscreen re-render through the full pass chain at Nx print resolution, PNG download via the export door -- the take-a-picture step; batch render queue named as extension

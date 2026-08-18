@@ -1,0 +1,1 @@
+TOOL-431	TOOL-415	crate/src/camera.rs,crate/src/persist/view.rs,crate-wasm/src/wasm_api/view.rs	Named views: NamedView list persisted in the ancillary view chunk (outside identity, D8), save/restore/list via wasm_api/view.rs -- typed-first; toolbox exposure and render queue named as extensions
