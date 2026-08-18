@@ -25,10 +25,13 @@ if [ ! -f "$PKG_DTS" ]; then
   exit 1
 fi
 
-# Newest crate-wasm/src .rs mtime vs the generated .d.ts mtime. BSD and GNU
-# stat both take -c with a format string on GNU and -f on BSD; probe once.
+# Newest crate-wasm/src .rs mtime vs the generated .d.ts mtime. GNU stat takes
+# -c with a format string, BSD stat takes -f; probe GNU FIRST: BSD stat has no
+# -c and fails cleanly (usage error on stderr, nonzero exit), while GNU -f
+# means --file-system and prints a block of filesystem PROSE to stdout before
+# failing -- prose that poisons every arithmetic test below (TOOL-407).
 stat_mtime() {
-  stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1"
+  stat -c '%Y' "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null
 }
 
 newest_src=0
