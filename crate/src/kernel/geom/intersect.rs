@@ -83,7 +83,12 @@
 //!    turn of the polygon's chords; an arc arm must add the arc's own sweep
 //!    and correct for its chord, and the band test that guards the
 //!    singularity at `p` on the ring must measure **point-to-arc** (item 2),
-//!    not point-to-chord.
+//!    not point-to-chord. **This item is landed** (`TOOL-323`): the ring
+//!    walkers never construct a `FlatEdge`, so the correction lives at the
+//!    sum itself — `contain::ring_contains_edges` carries the closed form
+//!    (chord turn plus `±2π` exactly when the arc–chord lune encloses the
+//!    query) and the point-to-arc band, with the proofs at its two helpers.
+//!    The crossing arms this checklist mainly serves remain reserved.
 //!
 //! 5. **Flatness is asserted at [`flat_edges`] construction, the single choke
 //!    point** (`validate.rs`): the one place an in-plane edge is built from a

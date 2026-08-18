@@ -1052,6 +1052,15 @@ fn heightfield_loop_fan_volume(
 /// one caller is a volume query, not a validator — so it reads the default
 /// rather than take a parameter nothing passes through. The band itself, and
 /// the reason it is armed before any `atan2`, live with the shared body.
+///
+/// **The corners are exact only while pcurves are straight.** The ring handed
+/// in is one pcurve start point per edge use, and
+/// [`PCurve`](crate::kernel::topo::carrier::PCurve) is line-only today, so
+/// the chords ARE the edges. The day the reserved 2D arc variant lands, this
+/// seam routes arc uses through
+/// [`geom::contain::ring_contains_edges`](crate::kernel::geom::contain::ring_contains_edges)
+/// — the sweep-corrected sum `TOOL-323` landed — rather than flattening them
+/// to corners a chord sum misreads by up to `2π`.
 fn ring_contains(ring: &[glam::DVec2], p: glam::DVec2) -> Option<bool> {
     // Spelled in full rather than imported: the shared predicate and this seam
     // share a name, and `geom::contain::ring_contains` says at the call site

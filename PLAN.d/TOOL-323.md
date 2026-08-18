@@ -1,4 +1,4 @@
-### TOOL-323 -- Sweep-plus-chord winding correction for ring containment: pcurve-fed rings (`crate/src/kernel/topo/topology.rs#fn heightfield_loop_fan_volume`) sum CHORD angles, so a curved edge spanning more than pi about the query misclassifies before any FlatEdge guard sees it -- name and reserve the correction the FlatEdge D12 checklist (`crate/src/kernel/geom/intersect.rs#enum FlatEdge`) already lists; arc edges exist in test fixtures today (`crate/src/kernel/ops/section.rs#fn a_curved_edge_is_refused_by_name`, `crate/src/kernel/ops/subtract.rs#fn a_curved_edge_is_refused`, `crate/src/kernel/ops/transform.rs#fn arc_edged_solid`)
+### TOOL-323 -- Sweep-plus-chord winding correction for ring containment: pcurve-fed rings (`crate/src/kernel/topo/topology.rs#fn heightfield_loop_fan_volume`) sum CHORD angles, so a curved edge spanning more than pi about the query misclassifies before any FlatEdge guard sees it -- name and reserve the correction the FlatEdge D12 checklist (`crate/src/kernel/geom/intersect.rs#enum FlatEdge`) already lists; arc edges exist in test fixtures today (`crate/src/kernel/ops/section.rs#fn a_curved_edge_is_refused_by_name`, `crate/src/kernel/ops/subtract.rs#fn a_curved_edge_is_refused`, `crate/src/kernel/ops/transform.rs#fn arc_edged_solid`) ... done 2026-08-18 (`zenith.20260818-072258-be0`)
 
 Filed by evaluator on 2026-08-16 via `task.sh file` (TOOL-98) — the
 math-soundness panel (Geometry & predicates seat), chair-verified.
@@ -43,3 +43,28 @@ ring is line-only today.
 naming the sweep contribution in the predicate's contract is what lets a
 future phase un-reserve curved edges without re-litigating containment. D12
 is satisfied by the reservation itself.
+
+**Outcome (2026-08-18, zenith.20260818-072258-be0): implemented, not
+reserved** — the brief's own escape clause, taken because the correction is
+closed form with no new surface beyond the predicate module. The arc-aware
+body is `crate/src/kernel/geom/contain.rs#fn ring_contains_edges` — the same
+two-pass discipline over a ring of `Line`/`Arc` edges (start corner + centre
++ direction; radius derived, end corner held to the circle within `join`) —
+with the sweep contribution in
+`crate/src/kernel/geom/contain.rs#fn arc_turn`: the chord's principal
+`atan2` turn plus `±2π` exactly when the arc–chord lune encloses the query
+(Jordan-loop proof in its doc; the branch cut and the lune's side test read
+the same `cross`, signed zero included, so they cannot disagree — a query on
+the chord is decided, never torn by `2π`). The band measures point-to-arc in
+`crate/src/kernel/geom/contain.rs#fn arc_distance` (radial foot clamped to
+the sweep plus the two ends — checklist item 2's convention, item 6's
+candidate proof). Sub-`join` chords refuse (`2π` of winding hangs on a
+full-circle-vs-null ambiguity below topological resolution), as do
+off-circle end corners and every non-finite input. The `>π` test is the
+pac-man ring (one `3π/2` arc plus two radii): interior query `Inside` by the
+sweep sum, `Outside` by the chord reading — the named misclassification,
+pinned. Line-only callers are untouched; `CurvedProfileEdge`, the pcurve
+enum and the `FlatEdge` crossing arms all stay reserved. The entry points
+carry `cfg_attr(not(test), expect(dead_code))` licences (the
+`cplane::from_parts` pattern) until the reserved arc pcurve mints the first
+production caller.
