@@ -1,4 +1,4 @@
-### TOOL-418 -- Re-point dispatch's two document-fact pushes at Session::set_document_facts (TOOL-290): commands.rs:996-1005 sets display unit and georef by hand, so a third fact wired at the kernel constructor would reach the headless driver and silently not the seat
+### TOOL-418 -- Re-point dispatch's two document-fact pushes at Session::set_document_facts (TOOL-290): commands.rs:996-1005 sets display unit and georef by hand, so a third fact wired at the kernel constructor would reach the headless driver and silently not the seat … done 2026-08-18
 
 Filed by moonbow.20260817-194449-0ed on 2026-08-17 via `task.sh file` (TOOL-98),
 finishing TOOL-290. Deps: TOOL-358 — the ordering edge for `commands.rs`, whose

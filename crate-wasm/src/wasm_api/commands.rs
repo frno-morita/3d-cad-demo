@@ -986,31 +986,28 @@ impl App {
     /// four places a document's unit can change.
     pub(super) fn dispatch(&mut self, event: CommandEvent) -> Settled {
         // The session reads an unsuffixed typed length in the document's
-        // display unit (`1.7`), and this is where it is told what that unit is:
-        // the one path in the app that hands *text* to the parser.
+        // display unit (`1.7`), and the georeference an `m`-prefixed survey
+        // coordinate resolves through (`TOOL-127`) — and this is where it is
+        // told both: the one path in the app that hands *text* to the parser.
+        // `Session::set_document_facts` is the kernel's one-call form of the
+        // *set* of facts input resolution needs (`TOOL-290`), so a fact added
+        // there reaches the seat here with no second call site to forget.
         //
         // **Read from the document per event, not cached and not pushed**, for
-        // [`App::draw_curves`]'s reason one layer up: the unit is a `Document`
-        // fact, so undo, a load, `newDocument` and the `Units` command each
-        // change it by replacing or editing the `Snapshot`, and a session told
-        // at those four sites would be four places to remember and one silent
-        // 1000x error the day a fifth appears. One assignment per keystroke
-        // costs nothing measurable beside parsing the line it precedes.
+        // [`App::draw_curves`]'s reason one layer up: each is a `Document`
+        // fact, so undo, a load, `newDocument`, `Units` and `SiteLocation`
+        // each change it by replacing or editing the `Snapshot`, and a session
+        // told at those sites would be places to remember and one silent
+        // 1000x error the day a fifth appears. One call per keystroke costs
+        // nothing measurable beside parsing the line it precedes. `None`
+        // georef is the honest state and makes the session refuse the
+        // `m`-point naming `SiteLocation`, rather than resolve it against an
+        // identity.
         //
         // [`App::answer`] deliberately does not do this: a click arrives as an
         // `Answer` in metres, already resolved, with no text and no unit to
         // read it in.
-        self.session
-            .set_display_unit(self.state.document.display_unit());
-        // The georeference an `m`-prefixed survey coordinate resolves through
-        // (`TOOL-127`), pushed the same way and for the same reason: it is a
-        // `Document` fact, changed by undo, a load, `newDocument` and
-        // `SiteLocation`, and the session is told it on the one path that hands
-        // text to the parser rather than remembering those four sites. `None`
-        // is the honest state and makes the session refuse the `m`-point
-        // naming `SiteLocation`, rather than resolve it against an identity.
-        self.session
-            .set_georef(self.state.document.georef().cloned());
+        self.session.set_document_facts(&self.state.document);
 
         // Copied out before the destructure below borrows the app: handles,
         // not the things they name.
