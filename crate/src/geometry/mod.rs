@@ -1110,6 +1110,25 @@ fn grid_smooth_normal(
     Vec3::new(-dzdx as f32, -dzdy as f32, 1.0).normalize_or(Vec3::Z)
 }
 
+/// Test-only visibility shim over `grid_smooth_normal` (`TOOL-320`): the
+/// kernel's boundary appendix restates this field in f64, and the
+/// cross-module pin that the two fields shade one surface alike lives in
+/// `kernel/tess.rs`'s tests — `pub(crate)` so that pin reads the production
+/// value rather than a second restatement. Never a production caller: the
+/// interior path above is the only one the display mesh takes.
+#[cfg(test)]
+pub(crate) fn grid_smooth_normal_f32(
+    z: &[f64],
+    cols: usize,
+    rows: usize,
+    i: usize,
+    j: usize,
+    dx: f64,
+    dy: f64,
+) -> Vec3 {
+    grid_smooth_normal(z, cols, rows, i, j, dx, dy)
+}
+
 /// A vertex of the overlay line list: render-space position plus RGBA.
 ///
 /// Colour is per-vertex rather than per-draw so that every overlay in a frame —

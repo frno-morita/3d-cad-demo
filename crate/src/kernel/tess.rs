@@ -5354,4 +5354,159 @@ mod tests {
             "no appendix index names a kept sample — the seam is not shared"
         );
     }
+
+    // -- TOOL-320: the two smooth-normal fields stay one field ---------------
+
+    /// **The row's pin:** the appendix's smooth-normal field (the f64
+    /// restatement inside `heightfield_boundary_mesh`) equals `geometry`'s
+    /// production `grid_smooth_normal` (the f32 field the `GridMesh` draws)
+    /// at every shared sample — so an edit to one field fails here instead of
+    /// shipping silently in the other, which is what the duplication comment
+    /// ("the two must not drift into two shadings of one surface") has so far
+    /// only asked for.
+    ///
+    /// The fixture's 3x3 pyramid slopes at dz/dx = dz/dy = 2 on the flank
+    /// (steeper than 45°, the band the brief's ulp computation is stated
+    /// for), and its nine samples exercise every stencil arm — one interior
+    /// central difference, four edge-midpoint one-sideds in each direction,
+    /// four corner one-sideds. The appendix is read through the production
+    /// entry point on a loop the GridMesh's wholeness test rejects (an L1
+    /// disc of radius 0.1 about the centre, well under the 0.2 half-cell it
+    /// sits inside), so every cell fans and the corner samples appear as
+    /// appendix vertices in the same order the emission walks them. A kept
+    /// sample never reaches an appendix *vertex* — it names the interior's
+    /// buffer slot instead — so the compare is against the GridMesh's
+    /// production value at that slot, which is the quantisation asymmetry
+    /// the brief names: assert within the f32 narrowing band, never bitwise.
+    #[test]
+    fn the_two_smooth_normal_fields_agree_at_shared_samples() {
+        // The appendix's own field, re-evaluated at a grid sample by the
+        // same walk `heightfield_boundary_mesh` opens with: read the loop's
+        // grid back off the face, then central differences in f64.
+        let appendix_field =
+            |grid: &crate::kernel::topo::Heightfield, i: usize, j: usize| -> DVec3 {
+                let (cols, rows) = grid.dimensions();
+                let (dx, dy) = grid.spacing();
+                let z = grid.elevations();
+                let at = |i: usize, j: usize| z[j * cols + i];
+                let dzdx = if i == 0 {
+                    (at(1, j) - at(0, j)) / dx
+                } else if i == cols - 1 {
+                    (at(i, j) - at(i - 1, j)) / dx
+                } else {
+                    (at(i + 1, j) - at(i - 1, j)) / (2.0 * dx)
+                };
+                let dzdy = if j == 0 {
+                    (at(i, 1) - at(i, 0)) / dy
+                } else if j == rows - 1 {
+                    (at(i, j) - at(i, j - 1)) / dy
+                } else {
+                    (at(i, j + 1) - at(i, j - 1)) / (2.0 * dy)
+                };
+                DVec3::new(-dzdx, -dzdy, 1.0).normalize_or(DVec3::Z)
+            };
+
+        // The fan-everything loop: an L1 disc of radius 0.1 about the
+        // pyramid's apex at (0.5, 0.5). Every corner sits 0.4 from the
+        // centre along the axis it shares with it — outside the disc — so
+        // each of the four pieces is the triangle (centre sample, cut, cut)
+        // and every cell is below the wholeness threshold. One piece has
+        // area 0.005, far over the 1e-3 minimum-face gate the swap's
+        // `add_face` ran on the loop's whole 0.02.
+        let outline = [(0.5, 0.6), (0.6, 0.5), (0.5, 0.4), (0.4, 0.5)];
+        let (topo, solid) = clipped_top_solid(&outline);
+        let face = topo_first_face(&topo, solid);
+        let grid = top_grid(&topo, face);
+        let (cols, rows) = grid.dimensions();
+        let (dx, dy) = grid.spacing();
+        let z = grid.elevations();
+
+        let (vertices, indices) = heightfield_boundary_mesh(
+            &topo,
+            face,
+            DisplayStride::EXACT,
+            false,
+            RenderOrigin::ZERO,
+            &tol(),
+        )
+        .expect("the disc-loop appendix builds");
+        // Four cells, one triangle each: every piece is (centre sample, cut,
+        // cut) up to rotation, so each triangle's one kept index names the
+        // interior's slot 4 (the centre sample the pieces share) and the
+        // eight cut vertices are the appendix's — the loop midpoints
+        // emitted twice, once per cell that meets there (`TOOL-129`'s
+        // no-weld rule).
+        assert_eq!(vertices.len(), 8);
+        assert_eq!(indices.len(), 12);
+        let kept_centre = 4u32;
+        assert!(
+            indices
+                .chunks_exact(3)
+                .all(|tri| tri.iter().filter(|&&i| i == kept_centre).count() == 1),
+            "every piece is the centre sample and two cut vertices: {indices:?}"
+        );
+        assert!(
+            indices
+                .chunks_exact(3)
+                .all(|tri| tri.iter().filter(|&&i| i >= 9).count() == 2),
+            "a cut vertex named a kept slot other than the centre's: {indices:?}"
+        );
+
+        // The same sample through the GridMesh's production field — what a
+        // kept-sample corner of a less-cut loop would reuse from the
+        // interior's buffer.
+        let production = |i: usize, j: usize| -> DVec3 {
+            DVec3::from(crate::geometry::grid_smooth_normal_f32(
+                z, cols, rows, i, j, dx, dy,
+            ))
+            .normalize_or(DVec3::Z)
+        };
+        // The band: `grid_smooth_normal`'s f32 narrowing quantises a normal
+        // component to ~3.5 ulp (the brief's hand computation, 1.19e-7), the
+        // f64->f32 emission of the appendix vertex adds another half-ulp of
+        // the same size, and 1e-6 covers both with an order of magnitude to
+        // spare — while a stencil edit (a wrong sign, a dropped factor of
+        // two) moves a component of this fixture's field by ~0.1.
+        for j in 0..rows {
+            for i in 0..cols {
+                let appendix = appendix_field(grid, i, j);
+                let drawn = production(i, j);
+                assert!(
+                    (appendix - drawn).length() < 1e-6,
+                    "sample ({i}, {j}): the appendix's f64 field {appendix} and \
+                     the GridMesh's production field {drawn} shade one surface two ways"
+                );
+            }
+        }
+
+        // And the cut vertices' shading is the appendix field's bilinear
+        // blend, the producer's `corner_normal` — pinned here against the
+        // field re-evaluated at the cell's four samples so this block reads
+        // the producer's contract, not its arithmetic. Every cut vertex of
+        // this loop is a loop-edge midpoint, half a grid step off the
+        // centre on one axis, so its cell and its `(tx, ty)` are closed
+        // form. The loop midpoints are emitted once per cell that meets
+        // there (`TOOL-129`'s no-weld rule): both copies assert alike.
+        for v in &vertices {
+            let (px, py) = (f64::from(v.position[0]), f64::from(v.position[1]));
+            let (ci, cj) = if (px - 0.5).abs() < f64::EPSILON {
+                (1, usize::from(py > 0.5))
+            } else {
+                (usize::from(px > 0.5), 1)
+            };
+            let blend = |i: usize, j: usize| appendix_field(grid, i, j);
+            let (n00, n10) = (blend(ci, cj), blend(ci + 1, cj));
+            let (n11, n01) = (blend(ci + 1, cj + 1), blend(ci, cj + 1));
+            let (tx, ty) = ((px - ci as f64 * dx) / dx, (py - cj as f64 * dy) / dy);
+            let south = n00 + (n10 - n00) * tx;
+            let north = n01 + (n11 - n01) * tx;
+            let expected = (south + (north - south) * ty).normalize_or(DVec3::Z);
+            let drawn = DVec3::from(Vec3::from_array(v.normal)).normalize_or(DVec3::Z);
+            assert!(
+                (drawn - expected).length() < 1e-6,
+                "cut vertex at ({px}, {py}) shades {drawn}, \
+                 the appendix field's bilinear blend gives {expected}"
+            );
+        }
+    }
 }
