@@ -10,9 +10,10 @@ not a return value (~24 statement-position `push` call sites; an `Option`
 return trips `unused_must_use` in files TOOL-326 did not own). Its own doc
 says the reader is "the caller that just recorded a command": today no such
 reader exists. `commands.rs` drives dispatch and formats what the user sees;
-`gumball.rs#fn end_gumball_drag`, `objects.rs` (7 sites) and
-`document.rs#fn adopt_drawing` call `push` directly for drags, imports and
-panel edits, which can truncate the same way. Until something reads the slot, a user whose undo depth shrank learns
+`crate-wasm/src/wasm_api/gumball.rs#fn end_gumball_drag`, `objects.rs`
+(7 sites) and `crate-wasm/src/wasm_api/document.rs#fn adopt_drawing` call
+`push` directly for drags, imports and panel edits, which can truncate the
+same way. Until something reads the slot, a user whose undo depth shrank learns
 it only when a later undo refuses `UndoLimitReached` — the silent-loss shape
 TOOL-326's brief called the point of the notice.
 
