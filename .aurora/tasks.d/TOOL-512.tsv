@@ -1,0 +1,1 @@
+TOOL-512	TOOL-335	crate/examples/perf/baseline_web.tsv	Shadow pass frame budget check, TOOL-436's shape: per-frame cost (ms + draw calls) of the TOOL-412 shadow depth pass on the seeded scene via the D91 headless harness, with/without the fitted light (the identity fallback is the A/B toggle) -- the svalbard committee's unmeasured third-geometry-pass number, taken after the fact
