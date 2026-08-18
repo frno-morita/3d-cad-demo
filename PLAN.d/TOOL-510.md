@@ -6,7 +6,7 @@ Filed by fjelllys.20260818-122421-82e on 2026-08-18 via `task.sh file` (TOOL-98)
 `crate/src/persist/doc.rs#fn encode_checked` validates every referenced solid
 and writes a red one as absent, reporting each quarantine through one
 `log::warn!` line. A `log::warn!` is where a commit refusal used to go —
-`crate-wasm/src/wasm_api/commands.rs:1210` calls that "went to log::warn! and
+`crate-wasm/src/wasm_api/commands.rs` calls that "went to log::warn! and
 nowhere else" — and the panel's own word for this feature was a **dialog**. A
 user whose wall went defective on Move sees nothing: the save "succeeds", the
 geometry is silently missing on reopen, and the one line that could have told
