@@ -9,10 +9,14 @@ layout). It creates a `<canvas>`, hands it to the Rust core, and forwards
 high-level commands. Rust drives its own `requestAnimationFrame` loop, so no
 per-frame work crosses the JS boundary.
 
-> **Status:** a working v0. You can draw, select, transform, undo, save, reopen
-> and export a model. It is not stable — formats and APIs still change without
-> migration. See [`PLAN.md`](./PLAN.md) for the roadmap and decision log, and
-> `./scripts/task.sh status` for what is actually in flight.
+> **Status:** a working v0. You can draw massing solids and walls with hosted
+> door/window openings, organise them on levels and construction planes,
+> import DEM terrain and DXF curves, cut live sections, measure and transform
+> with precision, undo, save, reopen — and export to glTF, OBJ, STL, DXF and
+> IFC. It is not stable — formats and APIs still change without migration.
+> See [`ROADMAP.md`](./ROADMAP.md) for a summary of what has shipped and what
+> is on the horizon, [`PLAN.md`](./PLAN.md) for the full roadmap and decision
+> log, and `./scripts/task.sh status` for what is actually in flight.
 
 ## Conventions
 
@@ -34,23 +38,43 @@ toolbar is a convenience.
 
 - **Drawing** — `Line`, `Polyline`, `Rectangle`, `Circle`, `Box` and
   `ExtrudeCrv`, with rubber-band preview. Commands accept abbreviations
-  (`L`, `rec`) and keyword options.
-- **Precision** — object snaps, plus Ortho and Planar drafting constraints and
-  typed distance/angle entry.
+  (`L`, `rec`) and keyword options (`Height=3.2`, abbreviated `h=3`).
+- **Building elements** — `Wall` along a drawn axis; `Door` and `Window`
+  openings hosted in walls and cut by the planar boolean; named `Level`s
+  unified with construction planes (`CPlane World/3Point/Object/Elevation/Named`);
+  a first parametric slice — `Box Parametric=Yes` mints a derived element that
+  regenerates from an editable recipe — and a quantity-takeoff schedule panel
+  read from the model.
+- **Site** — `ImportTerrain` builds heightfield terrain from an ASCII-grid
+  DEM; `Drape` projects curves onto it; `Contour` and `ContourLabel` cut and
+  label level curves; `SiteLocation` records the georeference (EPSG + datum).
+- **Sections** — `Section` stores named section planes; the cuts draw live in
+  the viewport and land in the 2D plan export.
+- **Precision** — object snaps with typed one-shot overrides, Ortho and Planar
+  drafting constraints, typed distance/angle entry, `Distance`, and display
+  `Units`.
 - **Editing** — click selection (Shift adds, Ctrl/Cmd removes) and marquee
-  selection; a gumball widget whose drag moves objects; `Move`/`Copy`;
+  selection; a gumball widget whose drag is a real model edit (Alt leaves a
+  copy); typed `Move`, `Copy` and `Rotate`; `Trim`, `Extend` and `Offset`;
   per-object delete, hide and show.
-- **History** — undo/redo across the whole document.
+- **History** — undo/redo across the whole document, one record per command.
 - **Documents** — save, load, autosave with crash recovery, and drag-and-drop
   to open.
-- **Export** — glTF/GLB, OBJ, STL, DXF and IFC.
+- **Import** — DXF curves and DEM terrain.
+- **Export** — glTF/GLB, OBJ, STL, DXF (3D model, plus a 2D plan/section
+  drawing), IFC4 (STEP Part 21, stable GlobalIds) and JSON.
 - **Viewing** — perspective/orthographic toggle, standard views, zoom to fit,
-  and a wireframe overlay.
+  a wireframe overlay, a tone-mapped procedural sky, screen-space ambient
+  occlusion, contour rings on terrain — and a `/perf` page with live frame
+  counters.
 
 Every solid is a typed document element built by the kernel: a footprint
 becomes a `Profile`, `kernel::ops::extrude` builds a B-rep solid, a validator
 refuses it if the topology is defective, and only then is it tessellated. The
-JavaScript layer never builds a triangle.
+JavaScript layer never builds a triangle. What it is *not* yet: curved
+surfaces — profiles are straight-segment today (a circle chords at input),
+and cylinders, domes and fillets sit behind typed refusals on the kernel
+ladder (see [`ROADMAP.md`](./ROADMAP.md)).
 
 ## Architecture
 
@@ -63,17 +87,25 @@ northern-lights/
 │   │   ├── kernel/              # PURE: the geometric substrate
 │   │   │   ├── tol.rs           # explicit Tolerance, threaded through everything
 │   │   │   ├── geotrait.rs      # the five geometry traits
-│   │   │   ├── geom/            # line, arc, plane, ray, coords, intersection
-│   │   │   ├── topo/            # B-rep arenas, topology, validator, naming
-│   │   │   ├── ops/             # extrude, transform
+│   │   │   ├── geom/            # line, arc, plane, ray, coords, intersection,
+│   │   │   │                    #   containment
+│   │   │   ├── topo/            # B-rep arenas, carriers, topology, validator,
+│   │   │   │                    #   naming
+│   │   │   ├── ops/             # extrude, subtract, offset, transform,
+│   │   │   │                    #   section, contour, drape, terrain
 │   │   │   └── tess.rs          # B-rep -> MeshData (the f64 -> f32 boundary)
-│   │   ├── model/               # PURE: document, elements, levels, units, georef
+│   │   ├── model/               # PURE: document, elements, curves, levels,
+│   │   │                        #   units, georef, properties, quantities,
+│   │   │                        #   parametric recipes + regeneration
 │   │   ├── command/             # PURE: parser, registry, session, undo history,
-│   │   │   └── tools/           #       constraints, and the drawing tools
+│   │   │   └── tools/           #       constraints, and the tools (draw, wall,
+│   │   │                        #       opening, level, cplane, terrain, trim,
+│   │   │                        #       transform, offset, distance, …)
 │   │   ├── geometry/            # PURE: Vertex/MeshData, triangulation, primitives
 │   │   ├── persist/             # PURE: chunked container, wire format, CRC
-│   │   │   ├── export/          #       glTF, OBJ, STL, DXF, IFC, JSON
-│   │   │   └── import/          #       DXF
+│   │   │   ├── export/          #       glTF, OBJ, STL, DXF, IFC (Part 21),
+│   │   │   │                    #       JSON, 2D plan
+│   │   │   └── import/          #       DXF, DEM
 │   │   ├── camera.rs            # PURE: Z-up orbit camera, persp + ortho
 │   │   ├── cplane.rs  snap.rs   # PURE: construction planes, object snaps,
 │   │   ├── pick.rs    gumball.rs#       picking, transform widget
@@ -94,8 +126,12 @@ northern-lights/
 │   │   │   ├── objects.rs       #   object handles, primitives, seed scene
 │   │   │   ├── document.rs      #   save, load, dirty flag, display unit
 │   │   │   ├── export.rs        #   the export formats
+│   │   │   ├── cplane.rs        #   construction-plane reads
+│   │   │   ├── section_view.rs  #   live section views
+│   │   │   ├── perf.rs          #   frame counters for /perf
 │   │   │   └── mirrors.rs       #   JS-facing twins of pure types
-│   │   └── shaders/{mesh,grid,overlay}.wgsl
+│   │   └── shaders/             # mesh, grid, overlay, background (sky),
+│   │                            #   ssao_prepass, ssao, ssao_blur (WGSL)
 │   └── tests/                   # the WGSL gate
 ├── src/
 │   ├── main.ts                  # mounts the Svelte app
@@ -104,17 +140,20 @@ northern-lights/
 │       ├── aurora/
 │       │   ├── bridge.ts        # typed WASM loader
 │       │   ├── state.svelte.ts  # reactive app state
-│       │   └── persistence.ts   # save/load/autosave plumbing
+│       │   ├── persistence.ts   # save/load/autosave plumbing
+│       │   └── perf.ts          # /perf page plumbing
 │       └── components/
 │           ├── AppShell.svelte      # layout + global keyboard
 │           ├── Viewport.svelte      # canvas, resize, camera input
 │           ├── CommandLine.svelte   # the primary interface
 │           ├── Toolbar.svelte  SnapBar.svelte
 │           ├── ObjectPanel.svelte   FileMenu.svelte
-│           ├── RecoveryPrompt.svelte
+│           ├── SchedulePanel.svelte # quantity-takeoff schedule
+│           ├── PerfPage.svelte      RecoveryPrompt.svelte
 │           └── ui/                  # shadcn-svelte components
 ├── scripts/task.sh              # the task board (see "Parallel development")
 ├── PLAN.d/  SESSIONS.d/         # per-task briefs, per-session logs
+├── ROADMAP.md                   # shipped/horizon summary (generated snapshot)
 └── pkg/                         # wasm-pack output (generated, gitignored)
 ```
 
@@ -133,11 +172,16 @@ module nothing compiles.
 - **Depth buffer** (`Depth32Float`) so overlapping and concave solids resolve
   correctly.
 - **4x MSAA** with resolve, auto-falling back to 1x if the adapter lacks it.
-- Directional key light plus hemispheric ambient, flat-shaded faces.
+- Directional key light plus hemispheric ambient, flat-shaded faces, tone
+  mapped over a **procedural sky** background.
+- **SSAO** — a thin geometry prepass, a metric-radius AO pass and a blur,
+  composited into the ambient term (`ssao*.wgsl`).
 - **Procedural grid** computed in the fragment shader with `fwidth`
   anti-aliasing and distance fade, so lines stay 1 px at any zoom. X axis is
-  red, Y axis green.
-- A separate **overlay** pipeline draws wireframe edges and drawing previews.
+  red, Y axis green. Terrain draws shader-computed **contour rings** the same
+  way.
+- A separate **overlay** pipeline draws wireframe edges, drawing previews and
+  section cuts.
 - Per-object transforms via a dynamic-offset uniform buffer that grows on demand.
 - Full WebGPU `Limits::default()` — *not* the WebGL2 downlevel set, which zeroes
   every compute and storage-buffer limit.
@@ -175,9 +219,12 @@ pnpm dev        # builds the WASM (dev profile) then starts Vite
 | `pnpm build:wasm`         | Build only the Rust core (release) into `pkg/`         |
 | `pnpm build:wasm:dev`     | The same, dev profile                                  |
 | `pnpm test:core`          | `cargo test` — the primary test suite                  |
-| `pnpm test:core:quiet`    | The same suite, per-binary totals only                 |
+| `pnpm test:core:quiet`    | The same suite, per-binary totals + one `TOTAL:` line  |
+| `pnpm check:core`         | Tests + clippy + fmt + wasm32 clippy, quiet            |
 | `pnpm lint:core`          | `cargo clippy -D warnings` + `cargo fmt --check`       |
-| `pnpm typecheck`          | `svelte-check`                                         |
+| `pnpm typecheck`          | `svelte-check` (build `pkg/` first: it reads the generated `.d.ts`) |
+| `pnpm perf:core`          | Kernel perf probes (`perf:core:check` gates a baseline)|
+| `pnpm perf:web`           | Browser frame-perf page (`/perf.html`)                 |
 | `pnpm verify:supply-chain`| Assert the install-time hardening is in force          |
 
 Tests assert **mathematical invariants** — volumes via the divergence theorem,
@@ -201,24 +248,29 @@ config file — verify by running it, never by reading it.
 
 ## Viewport controls
 
+The in-app help panel renders the authoritative tables (`?` on the toolbar);
+this is the summary:
+
 | Input                      | Action                                  |
 | -------------------------- | --------------------------------------- |
-| Drag                       | Orbit                                   |
+| Click                      | Pick, or answer a point prompt (Shift adds, Ctrl/Cmd removes) |
+| Drag on empty space        | Marquee — solid border takes what it encloses, dashed what it touches |
+| Right-drag                 | Orbit (a left drag on an object orbits too) |
 | Middle-drag / Shift+drag   | Pan                                     |
-| Wheel                      | Zoom                                    |
-| Click                      | Select (Shift adds, Ctrl/Cmd removes)   |
-| Drag on empty space        | Marquee select                          |
-| Right-click                | Repeat the last command                 |
+| Wheel                      | Zoom towards the cursor                 |
+| Right-click                | Enter — finish the running command, or repeat the last |
+| Drag a gumball handle      | Move the selection (`Alt` leaves a copy) |
 
 | Key                        | Action                                  |
 | -------------------------- | --------------------------------------- |
 | Type a command name        | Run it — `Tab` completes, `↑`/`↓` recall |
-| `Enter`                    | Repeat the last command when idle       |
-| `Esc`                      | Cancel the running command, then clear  |
+| `Enter`                    | Repeat the last command, or take the prompt's default |
+| `Esc`                      | Cancel the running command; again to deselect |
 | `Delete`                   | Delete the selection                    |
 | `Ctrl`/`Cmd`+`Z`           | Undo                                    |
 | `Ctrl`/`Cmd`+`Shift`+`Z`, `Ctrl`+`Y` | Redo                          |
-| `Ctrl`/`Cmd`+`S`           | Save                                    |
+| `Ctrl`/`Cmd`+`S`           | Save (`Ctrl`+`Shift`+`S` saves as new)  |
+| `F8`                       | Toggle the Ortho constraint             |
 
 The toolbar toggles perspective/orthographic and offers standard view presets —
 orthographic plan and elevation views are the main reason both projections
@@ -238,6 +290,11 @@ started:
 [`PLAN.md`](./PLAN.md) holds the roadmap and decision log. Read `AGENTS.md`
 before contributing — the invariants above are non-negotiable, and violating
 one requires a recorded decision.
+
+[`ROADMAP.md`](./ROADMAP.md) is the human-readable summary of both — what has
+shipped and what the long-term programme is. It is a generated snapshot,
+refreshed by dedicated runs on the user's order; the board and `PLAN.md` stay
+the source of truth, so read it for orientation, never for claims.
 
 ## Adding UI components
 
