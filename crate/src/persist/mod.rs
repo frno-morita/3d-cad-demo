@@ -56,6 +56,14 @@
 //! posture changes, and it crosses to nothing (no wasm export, dev tool only).
 //! The command-line wrapper is `crate/examples/dump.rs`.
 //!
+//! `TOOL-291` added the **canonical form**: [`canonical_bodies`] re-encodes
+//! each body of a topology into a handle-free byte form keyed by its `Body`
+//! name, so two topologies of one lineage compare as geometry rather than as
+//! arena seating — see `topo`'s module header. It is the module's one public
+//! surface that is *not* a file format: nothing decodes the bytes, no chunk
+//! carries them, and no [`SchemaVersion`] governs them. `TOOL-425` is the line
+//! that publishes it, for `TOOL-296`'s out-of-crate driver.
+//!
 //! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
 //! storage (`F3`), and IFC is not written (`F6`). What `F1` adds is one pure
 //! function each way, host-tested, with the properties below.
@@ -208,3 +216,4 @@ pub use import::{
     RetainedEstimate, RetainedVerdict, SkippedEntities, TilePlan, RETAINED_IMPORT_CEILING_BYTES,
     SIZE_WARNING_THRESHOLD_BYTES,
 };
+pub use topo::{canonical_bodies, BodyDelta, CanonicalBodies, CanonicalError};

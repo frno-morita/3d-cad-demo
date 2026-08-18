@@ -726,13 +726,6 @@ fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
 }
 
 // -- the name-keyed canonical form (`TOOL-291`) --------------------------------
-//
-// Everything below is `pub(crate)` and has no in-crate caller yet, which is why
-// each item carries `#[allow(dead_code)]`: the consumers are `Document::diff`'s
-// geometry leg and `aurora-service diff` (`TOOL-296`), and the one line that
-// re-exports this from `persist/mod.rs` — a file this row does not own — is
-// filed as its own row. The `--all-targets` clippy leg sees the tests below and
-// would be satisfied; the wasm32 leg compiles the library alone and would not.
 
 /// Every body in a [`Topology`], keyed by the `Body` [`PersistentName`] it was
 /// born with, as canonical bytes.
@@ -741,31 +734,29 @@ fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
 /// *hash* of each body's bytes rather than the bytes, and a caller that asks
 /// [`CanonicalBodies::bytes`] does not change shape the day the map stores one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) struct CanonicalBodies {
+pub struct CanonicalBodies {
     bodies: BTreeMap<PersistentName, Vec<u8>>,
 }
 
-#[allow(dead_code)]
 impl CanonicalBodies {
     /// The canonical bytes of the body called `name`, if this topology has one.
-    pub(crate) fn bytes(&self, name: PersistentName) -> Option<&[u8]> {
+    pub fn bytes(&self, name: PersistentName) -> Option<&[u8]> {
         self.bodies.get(&name).map(Vec::as_slice)
     }
 
     /// Every body name, in [`PersistentName`] order — so two files' reports come
     /// in one order whatever their arenas look like.
-    pub(crate) fn names(&self) -> impl Iterator<Item = PersistentName> + '_ {
+    pub fn names(&self) -> impl Iterator<Item = PersistentName> + '_ {
         self.bodies.keys().copied()
     }
 
     /// How many bodies this topology holds.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.bodies.len()
     }
 
     /// Whether the topology holds no body at all.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.bodies.is_empty()
     }
 
@@ -781,7 +772,7 @@ impl CanonicalBodies {
     /// [`FeatureId`] mean one feature; a caller comparing two unrelated files
     /// gets "every body added, every body removed" and is not being lied to
     /// about anything except which question it asked.
-    pub(crate) fn compare(&self, later: &Self) -> Vec<(PersistentName, BodyDelta)> {
+    pub fn compare(&self, later: &Self) -> Vec<(PersistentName, BodyDelta)> {
         let mut names: Vec<PersistentName> = self
             .bodies
             .keys()
@@ -813,8 +804,7 @@ impl CanonicalBodies {
 /// Deliberately narrower than `ChangeKind` in `document.rs`: this is the
 /// geometry half only, and a name is all the identity it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum BodyDelta {
+pub enum BodyDelta {
     /// Both sides carry the name, with identical bytes.
     Unchanged,
     /// Both sides carry the name, with different bytes.
@@ -827,8 +817,7 @@ pub(crate) enum BodyDelta {
 
 /// Why a topology has no canonical form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum CanonicalError {
+pub enum CanonicalError {
     /// Two entities of one kind in one body's closure carry one name, so a
     /// name-keyed form cannot say which of them a reference means.
     AliasedName {
@@ -858,8 +847,7 @@ pub(crate) enum CanonicalError {
 /// not it. Linear in the size of the topology, plus the sorts: the bodies'
 /// closures partition the arenas in a valid topology, and each face, edge and
 /// vertex is written once per body that reaches it.
-#[allow(dead_code)]
-pub(crate) fn canonical_bodies(topology: &Topology) -> Result<CanonicalBodies, CanonicalError> {
+pub fn canonical_bodies(topology: &Topology) -> Result<CanonicalBodies, CanonicalError> {
     let mut bodies = BTreeMap::new();
     for (_, solid) in topology.solids().iter() {
         let body = solid.name();
