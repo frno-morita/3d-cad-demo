@@ -1,4 +1,4 @@
-### TOOL-427 -- transform_solid on heightfield solids: verbatim pcurve copy is wrong under quarter turns and move_element never re-validates -- a horizontal Move of terrain corrupts the document silently (measured)
+### TOOL-427 -- transform_solid on heightfield solids: verbatim pcurve copy is wrong under quarter turns and move_element never re-validates -- a horizontal Move of terrain corrupts the document silently (measured) … done 2026-08-18
 
 Filed by tromso.20260817-203731-24a on 2026-08-17 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

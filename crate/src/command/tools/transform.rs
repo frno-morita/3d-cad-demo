@@ -80,7 +80,7 @@ use crate::command::session::{Answer, Prompt};
 use crate::cplane::CPlane;
 use crate::kernel::ops::transform::{copy_solid, transform_solid};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::SolidId;
+use crate::kernel::topo::{validate_solid, SolidId};
 use crate::model::{Document, DrawnCurveId, ElementId, GeometryError};
 use glam::{DAffine3, DVec3};
 
@@ -278,6 +278,18 @@ impl Displace {
 /// builds the image and removes the source, so the element must be re-pointed
 /// before anyone else reads it — which is why the caller's rollback wraps both
 /// halves rather than each.
+///
+/// **The image is re-validated before the element is re-pointed** (`TOOL-427`).
+/// The op repairs every carrier it knows about — `TOOL-426`'s projection and
+/// this row's pcurve remap are what a heightfield motion needs — but the op's
+/// guarantee is only as strong as the last variant it was audited against,
+/// and the failure mode on the far side of a gap is silent: a moved solid
+/// whose image is defective reads as geometry that "just moved", and the
+/// document is corrupted with no refusal anywhere. Re-checking is
+/// [`mint_extrusion`](super::mint::mint_extrusion)'s own rule at the second
+/// place a solid is born. The cost is one validation per moved element; the
+/// rollback above makes refusing *here*, after the image exists, equivalent
+/// to refusing first.
 fn move_element(
     workspace: &mut Workspace<'_>,
     element: ElementId,
@@ -285,6 +297,14 @@ fn move_element(
 ) -> Result<(), ToolError> {
     let solid = solid_of(&workspace.state.document, element)?;
     let image = transform_solid(&mut workspace.state.topology, solid, trans, &workspace.tol)?;
+    let defects = validate_solid(&workspace.state.topology, image, &workspace.tol);
+    if !defects.is_empty() {
+        // As `mint_extrusion`: the image is unreferenced, so removing it
+        // sweeps its whole entity tree, and the caller's rollback restores
+        // the source.
+        workspace.state.topology.remove_solid(image);
+        return Err(ToolError::InvalidSolid(defects.len()));
+    }
     workspace
         .state
         .document
@@ -1461,6 +1481,77 @@ mod tests {
         assert_eq!(bench.state.topology.solids().len(), 1);
         let tol = *bench.state.document.tolerance();
         assert!(validate_solid(&bench.state.topology, image, &tol).is_empty());
+        assert!(bench.state.document.validate().is_empty());
+    }
+
+    /// **The user-reachable shape of TOOL-427's defect: a horizontal `Move`
+    /// of a terrain `Site` element.** Until TOOL-426 and this row the path
+    /// corrupted the document silently — D88 accepted "gumball/Move can edit
+    /// the imported terrain like any authored solid", and `move_element`
+    /// re-pointed the element with no re-validation of the image. The solid
+    /// is built by the production terrain op, so the test's shape is exactly
+    /// the import's; the assertion is that the moved element's solid
+    /// validates clean (and that `move_element`'s new re-check, which would
+    /// have refused with `InvalidSolid` on the corrupted image, passes).
+    #[test]
+    fn a_moved_terrain_site_validates_clean() {
+        use crate::kernel::ops::terrain::build_terrain_solid;
+        use crate::kernel::topo::carrier::Heightfield;
+
+        let mut bench = Bench::default();
+        // A sloped tile, built at origin zero per the import convention
+        // (D100; TOOL-428 lifts it), ring resampled to one-metre chords.
+        let z: Vec<f64> = (0..20)
+            .map(|k| 7.0 + (k % 5) as f64 / 2.0 + (k / 5) as f64 / 4.0)
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 5, 4, z).expect("a grid");
+        let boundary: Vec<glam::DVec2> = [1.0, 2.0, 3.0]
+            .into_iter()
+            .map(|x| glam::DVec2::new(x, 1.0))
+            .chain(
+                [3.0, 2.0, 1.0]
+                    .into_iter()
+                    .map(|x| glam::DVec2::new(x, 2.0)),
+            )
+            .collect();
+        let tol = *bench.state.document.tolerance();
+        let feature = bench.features.issue();
+        let solid = build_terrain_solid(
+            &mut bench.state.topology,
+            &grid,
+            &boundary,
+            Some(6.0),
+            feature,
+            &tol,
+        )
+        .expect("the site plans");
+        let element = bench.state.document.add_element(ElementClass::Site);
+        bench
+            .state
+            .document
+            .element_mut(element)
+            .expect("the element")
+            .set_solid(Some(solid))
+            .expect("a Site takes a solid");
+
+        // Horizontal, off-axis — the displacement class the gumball and the
+        // Move tool both spend.
+        assert_eq!(
+            run::<MoveTool>(
+                &mut bench,
+                elements(&[element]),
+                DVec3::ZERO,
+                DVec3::new(100.0, 50.0, 0.0),
+            ),
+            Ok(Effect::Model),
+            "a moved site is not refused"
+        );
+        let image = bench.solid_of(element);
+        assert_eq!(
+            validate_solid(&bench.state.topology, image, &tol),
+            vec![],
+            "the image validates clean"
+        );
         assert!(bench.state.document.validate().is_empty());
     }
 

@@ -262,12 +262,15 @@ impl Heightfield {
     }
 
     /// `x` extent in metres: `(cols - 1) · dx`, so the u range is `[0, width]`.
-    fn width(&self) -> f64 {
+    ///
+    /// `pub(super)` for [`GridRemap`]'s re-parameterisation arithmetic
+    /// (`TOOL-427`), which is stated in the source's and the image's extents.
+    pub(super) fn width(&self) -> f64 {
         (self.cols - 1) as f64 * self.dx
     }
 
     /// `y` extent in metres.
-    fn depth(&self) -> f64 {
+    pub(super) fn depth(&self) -> f64 {
         (self.rows - 1) as f64 * self.dy
     }
 
@@ -468,6 +471,149 @@ impl Heightfield {
             (sx * self.dx, sx * self.dy)
         };
         Self::new(origin, ndx, ndy, ocols, orows, z)
+    }
+
+    /// How a pcurve drawn on this grid re-parameterises onto the grid's
+    /// image under `trans`, or `None` where [`Self::try_transform_grid`]
+    /// refuses — one column analysis, and this is its second consumer
+    /// (`TOOL-427`).
+    ///
+    /// A heightfield's parameterisation is origin-anchored, so it is
+    /// preserved under the motions that keep both grid senses (translation,
+    /// vertical scale) and **not** under the re-anchoring ones (the axis
+    /// flips and the transposing quarter turns): the image assigns `(u, v)`
+    /// to a different source parameter. A pcurve copied verbatim under those
+    /// motions stops tracing the edge's image — measured 2026-08-17 as
+    /// `PCurveOffEdge` 1.0–2.3 m on every top edge of a quarter-turned
+    /// terrain solid. The returned [`GridRemap`] is the exact
+    /// re-parameterisation, derived from the same axis snap and corner
+    /// selection the re-anchoring above performs, so the two cannot
+    /// disagree: with `W`, `D` the source extents and `W'`, `D'` the
+    /// image's, `moved.subs(u', v') == trans(source.subs(u, v))` holds
+    /// exactly when `(u', v') = remap.apply(u, v)`.
+    pub fn grid_remap(&self, trans: DAffine3, tol: &Tolerance) -> Option<GridRemap> {
+        let m = trans.matrix3;
+        let (x, y, zc) = (m.x_axis, m.y_axis, m.z_axis);
+        let (sx, sy, sz) = (x.length(), y.length(), zc.z);
+        if !(sx.is_finite() && sy.is_finite() && sz.is_finite() && sx > 0.0 && sy > 0.0 && sz > 0.0)
+        {
+            return None;
+        }
+        // The same column shape `try_transform_grid` demands, in the same
+        // order: `M = sxy·Rz ⊕ sz`, nothing else.
+        if !tol.near_zero(x.z)
+            || !tol.near_zero(y.z)
+            || !tol.near_zero(zc.x)
+            || !tol.near_zero(zc.y)
+        {
+            return None;
+        }
+        if (x.dot(y) / (sx * sy)).abs() > tol.angular() {
+            return None;
+        }
+        if (sx / sy - 1.0).abs() > tol.linear() {
+            return None;
+        }
+        let tx = x / sx;
+        let swapped = if tol.near_zero(tx.x.abs() - 1.0) && tol.near_zero(tx.y) {
+            false
+        } else if tol.near_zero(tx.y.abs() - 1.0) && tol.near_zero(tx.x) {
+            true
+        } else {
+            return None;
+        };
+        let ty = y / sy;
+        // The maps below are read off `try_transform_grid`'s own walk:
+        // sample `(si, sj)` of the source becomes image index `(i', j')`
+        // with `si = ci + di·(i' or j')`, `sj = ri + dj·(j' or i')` —
+        // unswapped, `u' = sx·(di·u + ci·dx)`, `v' = sx·(dj·v + ri·dy)`;
+        // swapped, `u' = sx·(di·v + ci·dx)`, `v' = sx·(dj·u + ri·dy)`.
+        // Stated in the extents they become the corner form below.
+        let (w, d) = (self.width(), self.depth());
+        // The extents the flips mirror against, in *image* axes: the image's
+        // u extent is the source's depth when the grid transposes (and its
+        // width otherwise) — and both scale with the motion, which is why
+        // `sx` multiplies here: the maps below are stated in metres.
+        let (wd, dd) = if swapped {
+            (sx * d, sx * w)
+        } else {
+            (sx * w, sx * d)
+        };
+        let (swap, flip_u, flip_v) = if swapped {
+            // With `(ci, ri, di, dj)` `try_transform_grid`'s own corner and
+            // senses, the image's parameters read the source as
+            // `u' = sx·dj·(v − ri·dy)`, `v' = sx·di·(u − ci·dx)`: at
+            // `tx.y > 0` (`dj = −1`) u' mirrors the source's *v* extent
+            // (which is its own u extent, the grid being transposed) and
+            // v' runs with u; at `tx.y < 0` the converse.
+            (true, tx.y > 0.0, tx.y < 0.0)
+        } else {
+            (false, tx.x < 0.0, ty.y < 0.0)
+        };
+        Some(GridRemap {
+            swap,
+            flip_u,
+            flip_v,
+            sxy: sx,
+            width: wd,
+            depth: dd,
+        })
+    }
+}
+
+/// The re-parameterisation of a pcurve drawn on a [`Heightfield`] under a
+/// rigid motion of its grid: source `(u, v)` to image `(u', v')`.
+///
+/// The map is a scaled corner reflection of the parameter box, possibly
+/// with the axes crossed, and no translation — a heightfield parameter is
+/// a *relative* coordinate (`subs` adds the origin), so the motion's
+/// origin lands on the re-anchored grid and what is left here is the
+/// motion's uniform XY scale, the senses, and the transpose. Its one
+/// producer is [`Heightfield::grid_remap`]; its one consumer is
+/// `ops/transform.rs`'s pcurve planning (`TOOL-427`), which remaps a
+/// pcurve's endpoints — the only `PCurve` variant is `Line2`, and this
+/// affine maps a segment to a segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridRemap {
+    /// The axes cross first: `(u', v')` reads the source as `(v, u)` — the
+    /// transposing quarter turns.
+    swap: bool,
+    /// `u'` mirrors the source coordinate it reads against the image's u
+    /// extent: `u' = width − sxy·a` rather than `sxy·a`.
+    flip_u: bool,
+    /// `v'` likewise: `v' = depth − sxy·b` rather than `sxy·b`.
+    flip_v: bool,
+    /// The motion's uniform horizontal scale (a column length of `M`).
+    sxy: f64,
+    /// The image's `u` extent — the source's width, or its depth swapped,
+    /// times `sxy`.
+    width: f64,
+    /// The image's `v` extent.
+    depth: f64,
+}
+
+impl GridRemap {
+    /// The identity map — the parameterisation is preserved. Under it a
+    /// pcurve is carried verbatim, which is what the translation and
+    /// vertical-scale motions reduce to.
+    pub fn is_identity(&self) -> bool {
+        !self.swap && !self.flip_u && !self.flip_v && self.sxy == 1.0
+    }
+
+    /// The image of the source parameter `(u, v)`.
+    pub fn apply(&self, u: f64, v: f64) -> (f64, f64) {
+        let (a, b) = if self.swap { (v, u) } else { (u, v) };
+        let up = if self.flip_u {
+            self.width - self.sxy * a
+        } else {
+            self.sxy * a
+        };
+        let vp = if self.flip_v {
+            self.depth - self.sxy * b
+        } else {
+            self.sxy * b
+        };
+        (up, vp)
     }
 }
 
@@ -1898,6 +2044,68 @@ mod tests {
                 "transposed subs({u}, {v})"
             );
         }
+    }
+
+    /// `grid_remap` is the same motion stated on the parameters: with
+    /// `(u', v') = remap.apply(u, v)`, `moved.subs(u', v')` is exactly
+    /// `trans(source.subs(u, v))` — the identity a pcurve remap leans on,
+    /// pinned off-node where a flipped or mis-walked map disagrees
+    /// measurably. The motions are the re-anchoring test's own.
+    #[test]
+    fn a_heightfields_grid_remap_commutes_with_the_motion() {
+        let t = tol();
+        let grid = Surface::Heightfield(marked());
+        let centre = marked().origin() + DVec3::new(1.05, 0.9, 0.0);
+        let quarter_about_centre = DAffine3::from_translation(centre)
+            * DAffine3::from_rotation_z(FRAC_PI_2)
+            * DAffine3::from_translation(-centre);
+        let motions = [
+            DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0)),
+            DAffine3::from_rotation_z(FRAC_PI_2),
+            DAffine3::from_rotation_z(-FRAC_PI_2),
+            DAffine3::from_rotation_z(std::f64::consts::PI),
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 2.5)),
+            DAffine3::from_scale(DVec3::splat(2.0)) * DAffine3::from_rotation_z(FRAC_PI_2),
+            DAffine3::from_scale(DVec3::new(-1.0, -1.0, 1.0)),
+            quarter_about_centre,
+            DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0))
+                * DAffine3::from_scale(DVec3::new(2.0, 2.0, 2.5))
+                * DAffine3::from_rotation_z(-FRAC_PI_2),
+        ];
+        for trans in motions {
+            let Surface::Heightfield(source) = &grid else {
+                unreachable!()
+            };
+            let remap = source.grid_remap(trans, &t).expect("a rigid motion");
+            let moved = grid.try_transform(trans, &t).expect("the same motion");
+            // Preserved exactly when the map is the identity: both grid
+            // senses survive and the XY scale is 1 — a translation or a
+            // vertical scale. A uniform XY scale preserves the *shape* of
+            // the parameterisation but not its extent, so its map is a
+            // scale, not the identity.
+            let m = trans.matrix3;
+            let identity =
+                m.x_axis.abs_diff_eq(DVec3::X, 1e-15) && m.y_axis.abs_diff_eq(DVec3::Y, 1e-15);
+            assert_eq!(
+                remap.is_identity(),
+                identity,
+                "the parameterisation is preserved exactly when the grid \
+                 keeps both senses: {trans:?}"
+            );
+            for (u, v) in [(0.0, 0.0), (2.1, 1.8), (0.63, 1.26), (1.4, 0.45)] {
+                let (up, vp) = remap.apply(u, v);
+                let expected = trans.transform_point3(grid.subs(u, v));
+                let got = moved.subs(up, vp);
+                assert!(
+                    (got - expected).length() < 1e-9,
+                    "remapped subs({up}, {vp}) = {got:?}, expected {expected:?}, \
+                     remap {remap:?}, under {trans:?}"
+                );
+            }
+        }
+        // Refused exactly where the grid is: one analysis, one answer.
+        let shear = DAffine3::from_cols(DVec3::X, DVec3::new(0.9, 1.0, 0.0), DVec3::Z, DVec3::ZERO);
+        assert!(marked().grid_remap(shear, &t).is_none());
     }
 
     /// The refusal list is the arm's other half: every affine outside the

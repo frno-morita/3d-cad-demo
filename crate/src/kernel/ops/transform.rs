@@ -78,7 +78,7 @@
 //! the same terms. What *is* checked is the part the input decides — see
 //! `AliasedName` below.
 //!
-//! # Pcurves need no arithmetic, and that is a property of `Plane`
+//! # Pcurves survive exactly as far as the parameterisation does
 //!
 //! An [`EdgeUse`]'s [`PCurve`](crate::kernel::topo::PCurve) lives in its face's
 //! *parameter* space, so whether it survives depends on whether the surface's
@@ -91,13 +91,29 @@
 //! ```
 //!
 //! for every affine `T` — the transformed plane assigns the same `(u, v)` to the
-//! image of the point the original assigned it to. Pcurves are therefore copied
-//! verbatim, and a test pins the identity above rather than the copying. The
-//! first surface whose parameterisation is *not* affine-natural (a cylinder's
-//! angular `u`, under a non-uniform scale) will need a pcurve mapped rather than
-//! copied; it will also need a `Surface` variant that does not exist yet, so the
-//! two arrive together — and the mapping belongs beside the variants, as a
-//! `PCurve::try_transform` in `topo/carrier.rs` (`0.4n`), not as a match here.
+//! image of the point the original assigned it to. A pcurve on a plane is
+//! therefore carried verbatim, and a test pins the identity above rather than
+//! the copying.
+//!
+//! [`Heightfield`](crate::kernel::topo::carrier::Heightfield) falsifies the
+//! wider premise this paragraph used to state ("pcurves need no arithmetic"):
+//! its parameterisation is origin-anchored, so it is preserved under a
+//! translation or a vertical scale but **not** under the re-anchoring rigid
+//! motions — the axis flips and the transposing quarter turns
+//! `try_transform_grid` accepts. There the image assigns `(u, v)` to a
+//! *different* source parameter, and a pcurve copied verbatim stops tracing
+//! the edge's image: measured 2026-08-17 as `PCurveOffEdge` 1.0–2.3 m on
+//! every top edge of a quarter-turned terrain solid. The pcurve is remapped
+//! instead, through [`Heightfield::grid_remap`] — the exact
+//! re-parameterisation of the same motion, derived from the same column
+//! analysis as the grid's own re-anchoring, so the two cannot disagree. The
+//! mapping is applied here, per use, rather than as a `PCurve::try_transform`
+//! in `topo/carrier.rs`: a pcurve belongs to an edge use *and* to its face's
+//! surface, and the surface is what the map is a function of — a free
+//! `PCurve::try_transform` would have to be handed the surface anyway, which
+//! is this call site's signature. The first variant beyond `Line2` arrives
+//! with its surface (the roadmap's cylinder) and extends the remap the same
+//! way, beside [`Surface::try_transform`].
 //!
 //! # What it refuses
 //!
@@ -152,13 +168,14 @@
 //! [`Edge`]: crate::kernel::topo::Edge
 //! [`Face`]: crate::kernel::topo::Face
 
+use crate::kernel::geom::Line2;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::{Curve, PCurve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use crate::kernel::topo::id::{FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::{EntityRef, Topology};
-use glam::{DAffine3, DMat3, DVec3};
+use glam::{DAffine3, DMat3, DVec2, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -457,6 +474,51 @@ fn admissible(trans: DAffine3, tol: &Tolerance) -> Result<(), TransformError> {
     Ok(())
 }
 
+/// The pcurve of an edge use on the image face: `pcurve` re-expressed in the
+/// image surface's parameter space.
+///
+/// A plane's parameterisation is preserved by every affine and a
+/// heightfield's by the sense-keeping rigid motions (translation, vertical
+/// scale), so the pcurve is carried **verbatim** in those cases — cloning
+/// is what "the same curve in the same parameter space" costs. Under the
+/// re-anchoring heightfield motions (the axis flips and the transposing
+/// quarter turns) the image assigns `(u, v)` to a different source
+/// parameter, and the pcurve's endpoints are remapped through
+/// [`Heightfield::grid_remap`], the same column analysis as the grid's own
+/// re-anchoring. The only variant is `Line2`, whose image under the remap's
+/// scaled corner reflection is the segment between the remapped endpoints;
+/// the day a second variant lands it arrives with its surface and is remapped
+/// here beside it.
+fn remap_pcurve(
+    pcurve: &PCurve,
+    source_surface: &Surface,
+    surface: &Surface,
+    trans: DAffine3,
+    tol: &Tolerance,
+) -> PCurve {
+    let (Surface::Heightfield(source_grid), Surface::Heightfield(_)) = (source_surface, surface)
+    else {
+        return pcurve.clone();
+    };
+    let Some(remap) = source_grid.grid_remap(trans, tol) else {
+        // Unreachable: the image heightfield exists only because
+        // `try_transform_grid` accepted `trans`, and `grid_remap` decides by
+        // the same column analysis. A verbatim copy is the honest fallback —
+        // it is what every admissible motion's identity case wants anyway.
+        return pcurve.clone();
+    };
+    if remap.is_identity() {
+        return pcurve.clone();
+    }
+    match pcurve {
+        PCurve::Line(line) => {
+            let (su, sv) = remap.apply(line.start.x, line.start.y);
+            let (eu, ev) = remap.apply(line.end.x, line.end.y);
+            PCurve::Line(Line2::new(DVec2::new(su, sv), DVec2::new(eu, ev)))
+        }
+    }
+}
+
 /// `name` re-derived from `feature`, unless `taken` already holds its role — in
 /// which case two entities would carry one name and neither could be resolved.
 ///
@@ -489,8 +551,11 @@ fn remint_one(
 struct PlannedUse {
     edge: EdgeId,
     orientation: Orientation,
-    /// Carried verbatim: a plane's parameterisation is preserved by any affine.
-    /// See the module header.
+    /// The pcurve in the *image* face's parameter space: carried verbatim
+    /// where the surface's parameterisation is preserved (a plane under any
+    /// affine, a heightfield under a sense-keeping rigid motion) and remapped
+    /// through [`Heightfield::grid_remap`] where it is not. See the module
+    /// header.
     pcurve: Option<PCurve>,
 }
 
@@ -624,7 +689,7 @@ impl PlannedGraph {
         self.faces.insert(
             face_id,
             PlannedFace {
-                surface,
+                surface: surface.clone(),
                 orientation: face.orientation(),
                 outer: face.outer(),
                 inners: face.inners().to_vec(),
@@ -632,16 +697,22 @@ impl PlannedGraph {
             },
         );
         for loop_id in face.loops() {
-            self.plan_loop(topo, loop_id, trans, tol)?;
+            self.plan_loop(topo, loop_id, face.surface(), &surface, trans, tol)?;
         }
         Ok(())
     }
 
     /// Plan one loop, its edges and their vertices.
+    ///
+    /// `source_surface` and `surface` are the loop's face's carrier before
+    /// and after the transform — the pcurve remap is a function of the pair,
+    /// not of the loop.
     fn plan_loop(
         &mut self,
         topo: &Topology,
         loop_id: LoopId,
+        source_surface: &Surface,
+        surface: &Surface,
         trans: DAffine3,
         tol: &Tolerance,
     ) -> Result<(), TransformError> {
@@ -659,7 +730,9 @@ impl PlannedGraph {
             .map(|edge_use| PlannedUse {
                 edge: edge_use.edge(),
                 orientation: edge_use.orientation(),
-                pcurve: edge_use.pcurve().cloned(),
+                pcurve: edge_use
+                    .pcurve()
+                    .map(|pcurve| remap_pcurve(pcurve, source_surface, surface, trans, tol)),
             })
             .collect();
         self.loops.insert(loop_id, uses);
@@ -879,6 +952,7 @@ mod tests {
     use super::*;
     use crate::kernel::geom::{Arc, Line3, Plane};
     use crate::kernel::geotrait::ParametricSurface;
+    use crate::kernel::topo::carrier::Heightfield;
     use crate::kernel::topo::id::{FeatureId, NameRole};
     use crate::kernel::topo::test_shapes::{
         add_prism, box_solid, box_with_void, hole, prism, rectangle,
@@ -886,7 +960,7 @@ mod tests {
     use crate::kernel::topo::{validate_solid, NameIndex};
     use glam::{DMat3, DVec2};
     use std::collections::BTreeSet;
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -1307,6 +1381,80 @@ mod tests {
                 (moved.subs(u, v) - expected).length() < 1e-12,
                 "({u}, {v}) moved to {} instead of {expected}",
                 moved.subs(u, v)
+            );
+        }
+    }
+
+    /// **The row's headline (TOOL-427): a heightfield-faced solid under every
+    /// motion `try_transform_grid` accepts validates clean.** The verbatim
+    /// pcurve copy was correct for a plane and for the sense-keeping
+    /// heightfield motions, and wrong for the re-anchoring ones — measured
+    /// 2026-08-17 as `PCurveOffEdge` 1.0–2.3 m on every top edge of a
+    /// quarter-turned terrain solid, the defect a horizontal Move of
+    /// imported terrain carried silently until `TOOL-426` and this row. The
+    /// ring is resampled to one-metre chords so it hugs the bilinear surface
+    /// within `Tolerance::join` under every motion — the same band the
+    /// import path (`F9b`) is required to meet, so this test's solid is
+    /// exactly the shape the site workflow produces.
+    #[test]
+    fn a_heightfield_solid_validates_clean_under_every_grid_motion() {
+        use crate::kernel::ops::terrain::build_terrain_solid;
+
+        let t = tol();
+        // A sloped tile (`z = x/2 + y/4` lifted by 7) so no pcurve
+        // accidentally lands on a grid line and no elevation coincides with
+        // the base plane. The grid origin is zero — the origin-zero
+        // convention (D100) is what `build_terrain_solid` accepts today;
+        // TOOL-428 lifts it.
+        let z: Vec<f64> = (0..20)
+            .map(|k| 7.0 + (k % 5) as f64 / 2.0 + (k / 5) as f64 / 4.0)
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 5, 4, z).expect("a valid grid");
+        // The ring, resampled to one-metre chords (the import rule, which is
+        // what keeps each chord within `join` of the bilinear surface).
+        let boundary: Vec<DVec2> = [1.0, 2.0, 3.0]
+            .into_iter()
+            .map(|x| DVec2::new(x, 1.0))
+            .chain([3.0, 2.0, 1.0].into_iter().map(|x| DVec2::new(x, 2.0)))
+            .collect();
+
+        let centre = DVec3::new(2.0, 1.5, 0.0);
+        let motions = [
+            DAffine3::from_translation(DVec3::new(30.0, -17.0, 2.5)),
+            DAffine3::from_translation(centre)
+                * DAffine3::from_rotation_z(FRAC_PI_2)
+                * DAffine3::from_translation(-centre),
+            DAffine3::from_translation(centre)
+                * DAffine3::from_rotation_z(-FRAC_PI_2)
+                * DAffine3::from_translation(-centre),
+            DAffine3::from_translation(centre)
+                * DAffine3::from_rotation_z(PI)
+                * DAffine3::from_translation(-centre),
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 2.5)),
+            DAffine3::from_translation(DVec3::new(-5.0, 8.0, 1.0))
+                * DAffine3::from_scale(DVec3::new(1.0, 1.0, 3.0)),
+        ];
+        for trans in motions {
+            let mut topo = Topology::new();
+            let solid = build_terrain_solid(
+                &mut topo,
+                &grid,
+                &boundary,
+                Some(6.0),
+                FeatureId::new(1),
+                &t,
+            )
+            .expect("the boundary plans");
+            assert_eq!(
+                validate_solid(&topo, solid, &t),
+                vec![],
+                "fixture under {trans:?}"
+            );
+            let moved = transform_solid(&mut topo, solid, trans, &t).expect("admissible");
+            assert_eq!(
+                validate_solid(&topo, moved, &t),
+                vec![],
+                "a grid motion cannot introduce a defect: {trans:?}"
             );
         }
     }
