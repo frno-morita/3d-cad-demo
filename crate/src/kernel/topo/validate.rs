@@ -3049,6 +3049,382 @@ mod tests {
         .is_none());
     }
 
+    /// The closed-cylinder combinatorial fixture TOOL-440 pins **ahead** of the
+    /// `Surface::Cylinder` variant: one lateral face wrapping the full period,
+    /// whose outer loop meets the seam in exactly one **seam edge**, closed by
+    /// two caps. The shape is the committee's seam-edge convention counted out:
+    ///
+    /// - **V 2** — the seam edge runs base seam-vertex to top seam-vertex;
+    /// - **E 3** — base rim, seam, top rim; the two rims are closed curves on
+    ///   one vertex each, which `Loop`'s first-use-returns closure already
+    ///   represents;
+    /// - **F 3, R 0** — one wrap face, two caps;
+    /// - **chi 2, genus 0** — a sphere, which a closed cylinder is.
+    ///
+    /// The shell must pass `validate_solid` whole: the counts test pins the
+    /// arithmetic, and this test pins that the seam convention is **buildable
+    /// under today's validator with no special case** — every check that could
+    /// mistake the wrap for a fault (two-face edge names, two-face vertex
+    /// names via `NameRole::edge_of`'s general form, the winding walk's
+    /// tangent-plane fallback) is exercised here, not first hit when TOOL-478
+    /// lands the variant. The lateral face rides `Surface::Plane` as a
+    /// stand-in: nothing about the seam convention is planar, but every check
+    /// this module runs is over the combinatorics plus per-face geometry, and
+    /// the geometry checks are re-exercised for real the day the variant
+    /// exists — which is exactly the split this fixture exists to de-risk.
+    ///
+    /// Loop walks (uses in order; `top`/`base` name the rim curves by the cap
+    /// they close):
+    ///
+    /// - wrap face: seam forward, base rim reversed, seam reversed, top rim
+    ///   forward — anticlockwise about its outward normal by the 3D vector
+    ///   area the winding walk computes;
+    /// - base cap: base rim forward, seam forward, top rim reversed, seam
+    ///   reversed (down-face; the walk closes because a one-use ring returns
+    ///   to its start);
+    /// - top cap: base rim forward, seam forward, top rim reversed, seam
+    ///   reversed (up-face, same combinatorics, opposite sense).
+    fn closed_cylinder_seam_fixture() -> (Topology, SolidId) {
+        let tol = tol();
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(1), role);
+        // Face roles: the wrap takes a `Boolean` (nothing sweeps a
+        // full-period wrap in the convention's own arithmetic — a planar
+        // profile edge sweeps a patch bounded by two seam lines, never a
+        // seam edge's two sides), the caps take `Cap`s. One feature carries
+        // the whole fixture, which the edges' generator pairs rely on: the
+        // name check compares *roles*, so the wrap's role must differ from
+        // each cap's or the seam-edge name cannot exist.
+        let wrap = FaceRole::Boolean { operand_face: 0 };
+        let base_cap = FaceRole::Cap(CapEnd::Start);
+        let top_cap = FaceRole::Cap(CapEnd::End);
+        // Geometry: every face stands in as the x = 1 plane (normal `+X`),
+        // which contains all three edges exactly. The rims are POINT curves —
+        // the correct stand-in for a closed rim (a circle subs's every
+        // parameter to the rim plane, and a point does the same), and
+        // deliberately so at one price: `Curve::is_degenerate` reads a point
+        // as zero-length, so `DegenerateCurve` fires twice and the clean
+        // assertion below filters exactly those two — the ONE defect kind a
+        // combinatorial stand-in may carry, named in the assertion rather
+        // than absorbed by a "mostly valid" wording. A chord was tried first:
+        // it keeps the degeneracy check silent and fails `VertexOffCurve` —
+        // its endpoints are not the seam vertex, which a rim's endpoints must
+        // be — and a chord's off-plane bulge fails `LoopOffSurface` besides.
+        // The point curve is the only stand-in whose single deviation is the
+        // one the stand-in geometry genuinely has.
+
+        let mut topo = Topology::new();
+        // Seam vertices. Each meets exactly TWO faces of the shell (the wrap
+        // and one cap — no rim edge starts anywhere but at its own vertex), a
+        // configuration planar B-reps never produce. They carry `Body` — the
+        // one role with NO generators, so the kind check and the generators
+        // comparison both stay silent. An honest `Vertex` name cannot be
+        // built (`vertex_of` refuses below three generators: "two faces meet
+        // in an edge", a limit planar B-reps never hit and a periodic seam
+        // hits at once — TOOL-442 owns the real name), and a wrong-kind
+        // `Edge` name would trip `NameRoleMismatch` and contaminate the
+        // mutant assertions below with a noise defect. The seam convention
+        // this fixture pins does not wait on TOOL-442: the Euler counts and
+        // the loop shapes — the things the convention actually fixes — are
+        // name-independent.
+        let base_v = topo.add_vertex(
+            DVec3::new(1.0, 0.0, 0.0),
+            PersistentName::new(FeatureId::new(1), NameRole::Body),
+        );
+        let top_v = topo.add_vertex(
+            DVec3::new(1.0, 0.0, 4.0),
+            PersistentName::new(FeatureId::new(1), NameRole::Body),
+        );
+        let wrap_plane = |tol: &Tolerance| {
+            Surface::Plane(
+                Plane::new(DVec3::new(1.0, 0.0, 0.0), DVec3::Y, DVec3::Z, tol)
+                    .expect("valid plane"),
+            )
+        };
+        let rim = |at: DVec3| Curve::Line(Line3::new(at, at));
+        let base_rim = topo
+            .add_edge(
+                base_v,
+                base_v,
+                rim(DVec3::new(1.0, 0.0, 0.0)),
+                name(NameRole::edge(base_cap, wrap).expect("distinct faces")),
+            )
+            .expect("live vertices");
+        let seam = topo
+            .add_edge(
+                base_v,
+                top_v,
+                Curve::Line(Line3::new(
+                    DVec3::new(1.0, 0.0, 0.0),
+                    DVec3::new(1.0, 0.0, 4.0),
+                )),
+                // The pair the seam actually joins. Both caps would carry the
+                // same generators, so the name cannot name the third face —
+                // the same two-face limit as the vertices', same TOOL-442.
+                name(NameRole::edge(base_cap, wrap).expect("distinct faces")),
+            )
+            .expect("live vertices");
+        let top_rim = topo
+            .add_edge(
+                top_v,
+                top_v,
+                rim(DVec3::new(1.0, 0.0, 4.0)),
+                name(NameRole::edge(top_cap, wrap).expect("distinct faces")),
+            )
+            .expect("live vertices");
+
+        // Every loop is a degenerate 2-gon walk: use k's end vertex is use
+        // k+1's start, which for the one-vertex rim edges means walking the
+        // rim there and BACK (Forward then Reversed) — the there-and-back
+        // pair is what keeps the vertex walk honest, where a single use of a
+        // closed rim edge would be a spike the winding check refuses to read.
+        // Each cap walks ITS OWN rim forward and back, the seam across, the
+        // OTHER rim forward and back, the seam back: closure holds
+        // use-by-use, the rim is walked in both directions by one face (a
+        // closed curve has no sides to be inconsistent about), and the seam
+        // pairs opposite directions across the two faces it joins.
+        let wrap_loop = topo
+            .add_loop(vec![
+                EdgeUse::new(seam, Orientation::Forward),
+                EdgeUse::new(top_rim, Orientation::Forward),
+                EdgeUse::new(top_rim, Orientation::Reversed),
+                EdgeUse::new(seam, Orientation::Reversed),
+                EdgeUse::new(base_rim, Orientation::Reversed),
+                EdgeUse::new(base_rim, Orientation::Forward),
+            ])
+            .expect("live edges");
+        let base_loop = topo
+            .add_loop(vec![
+                EdgeUse::new(base_rim, Orientation::Forward),
+                EdgeUse::new(base_rim, Orientation::Reversed),
+                EdgeUse::new(seam, Orientation::Forward),
+                EdgeUse::new(top_rim, Orientation::Forward),
+                EdgeUse::new(top_rim, Orientation::Reversed),
+                EdgeUse::new(seam, Orientation::Reversed),
+            ])
+            .expect("live edges");
+        let top_loop = topo
+            .add_loop(vec![
+                EdgeUse::new(top_rim, Orientation::Forward),
+                EdgeUse::new(top_rim, Orientation::Reversed),
+                EdgeUse::new(seam, Orientation::Reversed),
+                EdgeUse::new(base_rim, Orientation::Reversed),
+                EdgeUse::new(base_rim, Orientation::Forward),
+                EdgeUse::new(seam, Orientation::Forward),
+            ])
+            .expect("live edges");
+
+        // All three faces share the one stand-in plane (see above), which
+        // contains all three edges exactly.
+        let wrap_face = topo
+            .add_face(
+                wrap_plane(&tol),
+                Orientation::Forward,
+                wrap_loop,
+                vec![],
+                name(NameRole::Face(wrap)),
+            )
+            .expect("live loop");
+        let base_face = topo
+            .add_face(
+                wrap_plane(&tol),
+                Orientation::Forward,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base_cap)),
+            )
+            .expect("live loop");
+        let top_face = topo
+            .add_face(
+                wrap_plane(&tol),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top_cap)),
+            )
+            .expect("live loop");
+
+        let shell = topo
+            .add_shell(vec![wrap_face, base_face, top_face])
+            .expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+        (topo, solid)
+    }
+
+    /// The counts the committee pinned for the convention — **V 2 E 3 F 3 R 0,
+    /// chi 2, genus 0** — asserted the way `genus_follows_from_the_counts_alone`
+    /// asserts its own: against the arena walk, with the literal stated once as
+    /// open arithmetic (a full period contributes one edge and no vertex), so a
+    /// transposition has nowhere to hide.
+    #[test]
+    fn closed_cylinder_seam_counts_are_a_sphere() {
+        let (topo, solid) = closed_cylinder_seam_fixture();
+        let shell = outer_shell(&topo, solid);
+        let counts = euler_counts(&topo, shell).expect("live");
+        let expected = EulerCounts {
+            vertices: 2,  // seam base + seam top; the wrap adds none
+            edges: 2 + 1, // two rims + the seam
+            faces: 2 + 1, // two caps + the wrap
+            rings: 0,
+        };
+        assert_eq!(counts, expected);
+        assert_eq!(counts.characteristic(), 2);
+        assert_eq!(counts.genus(), Some(0), "a closed cylinder is a sphere");
+    }
+
+    /// The stronger pin: the convention is **adoptable** — a shell built by it
+    /// passes the whole closed-shell validator today except for the *named*
+    /// stand-in noise, which is asserted exhaustively rather than absorbed:
+    /// exactly the two rim `DegenerateCurve`s (the point-curve stand-in's one
+    /// genuine deviation — a real rim is a closed circle, never degenerate)
+    /// and nothing else. Everything the convention could plausibly trip —
+    /// closure, winding, on-surface, manifoldness, orientation, names, the
+    /// link condition, connectedness, Euler — is green, so TOOL-478's variant
+    /// lands on a convention whose combinatorics are already proven rather
+    /// than discovering a two-face-name or winding refusal mid-phase.
+    #[test]
+    fn closed_cylinder_seam_shell_validates_clean() {
+        let (topo, solid) = closed_cylinder_seam_fixture();
+        let defects = validate_solid(&topo, solid, &tol());
+        let degenerate: Vec<&Defect> = defects
+            .iter()
+            .filter(|d| matches!(d, Defect::DegenerateCurve(_)))
+            .collect();
+        assert_eq!(
+            degenerate.len(),
+            2,
+            "exactly the two point-curve rim stand-ins, nothing else: {}",
+            report(&defects)
+        );
+        let shell = outer_shell(&topo, solid);
+        let volume = topo.signed_volume(shell).expect("live");
+        assert!(
+            volume.abs() < 1e-9,
+            "the stand-in is one plane containing every edge: {volume} m3"
+        );
+    }
+
+    /// What the counts test is *for*: mutants of the convention are caught
+    /// where they live. Dropping the wrap loop's second seam use leaves every
+    /// remaining loop closed (seam forward, base rim reversed, top rim forward
+    /// runs base → top → base → top) but the seam becomes a one-use boundary
+    /// edge — caught by the manifoldness check. Duplicating the wrap face (the
+    /// half-patch shape this convention refuses: two lateral faces over the
+    /// same period) keeps every edge two-used but reads **chi 3** — no integer
+    /// genus — because the second wrap face adds one face and nothing else.
+    #[test]
+    fn closed_cylinder_seam_counts_refuse_the_mutants() {
+        let (mut topo, solid) = closed_cylinder_seam_fixture();
+        let shell = outer_shell(&topo, solid);
+        let wrap_face = topo.shell(shell).expect("live").faces()[0];
+        let wrap_loop = topo.face(wrap_face).expect("live").outer();
+
+        // Mutant one: the dropped second seam use. The truncated loop no
+        // longer closes — that is the point, a wrap face that fails to return
+        // to its seam — so the assertion reads the two-uses-on-a-closed-shell
+        // manifoldness count, where the seam's uses drop from two (wrap +
+        // base) to one (base alone), and the `OpenLoop` beside it is the same
+        // truncation read by the closure walk. Both name the fault; the
+        // manifoldness one is the convention's own (an edge of a closed shell
+        // must pair two faces, and the seam no longer does).
+        let short: Vec<EdgeUse> = topo
+            .edge_loop(wrap_loop)
+            .expect("live")
+            .uses()
+            .iter()
+            .take(3)
+            .cloned()
+            .collect();
+        let short_loop = topo.add_loop(short).expect("live edges");
+        let (surface, sense, inners, face_name) = {
+            let face = topo.face(wrap_face).expect("live");
+            (
+                face.surface().clone(),
+                face.orientation(),
+                face.inners().to_vec(),
+                face.name(),
+            )
+        };
+        let mutant = topo
+            .add_face(surface.clone(), sense, short_loop, inners, face_name)
+            .expect("live loop");
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == wrap_face { mutant } else { f })
+            .collect();
+        let mutant_shell = topo.add_shell(swapped).expect("live faces");
+        let defects = validate_shell(&topo, mutant_shell, &tol());
+        let manifold = defects
+            .iter()
+            .filter(|d| matches!(d, Defect::NonManifoldEdge { uses: 5, .. }))
+            .count();
+        assert_eq!(
+            manifold,
+            1,
+            "the seam drops to the base cap's lone use (5 FaceUses minus the \
+             wrap's 4 = 1 face): {}",
+            report(&defects)
+        );
+
+        // Mutant two: the half-patch shape — a second wrap face over the same
+        // loop, carried by a SECOND feature so its name is honest and every
+        // name check stays green (one feature could not mint the twin a
+        // distinct role without making the seam's name a lie; two features is
+        // exactly how a real half-patch split would arrive). Every edge still
+        // pairs two uses, so the local checks pass, and the counts read
+        // V 2 E 3 F 4 → chi 3, which admits no genus.
+        let twin_loop = topo
+            .add_loop(topo.edge_loop(wrap_loop).expect("live").uses().to_vec())
+            .expect("live edges");
+        let twin = topo
+            .add_face(
+                surface,
+                sense,
+                twin_loop,
+                vec![],
+                name_with(
+                    FeatureId::new(2),
+                    NameRole::Face(FaceRole::Boolean { operand_face: 0 }),
+                ),
+            )
+            .expect("live loop");
+        let half_patch_faces: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .copied()
+            .chain([twin])
+            .collect();
+        let half_patch_shell = topo.add_shell(half_patch_faces).expect("live faces");
+        let counts = euler_counts(&topo, half_patch_shell).expect("live");
+        assert_eq!(counts.characteristic(), 3, "one extra face, nothing else");
+        let defects = validate_shell(&topo, half_patch_shell, &tol());
+        let noise = |d: &&Defect| {
+            matches!(
+                d,
+                Defect::DegenerateCurve(_) | Defect::NameRoleMismatch(EntityRef::Vertex(_))
+            )
+        };
+        assert!(
+            defects
+                .iter()
+                .filter(|d| !noise(d))
+                .any(|d| matches!(d, Defect::EulerInconsistent { .. })),
+            "the half-patch shape is refused on the counts alone: {}",
+            report(&defects)
+        );
+    }
+
+    /// `PersistentName::new`, spelled out for the half-patch twin above: the
+    /// fixture's own entities all mint under feature 1 through its `name`
+    /// closure, and the twin deliberately arrives under feature 2.
+    fn name_with(feature: FeatureId, role: NameRole) -> PersistentName {
+        PersistentName::new(feature, role)
+    }
+
     /// The sphere-beside-a-torus counter-example TOOL-188 was filed for: one
     /// shell holding a box's six faces and a holed prism's ten, disjoint. Every
     /// local check passes on it — each edge has two consistently-walked uses —

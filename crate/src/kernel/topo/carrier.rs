@@ -79,6 +79,32 @@ pub enum PCurve {
 /// against this contract because projection onto it is exact for **every** model
 /// point — the unbounded answers a bounded surface cannot give are `None` from
 /// `search_nearest_parameter` outside the grid, never a wrong parameter.
+///
+/// **The periodic-surface seam convention (TOOL-440, decided 2026-08-19 ahead
+/// of the first `Cylinder` variant).** A face on a surface periodic in `u`
+/// (cylinder, cone, later torus) is **one** face whose outer loop wraps the
+/// period, never two half-faces split at the seam. The loop meets the seam in
+/// exactly one **seam edge** whose two uses — one in this loop, one in the
+/// same or an adjacent loop — carry pcurves a full period apart in `u` (the
+/// seam-edge convention every mature B-rep kernel shares; splitting the face
+/// into half-patches was considered and refused, because it floods every
+/// consumer with synthetic faces, edges and vertices that exist in no user's
+/// model). That is the shape `EdgeUse::pcurve` was built for: the slot lives
+/// on the *use*, not the edge (`entity.rs` decision 1), precisely because one
+/// edge's two faces can need two images — and here, because one edge's two
+/// *sides* need two images one period apart. The counts this pins are
+/// recorded at [`Surface::Cylinder`]'s eventual arrival and asserted today in
+/// `validate.rs`'s closed-cylinder fixtures: a full-period cylinder tube
+/// closed by two caps is **V 2, E 3, F 3, R 0, chi 2, genus 0** — the seam
+/// edge contributes one edge and no vertex, and the caps' outer loops run
+/// base seam-vertex → base rim edge → base seam-vertex → seam edge → top rim
+/// edge → top seam-vertex → seam edge. A consumer that cannot walk the wrap
+/// (the winding and containment 2D walks among them) unwraps the ring by the
+/// pcurve pair rather than splitting anything. What is **not** licensed by
+/// this paragraph: the variant itself, its `PCurve::Arc` partner (TOOL-478's
+/// head), and any seam vertex shared by more than two faces (a cone's apex
+/// is a degenerate pole, refused when it arrives rather than generalised
+/// here).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Surface {
     /// A plane, possibly with skew and unequal axes: a face's parameterisation

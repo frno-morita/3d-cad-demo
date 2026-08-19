@@ -294,7 +294,10 @@ typed refusal, per the committee's kernel seat):
   contract, TOOL-446 planar baselines pinned before anything curves.
 - **K1 arc-complete planar** — TOOL-323/TOOL-352 close first, then
   TOOL-478 (arc profiles through extrude+tess+validate, full stop) and
-  TOOL-480 (planar face-split boolean; hip roofs, junctions).
+  TOOL-480 (planar face-split boolean; hip roofs, junctions). The
+  periodic-seam convention TOOL-478 rides (TOOL-440 — done 2026-08-19):
+  one wrap face, one seam edge, per-EdgeUse pcurve pair a period apart;
+  split half-patches refused.
 - **K2 single curvature** (cylinder, cone) — opens on K1's acceptance
   matrix green; **K3 double curvature** (sphere, torus, ellipse —
   TOOL-488 certified iterative distances); **K4 general swept/revolved**
