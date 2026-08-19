@@ -444,47 +444,6 @@ fn uniformity_required_call(expr: &naga::Expression) -> Option<&'static str> {
     }
 }
 
-/// Every expression whose value depends on one of the statements in `block`:
-/// the block's own emitted expressions plus those of nested blocks. Handles
-/// are only defined by an `Emit` dominating their use, so gathering them is
-/// just a walk — no dataflow of its own.
-fn collect_block_expressions(
-    block: &naga::Block,
-    out: &mut Vec<Handle<naga::Expression>>,
-) {
-    for statement in block.iter() {
-        match *statement {
-            naga::Statement::Emit(ref range) => out.extend(range.clone()),
-            naga::Statement::Block(ref inner) => collect_block_expressions(inner, out),
-            naga::Statement::If {
-                condition: _,
-                ref accept,
-                ref reject,
-            } => {
-                // The condition is evaluated in the PARENT's control flow, so
-                // it is not gathered here; the walk that branches on it reads
-                // it directly.
-                collect_block_expressions(accept, out);
-                collect_block_expressions(reject, out);
-            }
-            naga::Statement::Switch { ref cases, .. } => {
-                for case in cases {
-                    collect_block_expressions(&case.body, out);
-                }
-            }
-            naga::Statement::Loop {
-                ref body,
-                ref continuing,
-                ..
-            } => {
-                collect_block_expressions(body, out);
-                collect_block_expressions(continuing, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// The module, viewed for the uniformity walk: the functions arena plus a way
 /// to get each function's analyzer output. `ModuleInfo` indexes regular
 /// functions by handle but keeps entry points in a separate list, so the walk
@@ -516,13 +475,13 @@ impl UniformityModule<'_> {
     }
 }
 
-/// A non-uniform `if`/`switch` condition, kept with the function context it
-/// was evaluated in: expression handles are per-function, so when the walk
-/// crosses a call the condition's function and analysis must travel with it.
+/// A non-uniform `if`/`switch` condition, kept with the function it was
+/// evaluated in: expression handles are per-function, so when the walk
+/// crosses a call the condition's function must travel with it for the
+/// message's span lookups.
 struct Disruptor<'m> {
     condition: Handle<naga::Expression>,
     function: &'m naga::Function,
-    info: &'m FunctionInfo,
     /// Whether the condition's non-uniformity descends from a fragment input,
     /// decided where the condition was evaluated — see `varying_origin` for
     /// why this is computed here and not at the call site.
@@ -550,8 +509,7 @@ fn visit_block<'m>(
                     continue;
                 }
                 for handle in range.clone() {
-                    let Some(call) = uniformity_required_call(&function.expressions[handle])
-                    else {
+                    let Some(call) = uniformity_required_call(&function.expressions[handle]) else {
                         continue;
                     };
                     let span = function.expressions.get_span(handle);
@@ -594,7 +552,6 @@ fn visit_block<'m>(
                     disruptors.push(Disruptor {
                         condition,
                         function,
-                        info,
                         varying: origin_is_varying(function, info, condition),
                     });
                 }
@@ -617,20 +574,12 @@ fn visit_block<'m>(
                     disruptors.push(Disruptor {
                         condition: selector,
                         function,
-                        info,
                         varying: origin_is_varying(function, info, selector),
                     });
                 }
                 for case in cases {
                     visit_block(
-                        source,
-                        module,
-                        function,
-                        info,
-                        &case.body,
-                        disruptors,
-                        visited,
-                        findings,
+                        source, module, function, info, &case.body, disruptors, visited, findings,
                     );
                 }
                 if non_uniform {
@@ -651,36 +600,27 @@ fn visit_block<'m>(
                     source, module, function, info, body, disruptors, visited, findings,
                 );
                 visit_block(
+                    source, module, function, info, continuing, disruptors, visited, findings,
+                );
+            }
+            // The callee's body executes under the CURRENT disruptors.
+            // Recursion is rejected by validation, so the visited set
+            // only guards against re-walking a shared callee — and with
+            // it, against reporting the same defect once per call site.
+            naga::Statement::Call {
+                function: callee, ..
+            } if visited.insert(callee) => {
+                let (callee_function, callee_info) = module.function(callee);
+                visit_block(
                     source,
                     module,
-                    function,
-                    info,
-                    continuing,
+                    callee_function,
+                    callee_info,
+                    &callee_function.body,
                     disruptors,
                     visited,
                     findings,
                 );
-            }
-            naga::Statement::Call {
-                function: callee, ..
-            } => {
-                // The callee's body executes under the CURRENT disruptors.
-                // Recursion is rejected by validation, so the visited set
-                // only guards against re-walking a shared callee — and with
-                // it, against reporting the same defect once per call site.
-                if visited.insert(callee) {
-                    let (callee_function, callee_info) = module.function(callee);
-                    visit_block(
-                        source,
-                        module,
-                        callee_function,
-                        callee_info,
-                        &callee_function.body,
-                        disruptors,
-                        visited,
-                        findings,
-                    );
-                }
             }
             _ => {}
         }

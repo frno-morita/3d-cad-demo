@@ -84,10 +84,11 @@ const SHADOW_BIAS_SLOPE_TEXELS: f32 = 2.5;
 // 2x2 footprint estimate — which at the map's fitted texel size softens the
 // stair-step a single tap leaves on every shadow edge.
 //
-// A face turned AWAY from the sun never reaches this function (the caller's
-// ndotl test): it is in shade by its own orientation — the diffuse term is
-// already zero there — and sampling would read the surface's own depth,
-// which is self-shadow acne no bias can tune away.
+// A face turned AWAY from the sun is sampled too (TOOL-516 made the call
+// unconditional — `textureSampleCompare` requires uniform control flow), but
+// its result is discarded by the caller's select: it is in shade by its own
+// orientation, the diffuse term is already zero there, and its sample reads
+// the surface's own depth — self-shadow acne no bias can tune away.
 fn sun_shadow(world_position: vec3<f32>, ndotl: f32) -> f32 {
     let light_clip = globals.light_view_proj * vec4<f32>(world_position, 1.0);
     // Orthographic: w is 1.0, but divide anyway — the unfitted identity
@@ -270,13 +271,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The hemispheric fill is sky light, which no building occludes from
     // above; AO already covers contact darkening. Gating the ambient half
     // would double-darken — the mud the brief's "no visible acne" line is
-    // really about. Faces turned away from the sun skip the map entirely:
-    // their diffuse is already zero, and sampling there reads the surface's
-    // own depth — self-shadow acne no bias can tune away (see sun_shadow).
-    var shadow = 1.0;
-    if (diffuse > 0.0) {
-        shadow = sun_shadow(in.world_position, diffuse);
-    }
+    // really about. The sample is UNCONDITIONAL: `textureSampleCompare` must
+    // be called from uniform control flow, and the `if (diffuse > 0.0)` this
+    // used to sit inside is non-uniform (diffuse derives from a per-fragment
+    // varying) — the browser rejected the module and the model never drew
+    // (TOOL-516). The orientation guard moves into a select instead: a face
+    // turned away reads fully lit, and its diffuse term is already 0 so the
+    // shadow multiplies out — the standard shadow-map idiom (sample
+    // unconditionally, let the lighting term gate). Sampling a back face is
+    // safe: it reads the surface's own depth, which no bias could tune, so
+    // the select keeps it out of the result.
+    let shadow_raw = sun_shadow(in.world_position, diffuse);
+    let shadow = select(1.0, shadow_raw, diffuse > 0.0);
 
     let h = normalize(l + v);
     let specular = pow(max(dot(n, h), 0.0), SPECULAR_POWER) * SPECULAR_STRENGTH;
