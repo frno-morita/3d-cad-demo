@@ -101,10 +101,15 @@ fn sun_shadow(world_position: vec3<f32>, ndotl: f32) -> f32 {
     // at empty ground beside the model. The unfitted identity frame lands
     // here too — NDC 0 is inside the cube — samples the cleared map, and
     // reads lit for the same reason.
-    if (any(light_ndc.xy < vec2<f32>(-1.0)) || any(light_ndc.xy > vec2<f32>(1.0)) ||
-        light_ndc.z < 0.0 || light_ndc.z > 1.0) {
-        return 1.0;
-    }
+    //
+    // The out-of-frustum test cannot be an early `return` (TOOL-516): the
+    // condition derives from `world_position`, a per-fragment-varying
+    // argument, so the branch is non-uniform and the `textureSampleCompare`
+    // below it would sit in non-uniform control flow — the browser rejects
+    // the module. Compute both branches unconditionally and select instead
+    // (the same idiom as the caller's ndotl guard).
+    let in_frustum = !any(light_ndc.xy < vec2<f32>(-1.0)) && !any(light_ndc.xy > vec2<f32>(1.0)) &&
+        light_ndc.z >= 0.0 && light_ndc.z <= 1.0;
     // NDC [-1, 1] -> uv [0, 1], flipping y: NDC +y is up, texture v grows
     // down. The shadow pass rasterised with the same convention, so this is
     // the one place the flip lives.
@@ -124,7 +129,9 @@ fn sun_shadow(world_position: vec3<f32>, ndotl: f32) -> f32 {
             lit = lit + textureSampleCompare(shadow_map, shadow_sampler, uv + offset, depth);
         }
     }
-    return lit / 9.0;
+    let shadowed = lit / 9.0;
+    // Out of frustum reads LIT (no map to consult); in frustum reads the tap.
+    return select(1.0, shadowed, in_frustum);
 }
 
 // Coverage of the nearest iso-elevation line at `spacing` metres, `width`

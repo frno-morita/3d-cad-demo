@@ -423,6 +423,34 @@ fn origin_is_varying(
     false
 }
 
+/// Whether a block RETURNS — every path through it ends in a `return`, so the
+/// function exits and control never falls out the bottom. Used to detect the
+/// early-exit shape (`if (x) { return …; }`) that puts the rest of the
+/// enclosing block in the condition's control flow: after it, only the
+/// invocations that did NOT take the branch are still running.
+///
+/// `discard` (naga's `Kill`) is deliberately NOT a diverger here. After
+/// `if (x) { discard; }` the surviving fragments all failed `x` and control
+/// reconverges — the standard clip-plane idiom (`mesh.wgsl`'s section cut)
+/// relies on exactly this, and the browser accepts it. Only a `return`,
+/// which removes invocations from the *function* for the rest of its body,
+/// leaves the code below in the branch's control flow. Conservative: a
+/// branch that returns on one side and falls through on the other does NOT
+/// contaminate, matching how the fall-through side reaches the code below.
+fn block_returns(block: &naga::Block) -> bool {
+    match block.iter().last() {
+        Some(naga::Statement::Return { .. }) => true,
+        Some(naga::Statement::Block(inner)) => block_returns(inner),
+        // An `if` whose BOTH sides return also returns from the function (the
+        // `if (a) { return } else { return }` idiom); a fall-through side does
+        // not.
+        Some(naga::Statement::If { accept, reject, .. }) => {
+            block_returns(accept) && block_returns(reject)
+        }
+        _ => false,
+    }
+}
+
 /// Which derivative-needing builtin an [`naga::Expression`] is a call to, if
 /// any. These are the operations WGSL requires to be in uniform control flow
 /// (spec §"uniformity"): anything that samples with an implicit level (and so
@@ -497,11 +525,25 @@ fn visit_block<'m>(
     module: &'m UniformityModule<'m>,
     function: &'m naga::Function,
     info: &'m FunctionInfo,
+    in_entry_point: bool,
     block: &naga::Block,
     disruptors: &mut Vec<Disruptor<'m>>,
     visited: &mut std::collections::BTreeSet<Handle<naga::Function>>,
     findings: &mut Vec<UniformityFinding>,
 ) {
+    // Whether a non-uniform condition here counts as varying-derived. In a
+    // HELPER function the parameter itself may carry a varying from any
+    // caller, and naga cannot prove otherwise — so ANY non-uniform condition
+    // inside a helper is treated as varying (the browser reasons the same
+    // way, which is why it rejected `sun_shadow`'s parameter-derived branch).
+    // In the fragment ENTRY POINT, by contrast, a non-uniform condition can
+    // also arise from a uniform-BUFFER read (the contour pass), which the
+    // browser does NOT enforce — so there the strict `origin_is_varying`
+    // check separates the varying half (enforced) from the buffer half
+    // (exempt).
+    let varying_of = |condition: Handle<naga::Expression>| {
+        !in_entry_point || origin_is_varying(function, info, condition)
+    };
     for statement in block.iter() {
         match *statement {
             naga::Statement::Emit(ref range) => {
@@ -539,7 +581,15 @@ fn visit_block<'m>(
             }
             naga::Statement::Block(ref inner) => {
                 visit_block(
-                    source, module, function, info, inner, disruptors, visited, findings,
+                    source,
+                    module,
+                    function,
+                    info,
+                    in_entry_point,
+                    inner,
+                    disruptors,
+                    visited,
+                    findings,
                 );
             }
             naga::Statement::If {
@@ -552,17 +602,51 @@ fn visit_block<'m>(
                     disruptors.push(Disruptor {
                         condition,
                         function,
-                        varying: origin_is_varying(function, info, condition),
+                        varying: varying_of(condition),
                     });
                 }
                 visit_block(
-                    source, module, function, info, accept, disruptors, visited, findings,
+                    source,
+                    module,
+                    function,
+                    info,
+                    in_entry_point,
+                    accept,
+                    disruptors,
+                    visited,
+                    findings,
                 );
                 visit_block(
-                    source, module, function, info, reject, disruptors, visited, findings,
+                    source,
+                    module,
+                    function,
+                    info,
+                    in_entry_point,
+                    reject,
+                    disruptors,
+                    visited,
+                    findings,
                 );
                 if non_uniform {
                     disruptors.pop();
+                    // Early-exit contamination (TOOL-518): when a non-uniform
+                    // branch RETURNS from the function — one side has a
+                    // trailing `return` — every statement AFTER the `if` runs
+                    // only on the invocations that took the other side, so the
+                    // rest of the block is in non-uniform control flow too,
+                    // even though it is not lexically inside the branch.
+                    // `sun_shadow`'s `if (out of frustum) { return 1.0; }`
+                    // before the PCF loop is exactly this, and the browser
+                    // rejected the module for it. Re-push the disruptor and
+                    // LEAVE it for the rest of the block; the enclosing
+                    // frame's own `pop` discards it at the end.
+                    if block_returns(accept) || block_returns(reject) {
+                        disruptors.push(Disruptor {
+                            condition,
+                            function,
+                            varying: varying_of(condition),
+                        });
+                    }
                 }
             }
             naga::Statement::Switch {
@@ -574,12 +658,20 @@ fn visit_block<'m>(
                     disruptors.push(Disruptor {
                         condition: selector,
                         function,
-                        varying: origin_is_varying(function, info, selector),
+                        varying: varying_of(selector),
                     });
                 }
                 for case in cases {
                     visit_block(
-                        source, module, function, info, &case.body, disruptors, visited, findings,
+                        source,
+                        module,
+                        function,
+                        info,
+                        in_entry_point,
+                        &case.body,
+                        disruptors,
+                        visited,
+                        findings,
                     );
                 }
                 if non_uniform {
@@ -597,10 +689,26 @@ fn visit_block<'m>(
                 // `break if` condition inside it is a branch of its own and
                 // is handled when the walk reaches it.
                 visit_block(
-                    source, module, function, info, body, disruptors, visited, findings,
+                    source,
+                    module,
+                    function,
+                    info,
+                    in_entry_point,
+                    body,
+                    disruptors,
+                    visited,
+                    findings,
                 );
                 visit_block(
-                    source, module, function, info, continuing, disruptors, visited, findings,
+                    source,
+                    module,
+                    function,
+                    info,
+                    in_entry_point,
+                    continuing,
+                    disruptors,
+                    visited,
+                    findings,
                 );
             }
             // The callee's body executes under the CURRENT disruptors.
@@ -616,6 +724,7 @@ fn visit_block<'m>(
                     module,
                     callee_function,
                     callee_info,
+                    false,
                     &callee_function.body,
                     disruptors,
                     visited,
@@ -657,19 +766,61 @@ fn uniform_control_flow_findings(
     let module = UniformityModule { module, info };
     let (function, function_info) = module.fragment_entry_point(name);
     let mut findings = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+
+    // Pass one: the entry point's own control flow. A derivative-needing call
+    // under a non-uniform `if`/`switch` written directly in `fs_main` is the
+    // class-7 defect — `TOOL-412`'s shadow tap behind `if (diffuse > 0.0)`.
     visit_block(
         source,
         &module,
         function,
         function_info,
+        true,
         &function.body,
         &mut Vec::new(),
-        &mut std::collections::BTreeSet::new(),
+        &mut visited,
         &mut findings,
     );
+
+    // Pass two (the blind spot `TOOL-516` surfaced): every function REACHABLE
+    // from the entry point, walked on its own with an EMPTY disruptor stack.
+    // A callee is otherwise visited only once, at its first call site — which
+    // is in uniform control flow whenever the caller guards it correctly — so
+    // a branch INSIDE the callee whose condition derives from a varying
+    // (directly, or through a function argument like `world_position`) is
+    // never re-evaluated. `sun_shadow`'s out-of-frustum early return was
+    // exactly that: the caller sampled unconditionally, yet the browser
+    // rejected the module for the callee's own non-uniform branch. Walking
+    // each reachable body independently catches a varying-derived branch no
+    // matter how the function is called.
+    for (handle, _) in module.module.functions.iter() {
+        if !visited.contains(&handle) {
+            continue;
+        }
+        let (func, func_info) = module.function(handle);
+        let mut inner = Vec::new();
+        visit_block(
+            source,
+            &module,
+            func,
+            func_info,
+            false,
+            &func.body,
+            &mut Vec::new(),
+            &mut std::collections::BTreeSet::new(),
+            &mut inner,
+        );
+        findings.extend(inner);
+    }
+
+    // Pass one and pass two can report the SAME call (a defect visible both
+    // at its call site and inside the callee); dedupe on the call position.
+    let mut seen = std::collections::BTreeSet::new();
     findings
         .into_iter()
         .filter(|finding| finding.varying_origin)
+        .filter(|finding| seen.insert((finding.line, finding.col, finding.call.clone())))
         .collect()
 }
 
@@ -1825,4 +1976,71 @@ fn a_non_uniform_switch_selector_is_a_finding() {
     let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].call, "textureSample / textureSampleBias");
+}
+
+/// The class `TOOL-518` closed: a derivative-needing call AFTER a non-uniform
+/// branch that RETURNS early. The sample is not lexically inside the `if`,
+/// but the early return means only the invocations that did NOT take the
+/// branch reach it — non-uniform control flow, and the browser rejects it.
+/// This is `sun_shadow`'s out-of-frustum shape (user-reported black viewport,
+/// 2026-08-19), and it slipped every prior gate because the call site in
+/// `fs_main` was uniform and the branch lived in the callee.
+#[test]
+fn a_sample_after_a_non_uniform_early_return_is_a_finding() {
+    // The helper holds both the early return and the sample, exactly like
+    // sun_shadow, and the caller is uniform — so only the callee pass can see
+    // it. (Self-contained source rather than `uniformity_fixture`, which only
+    // injects a body and cannot declare the helper.)
+    let source = "struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+}
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+fn shadow_for(n: vec3<f32>, uv: vec2<f32>) -> f32 {
+    if (n.z > 0.0) {
+        return 1.0;
+    }
+    // Only fragments with n.z <= 0.0 reach this sample: non-uniform control
+    // flow over an early return.
+    return textureSampleCompare(shadow_map, shadow_sampler, uv, 0.5);
+}
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let s = shadow_for(normalize(in.world_normal), in.clip_position.xy);
+    return vec4<f32>(s);
+}
+";
+    let (module, info) = parse_and_validate("fixture.wgsl", source);
+    let findings = uniform_control_flow_findings("fixture.wgsl", source, &module, &info);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].call, "textureSampleCompare");
+}
+
+/// The negative half of the early-exit rule: a non-uniform branch that
+/// DISCARDS does NOT contaminate the code after it. After `if (x) { discard;
+/// }` the surviving fragments all failed `x` and control reconverges — the
+/// clip-plane idiom every clip shader uses, and the browser accepts it. If
+/// this ever starts flagging, `mesh.wgsl`'s section cut goes red.
+#[test]
+fn a_sample_after_a_non_uniform_discard_is_clean() {
+    let source = "struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+}
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // Clip plane: fragments behind the cut are discarded, the rest reconverge.
+    if (in.world_position.z < 0.0) {
+        discard;
+    }
+    let s = textureSampleCompare(shadow_map, shadow_sampler, in.clip_position.xy, 0.5);
+    return vec4<f32>(s);
+}
+";
+    let (module, info) = parse_and_validate("fixture.wgsl", source);
+    let findings = uniform_control_flow_findings("fixture.wgsl", source, &module, &info);
+    assert!(findings.is_empty(), "{findings:?}");
 }
