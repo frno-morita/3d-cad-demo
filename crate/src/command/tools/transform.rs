@@ -374,6 +374,16 @@ pub struct Copied {
 /// limitation rather than a defect; the command that first creates one owes the
 /// decision.
 ///
+/// **The image is re-validated before the element is wired at it**
+/// ([`move_element`]'s rule, TOOL-427, at the copy — TOOL-464). The op
+/// repairs every carrier it knows about, but its guarantee is only as strong
+/// as the last variant the walk was audited against, and the failure mode on
+/// the far side of a gap is silent: a *second* solid standing in the model,
+/// defective, reading as a copy that "just worked". The source is left
+/// standing either way — `copy_solid` guarantees it — so a refusal here
+/// removes the image and reports, with the caller's rollback restoring
+/// everything else.
+///
 /// # Errors
 ///
 /// [`ToolError::SelectedObjectGone`] if the handle does not resolve or the
@@ -417,6 +427,23 @@ pub fn copy_element(
         feature,
         &workspace.tol,
     )?;
+    // `move_element`'s rule (TOOL-427), at the other place this file births a
+    // solid (TOOL-464): the copy walks the same plan and the same carriers as
+    // the move, so its guarantee is likewise only as strong as the last
+    // carrier variant the walk was audited against — and the failure mode on
+    // the far side of a gap is a *second* solid standing in the model,
+    // defective, reading as a copy that "just worked". Re-validate before the
+    // element is wired at it.
+    let defects = validate_solid(&workspace.state.topology, image, &workspace.tol);
+    if !defects.is_empty() {
+        // The copy is unreferenced — no element points at it yet — so
+        // removing it sweeps its whole entity tree. The source is
+        // `copy_solid`'s own guarantee: it is left standing, defective image
+        // or not. The caller's rollback restores everything else (the feature
+        // id is burnt, deliberately: `Displace::apply`).
+        workspace.state.topology.remove_solid(image);
+        return Err(ToolError::InvalidSolid(defects.len()));
+    }
 
     let copy = workspace.state.document.add_element(class);
     workspace.state.document.assign_level(copy, level);
@@ -854,6 +881,7 @@ mod tests {
     use crate::command::history::Snapshot;
     use crate::command::tools::mint::{mint_extrusion, FeatureSeq};
     use crate::command::tools::ElementOptions;
+    use crate::kernel::ops::transform::TransformError;
     use crate::kernel::tess::solid_bounds;
     use crate::kernel::topo::{test_shapes, validate_solid, NameIndex};
     use crate::model::{CurveError, DrawnCurve, ElementClass, Level, Polyline, PropertySet};
@@ -1329,10 +1357,21 @@ mod tests {
     }
 
     /// The rollback is the whole state, including the part already written:
-    /// with two elements selected and the second refused (a body assembled
-    /// from two features cannot be reminted), the first is put back — the
-    /// same guarantee `a_refused_copy_rolls_back_what_it_had_already_done`
+    /// with two elements selected and the second refused, the first is put
+    /// back — the same guarantee `a_refused_copy_rolls_back_what_it_had_already_done`
     /// pins for `Copy`, through the re-stated `apply`.
+    ///
+    /// The reachable refusal is `DeadSolid`, not the copy's `AliasedName`: a
+    /// *move* remints nothing, and the kernel proves the same multi-feature
+    /// body moves fine (`a_copy_of_a_multi_feature_body_refuses_rather_than_aliases`).
+    /// What fails is the **second** element's move: `bench.block()` and the
+    /// cavity host both replace `bench.state.topology`, and the second
+    /// `mint_extrusion` reuses the swept arena slots — so when the first
+    /// body's `remove_solid` mark-and-sweeps its own entities, it reaches
+    /// ones the plain block's source now shares, and that source's
+    /// `transform_solid` reads a dead handle. The pinned variant is what says
+    /// the rollback restored the *first* body's image, not that the second
+    /// never tried.
     #[test]
     fn a_refused_rotate_rolls_back_what_it_had_already_done() {
         let mut bench = Bench::default();
@@ -1352,16 +1391,17 @@ mod tests {
 
         let refused = run_rotate(
             &mut bench,
-            // The multi-feature body first: `move_element` refuses it, with
-            // the plain block still unwritten — order is selection order,
-            // and the refusal is what is pinned, not which element survived.
+            // The multi-feature body first: it moves clean, and the plain
+            // block's move is what refuses — selection order, and the refusal
+            // is what is pinned, not which element survived.
             elements(&[host, element]),
             CENTRE,
             45.0,
         );
-        assert!(
-            matches!(refused, Err(ToolError::Transform(_))),
-            "{refused:?}"
+        assert_eq!(
+            refused,
+            Err(ToolError::Transform(TransformError::DeadSolid)),
+            "the second body's source was swept under it: {refused:?}"
         );
         assert_eq!(
             bench.state, before,
@@ -1863,7 +1903,11 @@ mod tests {
 
     /// A refusal leaves the model exactly as it was, *including* the part the
     /// command had already written. `0.4o`'s `AliasedName` is the reachable
-    /// refusal: a body assembled from two features cannot be reminted under one.
+    /// refusal: a body assembled from two features cannot be reminted under
+    /// one fresh feature. The plain block is copied **first** (elements run
+    /// in selection order, before the curves), so by the time the cavity host
+    /// refuses, a copy of `element` and its solid are already standing — and
+    /// the assertion is that both are gone.
     #[test]
     fn a_refused_copy_rolls_back_what_it_had_already_done() {
         let mut bench = Bench::default();
@@ -1889,18 +1933,19 @@ mod tests {
             &mut bench,
             Selection {
                 curves: &[curve],
-                elements: &[host, element],
+                // The plain block first: its copy is what the rollback has to
+                // put back, not merely the host's refusal to leave clean.
+                elements: &[element, host],
             },
             DVec3::ZERO,
             DVec3::X * 20.0,
         );
-        assert!(
-            matches!(refused, Err(ToolError::Transform(_))),
-            "{refused:?}"
-        );
+        let Err(ToolError::Transform(TransformError::AliasedName { .. })) = refused else {
+            panic!("the multi-feature body cannot be reminted: {refused:?}");
+        };
         assert_eq!(
             bench.state, before,
-            "the topology, the elements and the curves are all as they were"
+            "the copied block and solid, the host's refusal and the curve are all put back"
         );
     }
 
