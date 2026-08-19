@@ -13,8 +13,8 @@
 //! shader is caught before the agent that broke it marks the task complete,
 //! not after a push. See PLAN.md under `TOOL-6` for the dependency decision.
 //!
-//! Six failure classes are covered — the three named in `TOOL-6`, the one
-//! `TOOL-18` added, and the two `TOOL-24` closed:
+//! Seven failure classes are covered — the three named in `TOOL-6`, the one
+//! `TOOL-18` added, the two `TOOL-24` closed, and the one `TOOL-515` closed:
 //!
 //! 1. **The shader is not valid WGSL** — `parse_and_validate`.
 //! 2. **A uniform field moved** — WGSL member offsets and struct size are
@@ -28,6 +28,30 @@
 //!    every bound global variable is looked up in `uniforms::UNIFORM_BLOCKS`.
 //! 6. **A vertex attribute of the wrong *format*** — a `vec3<f32>` input fed by
 //!    a four-component attribute, or the reverse.
+//! 7. **A derivative-needing builtin under non-uniform control flow** —
+//!    `textureSampleCompare` (or `textureSample`, `fwidth`, …) called from an
+//!    `if` whose condition is per-fragment. The WGSL spec forbids it and the
+//!    browser rejects the module at `createShaderModule` — but naga's own
+//!    validator does not (`TOOL-515`).
+//!
+//! # Class 7, the one naga will not check for us (`TOOL-515`)
+//!
+//! `TOOL-412` put the sun-shadow PCF tap inside `if (diffuse > 0.0)` in
+//! `mesh.wgsl`, and `diffuse` derives from a per-fragment varying — the exact
+//! non-uniform-control-flow shape class 7 is. Naga's analyzer computes the
+//! uniformity of every expression and knows the rule, but since naga #2515
+//! ("temporarily disable uniformity analysis for the fragment stage",
+//! 2024) the uniformity REQUIREMENT flags on derivative-needing expressions
+//! are zeroed at compile time — so `ValidationFlags::all()` passes the module,
+//! here AND inside `wgpu-core`, and the rejection comes from Dawn/Tint in the
+//! browser instead. The model never drew (user-reported 2026-08-19). Crates.io
+//! tops out at naga 30.0.0, so no pin or upgrade restores the check; upstream
+//! main (naga #2703) proposes reporting it as a *warning*, which this gate
+//! could not fail on either. Class 7 is therefore checked here:
+//! [`uniform_control_flow_findings`] runs naga's own per-expression uniformity
+//! analysis (kept for texture/sampler pairing and compute-stage barriers, so
+//! the hard part is naga's and stays current) and walks the statement tree
+//! itself, tracking which `if`/`switch` conditions are non-uniform.
 //!
 //! # The last blind half (`TOOL-24`)
 //!
@@ -90,8 +114,8 @@ use aurora::uniforms::{
     Globals, ObjectData, ResourceKind, VertexLayout, MESH_VERTEX_LAYOUT, OVERLAY_VERTEX_LAYOUT,
     RESOURCE_BINDINGS, UNIFORM_BLOCKS,
 };
-use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::{Binding, Module, ScalarKind, StructMember, TypeInner};
+use naga::valid::{Capabilities, FunctionInfo, ModuleInfo, ValidationFlags, Validator};
+use naga::{Binding, Handle, Module, ScalarKind, StructMember, TypeInner};
 
 /// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
 /// share one build cache, and cargo reuses a content-identical test binary
@@ -276,7 +300,11 @@ fn parse_fixture(source: &str) -> Module {
 /// Parse and validate one shader, panicking with naga's span-annotated
 /// diagnostic on failure. The diagnostic is the whole point: `unwrap` on a
 /// `ParseError` prints a byte offset and nothing else.
-fn parse_and_validate(name: &str, source: &str) -> Module {
+///
+/// The returned [`ModuleInfo`] is the validator's analysis output: the
+/// class-7 check (`TOOL-515`) reads its per-expression uniformity, so the
+/// real shaders below validate once, not twice.
+fn parse_and_validate(name: &str, source: &str) -> (Module, ModuleInfo) {
     let module = match naga::front::wgsl::parse_str(source) {
         Ok(module) => module,
         Err(e) => panic!("{name} is not valid WGSL:\n{}", e.emit_to_string(source)),
@@ -286,13 +314,423 @@ fn parse_and_validate(name: &str, source: &str) -> Module {
     // that matter most here. `Capabilities::default()` is the WebGPU baseline:
     // validating with `all()` would accept features the browser will reject.
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::default());
-    if let Err(e) = validator.validate(&module) {
-        panic!(
+    let info = match validator.validate(&module) {
+        Ok(info) => info,
+        Err(e) => panic!(
             "{name} failed WGSL validation:\n{}",
             e.emit_to_string(source)
-        );
+        ),
+    };
+    (module, info)
+}
+
+// ---------------------------------------------------------------------------
+// Failure class 7: non-uniform control flow over a derivative-needing call
+// (`TOOL-515`; the header's "Class 7" section says why naga cannot be asked
+// to do this).
+// ---------------------------------------------------------------------------
+
+/// One derivative-needing call under non-uniform control flow, as a
+/// `(line, column)` pair into the shader's source — the same numbering an
+/// editor shows.
+#[derive(Debug, PartialEq, Eq)]
+struct UniformityFinding {
+    line: u32,
+    col: u32,
+    /// The call site: `textureSampleCompare`, `fwidth`, …
+    call: String,
+    /// The non-uniform condition the call sits under: the text of the `if` or
+    /// `switch` selector, as the author wrote it.
+    condition: String,
+    /// Whether the condition's non-uniformity descends from a fragment input
+    /// (`in.<member>`) rather than only from buffer reads. This is what the
+    /// class-7 filter keeps: the browser enforces the varying half of the
+    /// uniformity rule and not the buffer half (see the driver's exemption).
+    varying_origin: bool,
+}
+
+/// Byte offset -> 1-based `(line, column)`, the shape a compiler message
+/// takes and a test can assert on.
+fn line_col(source: &str, offset: usize) -> (u32, u32) {
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for byte in source.bytes().take(offset) {
+        if byte == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
     }
-    module
+    (line, col)
+}
+
+/// The text of `expr`, or `"<unknown span>"` when the parser recorded no span
+/// for it. `expr_span` is a byte range into `source`, so this is the WGSL the
+/// author wrote, not a reconstruction.
+fn expr_text(source: &str, expr_span: &naga::Span) -> String {
+    source
+        .get(expr_span.to_range().unwrap_or(0..0))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("<unknown span>")
+        .to_owned()
+}
+
+/// What naga's analyzer traced an expression's non-uniformity back to, as
+/// source text — typically the fragment input the condition's value descends
+/// from. Returns `None` for a uniform expression, which callers have already
+/// filtered out.
+///
+/// The chain ends at the value's producer: a varying read comes out as the
+/// member access (`in.world_normal`), the useful name. A value read from a
+/// uniform buffer comes out as the bare argument (`globals`) — which IS the
+/// truthful origin: uniform-buffer reads are per-invocation values (WGSL
+/// cannot prove two invocations in a derivative quad see the same bytes), so
+/// a condition over them is non-uniform even though the value is the
+/// author's. The message says so rather than inventing a varying.
+/// Whether a condition's non-uniformity descends from a fragment input — the
+/// half of the uniformity rule the browser enforces (see the driver's
+/// exemption). Walks the analyzer's origin chain looking for the entry
+/// point's input argument. The chain is not always well-founded in naga 30:
+/// a condition over uniform-buffer reads can arrive as a **cycle of
+/// `LocalVariable` handles pointing at each other** (measured on `mesh.wgsl`'s
+/// contour branch, `object.flags.x > 0.5 && globals.contour.x > 0.0`) — an
+/// artifact the origin was never meant to be read from, since naga #2515 made
+/// it dead code upstream. That shape contains no fragment input, so the
+/// bound returns `false` for it, which is the right answer by the same
+/// reasoning the exemption applies.
+fn origin_is_varying(
+    function: &naga::Function,
+    info: &FunctionInfo,
+    condition: Handle<naga::Expression>,
+) -> bool {
+    // Bound the walk: a chain this long is the artifact above, and an
+    // unbounded walk on it would hang `done` rather than fail it.
+    let mut handle = condition;
+    for _ in 0..function.expressions.len() {
+        if matches!(
+            function.expressions[handle],
+            naga::Expression::FunctionArgument(_)
+        ) {
+            return true;
+        }
+        let Some(next) = info[handle].uniformity.non_uniform_result else {
+            return false;
+        };
+        handle = next;
+    }
+    false
+}
+
+/// Which derivative-needing builtin an [`naga::Expression`] is a call to, if
+/// any. These are the operations WGSL requires to be in uniform control flow
+/// (spec §"uniformity"): anything that samples with an implicit level (and so
+/// needs screen-space derivatives, comparison sampling included) or computes
+/// a derivative outright.
+fn uniformity_required_call(expr: &naga::Expression) -> Option<&'static str> {
+    match *expr {
+        naga::Expression::ImageSample {
+            level: naga::SampleLevel::Auto | naga::SampleLevel::Zero,
+            depth_ref: Some(_),
+            ..
+        } => Some("textureSampleCompare"),
+        naga::Expression::ImageSample {
+            level: naga::SampleLevel::Auto | naga::SampleLevel::Zero,
+            ..
+        } => Some("textureSample / textureSampleBias"),
+        naga::Expression::Derivative { .. } => Some("dpdx / dpdy / fwidth"),
+        _ => None,
+    }
+}
+
+/// Every expression whose value depends on one of the statements in `block`:
+/// the block's own emitted expressions plus those of nested blocks. Handles
+/// are only defined by an `Emit` dominating their use, so gathering them is
+/// just a walk — no dataflow of its own.
+fn collect_block_expressions(
+    block: &naga::Block,
+    out: &mut Vec<Handle<naga::Expression>>,
+) {
+    for statement in block.iter() {
+        match *statement {
+            naga::Statement::Emit(ref range) => out.extend(range.clone()),
+            naga::Statement::Block(ref inner) => collect_block_expressions(inner, out),
+            naga::Statement::If {
+                condition: _,
+                ref accept,
+                ref reject,
+            } => {
+                // The condition is evaluated in the PARENT's control flow, so
+                // it is not gathered here; the walk that branches on it reads
+                // it directly.
+                collect_block_expressions(accept, out);
+                collect_block_expressions(reject, out);
+            }
+            naga::Statement::Switch { ref cases, .. } => {
+                for case in cases {
+                    collect_block_expressions(&case.body, out);
+                }
+            }
+            naga::Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                collect_block_expressions(body, out);
+                collect_block_expressions(continuing, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The module, viewed for the uniformity walk: the functions arena plus a way
+/// to get each function's analyzer output. `ModuleInfo` indexes regular
+/// functions by handle but keeps entry points in a separate list, so the walk
+/// carries both behind one lookup.
+struct UniformityModule<'m> {
+    module: &'m Module,
+    info: &'m ModuleInfo,
+}
+
+impl UniformityModule<'_> {
+    fn function(&self, handle: Handle<naga::Function>) -> (&naga::Function, &FunctionInfo) {
+        (&self.module.functions[handle], &self.info[handle])
+    }
+
+    /// The fragment entry point and its analysis — class 7 is a
+    /// fragment-stage rule (the browser enforces it there; a vertex stage has
+    /// no derivatives to compute and compute uniformity is naga-checked).
+    /// Panics when the module has none: the gate's other tests already
+    /// require `fs_main`, so reaching here without one is a broken gate, not
+    /// a shader to skip.
+    fn fragment_entry_point(&self, name: &str) -> (&naga::Function, &FunctionInfo) {
+        self.module
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.stage == naga::ShaderStage::Fragment)
+            .map(|(i, ep)| (&ep.function, self.info.get_entry_point(i)))
+            .unwrap_or_else(|| panic!("{name} has no fragment entry point"))
+    }
+}
+
+/// A non-uniform `if`/`switch` condition, kept with the function context it
+/// was evaluated in: expression handles are per-function, so when the walk
+/// crosses a call the condition's function and analysis must travel with it.
+struct Disruptor<'m> {
+    condition: Handle<naga::Expression>,
+    function: &'m naga::Function,
+    info: &'m FunctionInfo,
+    /// Whether the condition's non-uniformity descends from a fragment input,
+    /// decided where the condition was evaluated — see `varying_origin` for
+    /// why this is computed here and not at the call site.
+    varying: bool,
+}
+
+/// The class-7 findings under `block`, walking into branches. `disruptors`
+/// stacks the non-uniform conditions of the enclosing `if`/`switch`
+/// statements; a call needs uniform control flow when ANY of them is live.
+#[allow(clippy::too_many_arguments)]
+fn visit_block<'m>(
+    source: &str,
+    module: &'m UniformityModule<'m>,
+    function: &'m naga::Function,
+    info: &'m FunctionInfo,
+    block: &naga::Block,
+    disruptors: &mut Vec<Disruptor<'m>>,
+    visited: &mut std::collections::BTreeSet<Handle<naga::Function>>,
+    findings: &mut Vec<UniformityFinding>,
+) {
+    for statement in block.iter() {
+        match *statement {
+            naga::Statement::Emit(ref range) => {
+                if disruptors.is_empty() {
+                    continue;
+                }
+                for handle in range.clone() {
+                    let Some(call) = uniformity_required_call(&function.expressions[handle])
+                    else {
+                        continue;
+                    };
+                    let span = function.expressions.get_span(handle);
+                    let (line, col) = line_col(source, span.to_range().map_or(0, |r| r.start));
+                    // The message and the exemption both read the INNERMOST
+                    // non-uniform condition — the one the author wrote closest
+                    // to the call. Its varying-ness was decided in ITS OWN
+                    // function (expression handles are per-function), never
+                    // through a call result: the analyzer merges a branch's
+                    // uniformity into the callee's, so the call's own value
+                    // would point back at the condition itself.
+                    let disruptor = disruptors.last().expect("checked above");
+                    findings.push(UniformityFinding {
+                        line,
+                        col,
+                        call: call.to_owned(),
+                        varying_origin: disruptor.varying,
+                        condition: format!(
+                            "`{}`",
+                            expr_text(
+                                source,
+                                &disruptor.function.expressions.get_span(disruptor.condition)
+                            ),
+                        ),
+                    });
+                }
+            }
+            naga::Statement::Block(ref inner) => {
+                visit_block(
+                    source, module, function, info, inner, disruptors, visited, findings,
+                );
+            }
+            naga::Statement::If {
+                condition,
+                ref accept,
+                ref reject,
+            } => {
+                let non_uniform = info[condition].uniformity.non_uniform_result.is_some();
+                if non_uniform {
+                    disruptors.push(Disruptor {
+                        condition,
+                        function,
+                        info,
+                        varying: origin_is_varying(function, info, condition),
+                    });
+                }
+                visit_block(
+                    source, module, function, info, accept, disruptors, visited, findings,
+                );
+                visit_block(
+                    source, module, function, info, reject, disruptors, visited, findings,
+                );
+                if non_uniform {
+                    disruptors.pop();
+                }
+            }
+            naga::Statement::Switch {
+                selector,
+                ref cases,
+            } => {
+                let non_uniform = info[selector].uniformity.non_uniform_result.is_some();
+                if non_uniform {
+                    disruptors.push(Disruptor {
+                        condition: selector,
+                        function,
+                        info,
+                        varying: origin_is_varying(function, info, selector),
+                    });
+                }
+                for case in cases {
+                    visit_block(
+                        source,
+                        module,
+                        function,
+                        info,
+                        &case.body,
+                        disruptors,
+                        visited,
+                        findings,
+                    );
+                }
+                if non_uniform {
+                    disruptors.pop();
+                }
+            }
+            naga::Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                // A loop's body is one control-flow construct: the whole body
+                // repeats or none of it does, so the body's control flow is as
+                // uniform as the construct's own context. A non-uniform
+                // `break if` condition inside it is a branch of its own and
+                // is handled when the walk reaches it.
+                visit_block(
+                    source, module, function, info, body, disruptors, visited, findings,
+                );
+                visit_block(
+                    source,
+                    module,
+                    function,
+                    info,
+                    continuing,
+                    disruptors,
+                    visited,
+                    findings,
+                );
+            }
+            naga::Statement::Call {
+                function: callee, ..
+            } => {
+                // The callee's body executes under the CURRENT disruptors.
+                // Recursion is rejected by validation, so the visited set
+                // only guards against re-walking a shared callee — and with
+                // it, against reporting the same defect once per call site.
+                if visited.insert(callee) {
+                    let (callee_function, callee_info) = module.function(callee);
+                    visit_block(
+                        source,
+                        module,
+                        callee_function,
+                        callee_info,
+                        &callee_function.body,
+                        disruptors,
+                        visited,
+                        findings,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Failure class 7: every derivative-needing call in the fragment stage that
+/// sits under a non-uniform `if`/`switch` condition. This is the check the
+/// browser runs at `createShaderModule` and naga's validator does not
+/// (`TOOL-515`, naga #2515) — so `parse_and_validate` above passes a module
+/// the browser then rejects, which is exactly how `TOOL-412`'s shadow tap
+/// landed and drew nothing.
+///
+/// The heavy lifting stays naga's: whether an expression is uniform is the
+/// analyzer's per-expression output, which naga still computes for every
+/// module (texture/sampler pairing and compute-stage uniformity read it).
+/// What this adds is the part naga #2515 turned off — walking the control
+/// flow and refusing when a derivative-needing call sits under it.
+///
+/// One exemption, carved out by hand and deliberately NOT delegated to naga:
+/// a condition non-uniform ONLY through uniform-buffer reads (`globals`,
+/// `object`) passes. The spec conservatively treats every buffer read as
+/// per-invocation, and so does the analyzer — but the browser does not
+/// enforce that half, and the project's contour pass branches on uploaded
+/// data over an `fwidth`. The varying half — the class `TOOL-412` hit and
+/// the browser enforces — is fully checked, and `UniformityFinding` records
+/// which half a condition is on.
+fn uniform_control_flow_findings(
+    name: &str,
+    source: &str,
+    module: &Module,
+    info: &ModuleInfo,
+) -> Vec<UniformityFinding> {
+    let module = UniformityModule { module, info };
+    let (function, function_info) = module.fragment_entry_point(name);
+    let mut findings = Vec::new();
+    visit_block(
+        source,
+        &module,
+        function,
+        function_info,
+        &function.body,
+        &mut Vec::new(),
+        &mut std::collections::BTreeSet::new(),
+        &mut findings,
+    );
+    findings
+        .into_iter()
+        .filter(|finding| finding.varying_origin)
+        .collect()
 }
 
 /// The members and total byte size of a named WGSL struct.
@@ -699,9 +1137,35 @@ fn every_shader_is_valid_wgsl() {
 }
 
 #[test]
+fn no_shader_calls_a_derivative_needing_builtin_under_non_uniform_control_flow() {
+    // Failure class 7 (`TOOL-515`). The browser rejects such a module at
+    // `createShaderModule`; naga's validator does not, so without this test
+    // the defect is first seen as a black viewport — which is how `TOOL-412`'s
+    // shadow tap landed. All real shaders pass today; the fixtures below
+    // prove the check can fire.
+    for (name, source) in shader_sources() {
+        let (module, info) = parse_and_validate(&name, &source);
+        let findings = uniform_control_flow_findings(&name, &source, &module, &info);
+        assert!(
+            findings.is_empty(),
+            "{name}: WGSL requires uniform control flow for derivative-needing \
+             calls, and the browser enforces it at createShaderModule:\n\n{}",
+            findings
+                .iter()
+                .map(|f| format!(
+                    "  {}:{}: `{}` under the non-uniform condition {}",
+                    f.line, f.col, f.call, f.condition
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
+
+#[test]
 fn every_shader_declares_the_entry_points_the_renderer_asks_for() {
     for (name, source) in shader_sources() {
-        let module = parse_and_validate(&name, &source);
+        let (module, _info) = parse_and_validate(&name, &source);
         for (entry, stage) in ENTRY_POINTS {
             let found = module
                 .entry_points
@@ -785,7 +1249,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
 
     let mut compared = 0usize;
     for (name, source) in shader_sources() {
-        let module = parse_and_validate(&name, &source);
+        let (module, _info) = parse_and_validate(&name, &source);
         let declared = declared_uniform_blocks(&name);
 
         for UniformLayout {
@@ -864,7 +1328,7 @@ fn wgsl_vertex_inputs_match_the_vertex_layout_the_pipeline_binds() {
     let mut findings = Vec::new();
 
     for (name, source) in shader_sources() {
-        let module = parse_and_validate(&name, &source);
+        let (module, _info) = parse_and_validate(&name, &source);
         let check = attribute_findings(&name, &module, bound_vertex_layout(&name));
         compared += check.compared;
         findings.extend(check.findings);
@@ -899,7 +1363,7 @@ fn wgsl_bind_slots_match_the_pipeline_layout() {
     let mut findings = Vec::new();
 
     for (name, source) in shader_sources() {
-        let module = parse_and_validate(&name, &source);
+        let (module, _info) = parse_and_validate(&name, &source);
         let check = bind_slot_findings(&name, &module);
         bound += check.bound;
         findings.extend(check.findings);
@@ -1170,7 +1634,7 @@ fn the_two_checks_bite_on_the_real_shaders_and_not_only_on_fixtures() {
 
     // The real module against the wrong buffer: `mesh.wgsl` reads three
     // three-float attributes, the overlay buffer supplies a vec3 and a vec4.
-    let module = parse_and_validate(name, source);
+    let (module, _info) = parse_and_validate(name, source);
     let findings = attribute_findings(name, &module, &OVERLAY_VERTEX_LAYOUT).findings;
     assert!(
         findings.iter().any(|f| f.contains("@location(1) reads 3")),
@@ -1199,4 +1663,226 @@ fn the_two_checks_bite_on_the_real_shaders_and_not_only_on_fixtures() {
         findings[0].contains("@group(1) @binding(3)"),
         "{findings:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the class-7 check `TOOL-515` added
+//
+// Every real shader is clean today, so — exactly as with the `TOOL-24` checks
+// above — each direction is provoked with synthetic WGSL. The fixtures share
+// one shape: a fragment stage with a per-fragment varying (`in.world_normal`)
+// and a depth texture / comparison sampler pair, `mesh.wgsl`'s shadow-receive
+// machinery reduced to the two lines the check reads.
+// ---------------------------------------------------------------------------
+
+/// A fragment stage over a varying, with `body` as its statements. The
+/// varying is what makes a condition non-uniform; the bindings let the
+/// sampling calls validate. `extra_decls` carries any helper function a
+/// fixture needs.
+fn uniformity_fixture(extra_decls: &str, body: &str) -> (String, Module, ModuleInfo) {
+    let source = format!(
+        "struct VertexOutput {{
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+}}
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+@group(0) @binding(2) var surface: texture_2d<f32>;
+@group(0) @binding(3) var surface_sampler: sampler;
+{extra_decls}
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {{
+{body}
+}}
+"
+    );
+    let (module, info) = parse_and_validate("fixture.wgsl", &source);
+    (source, module, info)
+}
+
+/// The check fires on `TOOL-412`'s own shape: `textureSampleCompare` inside
+/// `if (diffuse > 0.0)`, with `diffuse` derived from a per-fragment varying —
+/// the module that passed `done` and never drew (user-reported 2026-08-19).
+#[test]
+fn texture_sample_compare_under_a_non_uniform_if_is_a_finding() {
+    let (source, module, info) = uniformity_fixture(
+        "",
+        "    let n = normalize(in.world_normal);
+    let diffuse = max(dot(n, vec3<f32>(0.0, 0.0, 1.0)), 0.0);
+    var shadow = 1.0;
+    if (diffuse > 0.0) {
+        shadow = textureSampleCompare(shadow_map, shadow_sampler, in.clip_position.xy, 0.5);
+    }
+    return vec4<f32>(shadow);",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = &findings[0];
+    assert_eq!(finding.call, "textureSampleCompare");
+    // The message names the non-uniform condition itself — the `if`'s own
+    // line, which is what the author has to restructure.
+    assert!(
+        finding.condition.contains("diffuse > 0.0"),
+        "the condition text is the `if`'s own line: {finding:?}"
+    );
+    // The position is the call site's, in the numbering an editor shows: the
+    // fixture's body starts at the line after `fn fs_main`, and the call is
+    // on the 7th body line of this fixture.
+    let expected_line = source
+        .find("textureSampleCompare(shadow_map")
+        .map(|at| line_col(&source, at).0)
+        .expect("the fixture contains the call");
+    assert_eq!(finding.line, expected_line);
+}
+
+/// The clean shape `TOOL-516` landed: the condition still decides WHETHER to
+/// sample, but the sampling itself is outside the branch — the call's control
+/// flow is the function's, which is uniform.
+#[test]
+fn texture_sample_compare_outside_the_if_is_clean() {
+    let (source, module, info) = uniformity_fixture(
+        "",
+        "    let n = normalize(in.world_normal);
+    let diffuse = max(dot(n, vec3<f32>(0.0, 0.0, 1.0)), 0.0);
+    var gate = 0.0;
+    if (diffuse > 0.0) {
+        gate = 1.0;
+    }
+    let depth = mix(0.5, 0.75, gate);
+    let shadow = textureSampleCompare(shadow_map, shadow_sampler, in.clip_position.xy, depth);
+    return vec4<f32>(shadow);",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// A non-uniform condition does not have to be the call's own line: the
+/// branch can sit in the caller and the sample in a helper — the shape
+/// `TOOL-412` actually shipped, `sun_shadow` called from inside the `if`.
+#[test]
+fn a_sample_inside_a_helper_called_under_a_non_uniform_if_is_a_finding() {
+    let (source, module, info) = uniformity_fixture(
+        "fn sun_shadow(uv: vec2<f32>, depth: f32) -> f32 {
+    return textureSampleCompare(shadow_map, shadow_sampler, uv, depth);
+}",
+        "    let n = normalize(in.world_normal);
+    let diffuse = max(dot(n, vec3<f32>(0.0, 0.0, 1.0)), 0.0);
+    var shadow = 1.0;
+    if (diffuse > 0.0) {
+        shadow = sun_shadow(in.clip_position.xy, 0.5);
+    }
+    return vec4<f32>(shadow);",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].call, "textureSampleCompare");
+}
+
+/// The other derivative-needing builtins take the same rule: an implicit
+/// `textureSample` and an `fwidth` are both refused. (`fwidth` appears in the
+/// real shaders — `mesh.wgsl`'s contour pass — but in uniform control flow.)
+#[test]
+fn texture_sample_and_fwidth_under_a_non_uniform_if_are_findings() {
+    let (source, module, info) = uniformity_fixture(
+        "",
+        "    let n = normalize(in.world_normal);
+    var color = vec4<f32>(1.0);
+    if (n.z > 0.0) {
+        color = textureSample(surface, surface_sampler, in.clip_position.xy);
+    }
+    var width = 1.0;
+    if (n.x > 0.0) {
+        width = fwidth(n.y);
+    }
+    return color * width;",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.call == "textureSample / textureSampleBias"),
+        "{findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.call == "dpdx / dpdy / fwidth"),
+        "{findings:?}"
+    );
+}
+
+/// Two clean shapes that must stay clean: a uniform condition (a literal
+/// comparison — the branch is the same for every fragment) and an explicit
+/// level, which needs no derivative at all. The second matters because it is
+/// the spec-sanctioned way to sample in non-uniform control flow, so flagging
+/// it would steer the author away from the fix.
+#[test]
+fn uniform_conditions_and_explicit_levels_are_clean() {
+    let (source, module, info) = uniformity_fixture(
+        "",
+        "    var color = vec4<f32>(1.0);
+    if (0.5 > 0.0) {
+        color = textureSample(surface, surface_sampler, in.clip_position.xy);
+    }
+    let n = normalize(in.world_normal);
+    var lod_color = vec4<f32>(1.0);
+    if (n.z > 0.0) {
+        lod_color = textureSampleLevel(surface, surface_sampler, in.clip_position.xy, 0.0);
+    }
+    return color + lod_color;",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// The exemption the real `mesh.wgsl` exercises: a branch over UNIFORM-BUFFER
+/// data (`object.flags`, `globals.contour`) is non-uniform to the analyzer —
+/// WGSL cannot prove two invocations see the same bytes — but the browser
+/// does not enforce that half of the rule, and the project's contour pass
+/// branches on uploaded data over an `fwidth`. This fixture is that pass's
+/// shape reduced: if the exemption ever stops working, THIS test goes red,
+/// not the contour feature.
+#[test]
+fn a_branch_over_uniform_buffer_data_alone_is_clean() {
+    let source = "struct Globals { contour: vec2<f32> }
+struct ObjectData { flags: vec4<f32> }
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var<uniform> object: ObjectData;
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+}
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    var c = 0.0;
+    if (object.flags.x > 0.5 && globals.contour.x > 0.0) {
+        c = fwidth(in.world_position.z);
+    }
+    return vec4<f32>(c);
+}
+";
+    let (module, info) = parse_and_validate("fixture.wgsl", source);
+    let findings = uniform_control_flow_findings("fixture.wgsl", source, &module, &info);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// A non-uniform `switch` selector is the same defect in the other branching
+/// construct.
+#[test]
+fn a_non_uniform_switch_selector_is_a_finding() {
+    let (source, module, info) = uniformity_fixture(
+        "",
+        "    let n = normalize(in.world_normal);
+    let pick = i32(n.x * 0.5 + 0.5);
+    var color = vec4<f32>(1.0);
+    switch (pick) {
+        case 0: {
+            color = textureSample(surface, surface_sampler, in.clip_position.xy);
+        }
+        default: {}
+    }
+    return color;",
+    );
+    let findings = uniform_control_flow_findings("fixture.wgsl", &source, &module, &info);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].call, "textureSample / textureSampleBias");
 }
