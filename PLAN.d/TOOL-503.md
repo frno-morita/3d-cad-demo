@@ -1,4 +1,4 @@
-### TOOL-503 -- Bound the undo ring by full snapshot bytes: 65 Document+Topology clones are 97.6% of wasm heap, the 4 GiB death at 8554 boxes (TOOL-500); snapshot_bytes() + PlatformBudget gate via TOOL-326, oldest-first eviction, typed notice
+### TOOL-503 -- Bound the undo ring by full snapshot bytes: 65 Document+Topology clones are 97.6% of wasm heap, the 4 GiB death at 8554 boxes (TOOL-500); snapshot_bytes() + PlatformBudget gate via TOOL-326, oldest-first eviction, typed notice … done 2026-08-19
 
 Filed by magnetar.20260818-072744-a64 on 2026-08-18 via `task.sh file`
 (TOOL-98), out of TOOL-500's measured growth profile.

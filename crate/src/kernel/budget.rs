@@ -12,11 +12,13 @@
 //! [`TessCache::DISPLAY_BYTE_BUDGET`] ("wasm32's practical tab ceiling
 //! ~2–3.5 GB") and [`History::DEFAULT_CAPACITY`] (whose byte cost is
 //! platform-dependent and already measured by
-//! [`History::heightfield_bytes`]). Any one of them edited alone drifts from
-//! the others — and the wasm refusal sentence cites numbers *derived* from
-//! these constants, so a drifted pair would put a ceiling in the user's
-//! message that the code no longer enforces. One constructor owns the
-//! assumption; the reads below derive from it.
+//! [`History::heightfield_bytes`]). `TOOL-503` added the ring's
+//! whole-snapshot gate ([`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`], the
+//! measure [`History::snapshot_bytes`]) to the same derivation. Any one of
+//! them edited alone drifts from the others — and the wasm refusal sentence
+//! cites numbers *derived* from these constants, so a drifted pair would put
+//! a ceiling in the user's message that the code no longer enforces. One
+//! constructor owns the assumption; the reads below derive from it.
 //!
 //! # What this type is not
 //!
@@ -26,7 +28,8 @@
 //! home, and [`PlatformBudget::wasm32_default`] is its sole inhabitant
 //! today. It does not replace the associated constants
 //! ([`TessCache::DISPLAY_BYTE_BUDGET`], [`History::DEFAULT_CAPACITY`],
-//! `RETAINED_IMPORT_CEILING_BYTES`, `SIZE_WARNING_THRESHOLD_BYTES`): those
+//! [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`], `RETAINED_IMPORT_CEILING_BYTES`,
+//! `SIZE_WARNING_THRESHOLD_BYTES`): those
 //! are what `TessCache::new`/`History::new` read — `const fn` construction
 //! cannot cross-module-derive — and each reads `PlatformBudget::wasm32_default()`.
 //! So the constants stay where call sites already read them, byte-identical
@@ -137,6 +140,44 @@ impl PlatformBudget {
     pub fn undo_ring_heightfield_bytes(&self, history: &History) -> usize {
         history.heightfield_bytes()
     }
+
+    /// The undo ring's whole-snapshot byte budget, past which
+    /// [`History::push`] evicts oldest records: **2 GiB** (`TOOL-503`).
+    ///
+    /// The derivation, from `TOOL-500`'s measured profile (its brief's
+    /// tables). Against the 4 GiB wasm32 linear-memory wall the retained
+    /// import ceiling above prices against: the ring's whole-`Snapshot`
+    /// clones were 3 691 MB of 3 782 MB live at 10k boxes and the tab died
+    /// at 8 554 — but **linear memory ran 1.36× live bytes at death**
+    /// (dlmalloc fragmentation from the O(N²) clone churn, unreturnable on
+    /// wasm), so a budget priced at the wall's full live estimate still
+    /// dies. Halving the wall prices the ring's retained clones at the
+    /// point where live bytes (ring + live model + TessCache + pick + the
+    /// chrome) times the measured fragmentation ratio stay under 4 GiB with
+    /// margin: at the 2 GiB gate the profile's ring-plus-model live set
+    /// peaks near 2.2 GB, ×1.36 ≈ 3.0 GB of linear memory — under the wall
+    /// with room for the GPU-side staging the number cannot see. The
+    /// import ceiling's 3 GiB stays the *single-import* wall; this is the
+    /// ring's own, tighter one, exactly as `TOOL-503`'s brief states: the
+    /// budget belongs here, beside the 3 GiB reasoning, not at the full
+    /// 4 GiB. [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`] reads this.
+    pub const fn undo_ring_snapshot_bytes(&self) -> u64 {
+        2 * 1024 * 1024 * 1024
+    }
+
+    /// The undo ring's whole-snapshot cost, **consumed from
+    /// [`History::snapshot_bytes`], never re-priced** (`TOOL-503`).
+    ///
+    /// The policy read [`PlatformBudget::undo_ring_heightfield_bytes`] is
+    /// for terrain, over the measure that sees the model class terrain
+    /// prices at zero: whole `Document` + `Topology` clones, grids deduped
+    /// by buffer identity. The gate and any "is the ring affordable?"
+    /// question compare this number against
+    /// [`PlatformBudget::undo_ring_snapshot_bytes`]; a second pricing
+    /// written beside it would drift exactly the way `TOOL-317` recorded.
+    pub fn undo_ring_snapshot_bytes_of(&self, history: &History) -> usize {
+        history.snapshot_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +209,11 @@ mod tests {
             budget.undo_ring_capacity(),
             History::DEFAULT_CAPACITY,
             "the undo-ring depth reads the type"
+        );
+        assert_eq!(
+            budget.undo_ring_snapshot_bytes() as usize,
+            History::DEFAULT_SNAPSHOT_BYTE_BUDGET,
+            "the undo-ring whole-snapshot gate reads the type (TOOL-503)"
         );
     }
 

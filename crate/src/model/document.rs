@@ -1959,6 +1959,47 @@ impl Document {
         self.elements.len()
     }
 
+    /// Slot positions of the three arenas, **empty slots included** — the
+    /// lengths of the backing `Vec`s a clone of this document allocates, in
+    /// `(elements, levels, curves)` order.
+    ///
+    /// The undo ring's byte accounting (`crate::command::history`'s
+    /// `snapshot_bytes`, `TOOL-503`) prices the arenas by slots, not live
+    /// values: cloning pays for the whole `Vec`, so the gate the ring
+    /// enforces measures what retaining it actually costs.
+    pub fn arena_slot_counts(&self) -> (usize, usize, usize) {
+        (
+            self.elements.slot_count(),
+            self.levels.slot_count(),
+            self.curves.slot_count(),
+        )
+    }
+
+    /// Free-list lengths of the three arenas, in `(elements, levels, curves)`
+    /// order — the second `Vec` per arena a clone allocates, priced beside
+    /// [`Document::arena_slot_counts`] by the ring's byte accounting
+    /// (`TOOL-503`).
+    pub fn arena_free_lens(&self) -> (usize, usize, usize) {
+        (
+            self.elements.free_len(),
+            self.levels.free_len(),
+            self.curves.free_len(),
+        )
+    }
+
+    /// Entry counts of the document's name-keyed maps, in `(stored_frames,
+    /// sections, curve_owners, curve_mint_stamps)` order — the node overhead
+    /// half of the ring's byte accounting (`TOOL-503`). Values and keys are
+    /// priced by the caller through the iterators it already has.
+    pub fn map_entry_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.stored_frames.len(),
+            self.sections.len(),
+            self.curve_owners.len(),
+            self.curve_mint_stamps.len(),
+        )
+    }
+
     /// Whether the handle resolves to a live element.
     pub fn contains_element(&self, id: ElementId) -> bool {
         self.elements.contains(id.entity())
@@ -3256,6 +3297,25 @@ impl Document {
         };
         half.iter()
             .map(|(&(kind, endpoint), counterparts)| (kind, endpoint, counterparts.as_slice()))
+    }
+
+    /// The relation store's entry totals: `(map entries, counterpart list
+    /// entries)`, **one half counted twice** — the two halves hold the same
+    /// edges mirrored, so the pair prices the store exactly.
+    ///
+    /// The undo ring's byte accounting (`TOOL-503`'s `snapshot_bytes`) is the
+    /// reader: node overhead from the entry count, payload from the
+    /// counterpart lists, both halves of the mirror included.
+    pub fn relation_entry_counts(&self) -> (usize, usize) {
+        let entries = self.relations.forward.len() + self.relations.backward.len();
+        let counterparts = self.relations.forward.values().map(Vec::len).sum::<usize>()
+            + self
+                .relations
+                .backward
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
+        (entries, counterparts)
     }
 
     /// Store one endpoint's counterparts in one half, checking only what the

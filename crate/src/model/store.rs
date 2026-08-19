@@ -134,6 +134,24 @@ impl<T> Arena<T> {
         self.len
     }
 
+    /// Number of slot positions, **empty slots included** — the length of the
+    /// backing `Vec`, which is what a clone of the arena allocates.
+    ///
+    /// The undo ring's byte accounting (`crate::command::history`'s
+    /// `snapshot_bytes`, `TOOL-503`) prices an arena by its slots, not its
+    /// live values: cloning pays for the whole `Vec`, so the gate the ring
+    /// enforces measures what retaining it actually costs.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Number of entries on the free list — the second `Vec` a clone of the
+    /// arena allocates, priced beside [`Arena::slot_count`] by the ring's
+    /// byte accounting (`TOOL-503`).
+    pub fn free_len(&self) -> usize {
+        self.free.len()
+    }
+
     /// Whether the arena holds no live values.
     pub const fn is_empty(&self) -> bool {
         self.len == 0

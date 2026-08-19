@@ -47,9 +47,12 @@
 //!
 //! The cost is no longer "ids and strings, not meshes": a snapshot now scales
 //! with the size of the model rather than with what the command touched. See
-//! [`History::DEFAULT_CAPACITY`], where that trade is written down, and
-//! [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`], the byte gate that enforces
-//! its terrain half (`TOOL-326`).
+//! [`History::DEFAULT_CAPACITY`], where that trade is written down, and the
+//! two byte gates that enforce its halves —
+//! [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`] for terrain grids (`TOOL-326`)
+//! and [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`] for the whole snapshot
+//! (`TOOL-503`: the whole-model clone is 97.6% of the wasm heap on the
+//! `TOOL-500` box stream, and the terrain gate measures none of it).
 //!
 //! ## The seam: who calls [`History::record`], and when
 //!
@@ -108,7 +111,7 @@
 
 use super::session::Reply;
 use crate::kernel::topo::Topology;
-use crate::model::Document;
+use crate::model::{Document, ElementId};
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
@@ -168,30 +171,56 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
-/// Notice that the byte gate in [`History::push`] truncated undo history to
-/// keep the ring's retained terrain within its budget (`TOOL-326`).
+/// Approximate per-entry overhead of a `BTreeMap`, in bytes, for the ring's
+/// byte accounting (`TOOL-503`).
+///
+/// A B-tree node holds a run of entries rather than one, so there is no
+/// exact per-entry number to state; this is the stated approximation
+/// [`History::snapshot_bytes`] prices name-keyed maps and the relation
+/// store at, in the spirit the method documents: a bookkeeping measure the
+/// budget constant carries headroom for, not an allocator readout. It sits
+/// between rustc's node size (eleven entries share one node) and a
+/// one-node-per-entry worst case, so a map-heavy document is priced nearer
+/// its cost than its keys alone would put it.
+const BTREE_NODE_BYTES: usize = 64;
+
+/// Notice that a byte gate in [`History::push`] truncated undo history —
+/// either gate: the terrain gate keeping retained grids within
+/// [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`] (`TOOL-326`), or the
+/// snapshot gate keeping the ring's whole-model bytes within
+/// [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`] (`TOOL-503`).
 ///
 /// This is the typed half of "undo depth shrank": eviction without a notice
 /// is silent data loss, so `push` leaves this where the caller that recorded
 /// the command can collect it — [`History::truncation`] — and relay it as a
-/// sentence. The fields are the numbers that sentence needs, no more.
+/// sentence. The fields are the numbers that sentence needs, no more, and
+/// they name no gate: `TOOL-508`'s relay reads the slot generically, and a
+/// notice the snapshot gate produced is the same three numbers as one the
+/// terrain gate produced. Which gate fired is observable from
+/// [`History::heightfield_bytes`] against
+/// [`History::heightfield_byte_budget`], not stored here — the sentence the
+/// user reads is the same either way.
 ///
 /// Eviction drops whole records, never partially shared state (invariant 7:
 /// a snapshot restores in full or not at all), so `records_dropped` counts
 /// [`Snapshot`]s while `grid_bytes_freed` counts what dropping them actually
 /// released. The two genuinely differ: under `TOOL-242`'s `Arc`-shared grids
 /// a dropped record whose grid survives in a retained snapshot frees
-/// nothing, and the gate's accounting follows the **distinct** grids, not
+/// nothing, and the gates' accounting follows the **distinct** grids, not
 /// the record count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryTruncation {
     /// Oldest undo records this push's byte gate evicted.
     pub records_dropped: usize,
-    /// Bytes of distinct elevation grids the eviction released: the change
-    /// in [`History::heightfield_bytes`] across the gate. Zero would mean
-    /// every dropped record's grid survives in a retained snapshot — the
-    /// gate never stops there, but a steppingstone record in the middle of
-    /// the evicted run can contribute nothing individually.
+    /// Bytes the eviction released, measured by the gate that fired: the
+    /// change in [`History::heightfield_bytes`] when the terrain gate
+    /// evicted, in [`History::snapshot_bytes`] when the snapshot gate did
+    /// (`TOOL-503`). The field keeps its `TOOL-326` name so `TOOL-508`'s
+    /// relay needs no edit; which measure it carries is not stored (see the
+    /// struct doc). Zero would mean every dropped record's bytes survive in
+    /// retained snapshots — a gate never stops there, but a steppingstone
+    /// record in the middle of the evicted run can contribute nothing
+    /// individually.
     pub grid_bytes_freed: usize,
     /// Undos still available after eviction — what the user's depth shrank
     /// *to*.
@@ -200,11 +229,13 @@ pub struct HistoryTruncation {
 
 impl fmt::Display for HistoryTruncation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Gate-neutral on purpose: the sentence is the same whichever gate
+        // evicted, and `TOOL-508`'s chrome relay surfaces it verbatim.
         write!(
             f,
-            "undo history truncated to fit retained terrain in memory: \
-             dropped the {} oldest record(s), freeing {} bytes of elevation \
-             grids; {} undo(s) remain",
+            "undo history truncated to fit memory: \
+             dropped the {} oldest record(s), freeing {} bytes; \
+             {} undo(s) remain",
             self.records_dropped, self.grid_bytes_freed, self.undos_retained
         )
     }
@@ -235,6 +266,10 @@ pub struct History {
     /// [`History::push`] evicts oldest records. See
     /// [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`].
     heightfield_byte_budget: usize,
+    /// Bytes of the retained ring past which [`History::push`] evicts
+    /// oldest records, the whole-model gate beside the terrain one
+    /// (`TOOL-503`). See [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`].
+    snapshot_byte_budget: usize,
     /// What the most recent [`History::push`]'s byte gate evicted, if
     /// anything. [`History::truncation`] is the read.
     truncation: Option<HistoryTruncation>,
@@ -311,6 +346,37 @@ impl History {
         crate::kernel::budget::PlatformBudget::wasm32_default().retained_import_ceiling_bytes()
             as usize;
 
+    /// Bytes of the retained ring — every `Document` and `Topology` clone
+    /// [`History::heightfield_bytes`] does not see — past which
+    /// [`History::push`] evicts oldest records (`TOOL-503`).
+    ///
+    /// The gate the terrain budget cannot be. `heightfield_bytes` prices
+    /// distinct elevation grids and answers **zero** for the whole
+    /// walls-and-boxes model class, which is exactly where the tab died:
+    /// `TOOL-500`'s measured profile (its brief's two tables) has the ring's
+    /// whole-`Snapshot` clones at 97.6% of all live heap on the /perf box
+    /// stream — 5.7 KB per box per snapshot, 65 retained, ~369 KB/box — and
+    /// linear memory hitting the wasm32 4 GiB wall at box 8 554. This gate
+    /// measures what those clones actually retain
+    /// ([`History::snapshot_bytes`]) and evicts oldest records past
+    /// [`PlatformBudget::undo_ring_snapshot_bytes`], so a build stream's
+    /// ring stays inside the wall instead of dying at it. The newest record
+    /// always lands, the count cap's 65 stays the ceiling, and eviction
+    /// stops at the floor the current state alone holds — the same three
+    /// rules the terrain gate states, over the measure that gate cannot
+    /// see.
+    ///
+    /// Derived, not stated: the number reads `TOOL-317`'s
+    /// [`PlatformBudget`](crate::kernel::budget::PlatformBudget), whose
+    /// `undo_ring_snapshot_bytes` doc carries the 2 GiB derivation (the
+    /// 1.36× fragmentation headroom the profile measured, against the same
+    /// 4 GiB wall the import ceiling prices against). Per-instance override:
+    /// [`History::with_snapshot_byte_budget`], the seam a memory64 platform
+    /// re-derives through and the one tests inject a small budget through —
+    /// the same shape [`History::with_heightfield_byte_budget`] set.
+    pub const DEFAULT_SNAPSHOT_BYTE_BUDGET: usize =
+        crate::kernel::budget::PlatformBudget::wasm32_default().undo_ring_snapshot_bytes() as usize;
+
     /// A history whose only state is `initial`, retaining
     /// [`DEFAULT_CAPACITY`](History::DEFAULT_CAPACITY) undos.
     pub fn new(initial: &Snapshot) -> Self {
@@ -330,6 +396,7 @@ impl History {
             capacity,
             dropped: false,
             heightfield_byte_budget: Self::DEFAULT_HEIGHTFIELD_BYTE_BUDGET,
+            snapshot_byte_budget: Self::DEFAULT_SNAPSHOT_BYTE_BUDGET,
             truncation: None,
         }
     }
@@ -340,13 +407,27 @@ impl History {
     ///
     /// A construction-time seam, consuming `self` so the call chains off
     /// [`History::new`] / [`History::with_capacity`] — and so the *next*
-    /// budget (`TOOL-503`'s snapshot-byte gate is the named one) is a new
-    /// method beside this one, not a wider signature (D12). A budget below
-    /// what the ring already retains takes effect at the next
-    /// [`History::push`]: eviction is a push-time act, so its notice always
-    /// has a caller in place to collect it.
+    /// budget (`TOOL-503`'s snapshot-byte gate, landed beside this one as
+    /// [`History::with_snapshot_byte_budget`]) is a new method, not a wider
+    /// signature (D12). A budget below what the ring already retains takes
+    /// effect at the next [`History::push`]: eviction is a push-time act, so
+    /// its notice always has a caller in place to collect it.
     pub fn with_heightfield_byte_budget(mut self, bytes: usize) -> Self {
         self.heightfield_byte_budget = bytes;
+        self
+    }
+
+    /// This history with its snapshot byte budget replaced: the ring evicts
+    /// oldest records once the retained whole-snapshot bytes measured by
+    /// [`History::snapshot_bytes`] exceed `bytes` (`TOOL-503`).
+    ///
+    /// The seam [`History::with_heightfield_byte_budget`] named and set the
+    /// shape of: construction-time, `self`-consuming, effective at the next
+    /// [`History::push`]. Tests inject a small budget through it; the
+    /// memory64 platform re-derives the default through it (D12,
+    /// `PlatformBudget`'s recorded `from_address_space` extension).
+    pub fn with_snapshot_byte_budget(mut self, bytes: usize) -> Self {
+        self.snapshot_byte_budget = bytes;
         self
     }
 
@@ -382,14 +463,21 @@ impl History {
     /// panel. Command completions should go through `record` so the rule stays in
     /// one place.
     ///
-    /// Beside the count cap this consults the heightfield byte budget
-    /// ([`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`]): when the **distinct**
-    /// retained grids measured by [`History::heightfield_bytes`] exceed it,
-    /// oldest records are evicted — whole records, never partially shared
-    /// state — and the typed notice is left at [`History::truncation`]. The
-    /// newest record always lands: the gate bounds what the ring *retains*,
-    /// it never refuses what the user just did. Additive to the count cap,
-    /// whose semantics are unchanged (`TOOL-326`).
+    /// Beside the count cap this consults two byte budgets, both additive to
+    /// it and to each other, both enforced the same way — oldest records
+    /// evicted whole, the newest record always lands, the typed notice left
+    /// at [`History::truncation`]:
+    ///
+    /// - the **terrain** gate (`TOOL-326`): the **distinct** retained grids
+    ///   measured by [`History::heightfield_bytes`] against
+    ///   [`History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET`];
+    /// - the **snapshot** gate (`TOOL-503`): the ring's whole retained
+    ///   clones measured by [`History::snapshot_bytes`] against
+    ///   [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`] — the gate that sees the
+    ///   walls-and-boxes model class the terrain gate prices at zero.
+    ///
+    /// The gates bound what the ring *retains*, never what the user just
+    /// did, and the count cap's semantics are unchanged.
     pub fn push(&mut self, state: &Snapshot) {
         // Anything ahead of the cursor was undone and is now unreachable.
         self.states.truncate(self.cursor + 1);
@@ -399,36 +487,85 @@ impl History {
             self.dropped = true;
         }
         self.cursor = self.states.len() - 1;
-        self.truncation = self.evict_past_heightfield_budget();
+        self.truncation = self.evict_past_byte_budgets();
     }
 
-    /// The byte gate under [`History::push`] (`TOOL-326`): evict oldest
-    /// records while the ring's **distinct** retained grids
-    /// ([`History::heightfield_bytes`]) exceed the budget, and say so.
+    /// The byte gates under [`History::push`] (`TOOL-326`'s terrain gate,
+    /// `TOOL-503`'s snapshot gate, one mechanism): evict oldest records
+    /// while the ring's **distinct** retained grids
+    /// ([`History::heightfield_bytes`]) exceed their budget or its retained
+    /// whole-snapshot bytes ([`History::snapshot_bytes`]) exceed theirs, and
+    /// say so.
     ///
-    /// Two properties the tests pin, both consequences of `TOOL-242`'s
-    /// `Arc`-shared grids:
+    /// The gates run as one loop per gate with the same rules, and the
+    /// notice comes from whichever gate evicted **more records** — that
+    /// number is the depth the user lost, the thing the notice exists to
+    /// say. The terrain gate runs second, so an exact tie (only possible
+    /// with a zero snapshot budget, a degenerate injection) reports the
+    /// terrain gate's own measure and keeps `TOOL-326`'s byte arithmetic
+    /// exactly reproducible under that injection.
+    ///
+    /// Properties the tests pin, stated for the terrain gate and true of
+    /// both, the first two consequences of `TOOL-242`'s `Arc`-shared grids:
     ///
     /// - **Eviction follows distinct grids, popping whole records.** A
     ///   dropped record whose grid survives in a newer snapshot frees
     ///   nothing — that pop is a steppingstone to the older grid behind it,
     ///   and the loop keeps going until the bytes actually fit.
-    /// - **The floor is the current state's own grids.** The newest snapshot
+    /// - **The floor is the current state's own bytes.** The newest snapshot
     ///   is the model and is never evicted, so once the remaining bytes are
     ///   what the current state alone holds, further eviction would shrink
     ///   undo depth while freeing nothing. The gate stops there even when
     ///   that floor exceeds the budget (a multi-`Site` document can hold
-    ///   more terrain than the budget all by itself); bounding the *model*
-    ///   is import policy (`TOOL-213`, the `TOOL-318` sum), not the ring's.
+    ///   more terrain than the budget all by itself; a huge box model can
+    ///   hold more than the snapshot budget the same way); bounding the
+    ///   *model* is import policy (`TOOL-213`, the `TOOL-318` sum), not the
+    ///   ring's.
     ///
     /// `None` when nothing was evicted, including an over-budget ring with
     /// nothing evictable left.
-    fn evict_past_heightfield_budget(&mut self) -> Option<HistoryTruncation> {
-        let bytes_before = self.heightfield_bytes();
-        let floor = Self::distinct_grid_bytes(self.states.back().into_iter());
-        let stop = self.heightfield_byte_budget.max(floor);
+    fn evict_past_byte_budgets(&mut self) -> Option<HistoryTruncation> {
+        let snapshot = self.evict_while_over_budget(
+            |history| history.snapshot_bytes(),
+            |history| {
+                Self::snapshot_bytes_of(history.states.back().into_iter())
+                    .max(history.snapshot_byte_budget)
+            },
+        );
+        let terrain = self.evict_while_over_budget(
+            |history| history.heightfield_bytes(),
+            |history| {
+                Self::distinct_grid_bytes(history.states.back().into_iter())
+                    .max(history.heightfield_byte_budget)
+            },
+        );
+        match (snapshot, terrain) {
+            (Some(snapshot), Some(terrain))
+                if snapshot.records_dropped > terrain.records_dropped =>
+            {
+                Some(snapshot)
+            }
+            (Some(_), Some(terrain)) => Some(terrain),
+            (one, None) => one,
+            (None, one) => one,
+        }
+    }
+
+    /// One eviction loop: pop oldest records while `measure` reports the
+    /// ring over `stop_at`'s stopping point, and return what that dropped
+    /// measured as a [`HistoryTruncation`] — `None` when nothing had to go.
+    /// `stop_at` reads the floor the current state alone holds and never
+    /// lets the loop evict past it; the two gates differ only in the
+    /// measure, which is why they share this body.
+    fn evict_while_over_budget(
+        &mut self,
+        measure: impl Fn(&Self) -> usize,
+        stop_at: impl Fn(&Self) -> usize,
+    ) -> Option<HistoryTruncation> {
+        let bytes_before = measure(self);
+        let stop = stop_at(self);
         let mut records_dropped = 0usize;
-        while self.heightfield_bytes() > stop && self.states.len() > 1 {
+        while measure(self) > stop && self.states.len() > 1 {
             self.states.pop_front();
             self.cursor -= 1;
             self.dropped = true;
@@ -439,7 +576,7 @@ impl History {
         }
         Some(HistoryTruncation {
             records_dropped,
-            grid_bytes_freed: bytes_before - self.heightfield_bytes(),
+            grid_bytes_freed: bytes_before - measure(self),
             undos_retained: self.cursor,
         })
     }
@@ -511,6 +648,46 @@ impl History {
         Self::distinct_grid_bytes(self.states.iter())
     }
 
+    /// Bytes the retained ring holds, measured over the **whole snapshot** —
+    /// the number [`History::heightfield_bytes`] cannot produce (`TOOL-503`).
+    ///
+    /// `heightfield_bytes` prices one payload — distinct `Arc`-shared
+    /// elevation grids — and answers **zero** for the walls-and-boxes model
+    /// class, which is where the wasm tab actually died: `TOOL-500`'s
+    /// profile (its brief's tables) has the ring's whole-`Snapshot` clones
+    /// at 97.6% of all live heap at every measured scale of the /perf box
+    /// stream — one clone is 5.7 KB per box, the ring retains 65, and the
+    /// wasm32 4 GiB wall landed at box 8 554 with this measure unobserved.
+    /// This is that measure: arenas priced by **slots** (a clone allocates
+    /// the whole backing `Vec`, empty slots included — that is what
+    /// retaining the clone costs), heap payloads walked to depth (strings,
+    /// point lists, pset maps, the relation store's mirrored halves), and
+    /// the terrain grids deduped by shared-buffer identity — the
+    /// `TOOL-242` rule, applied to the one allocation the ring shares, so
+    /// an unchanged terrain across N records still costs one grid, never
+    /// depth-many.
+    ///
+    /// **It is a bookkeeping measure, honestly stated, not an allocator
+    /// readout.** `Vec`/`String` are priced at `len × size_of` (live
+    /// elements, not capacity — the number tracks what the model holds,
+    /// not how the `Vec` grew), `BTreeMap`s at entry count × a stated
+    /// node approximation, and `HashMap`-style slack nowhere: there is
+    /// none in the snapshot. The number exists so the
+    /// [`History::DEFAULT_SNAPSHOT_BYTE_BUDGET`] gate compares like with
+    /// like — the budget constant (`PlatformBudget::undo_ring_snapshot_bytes`)
+    /// carries the headroom the approximation needs, derivation stated
+    /// beside it — and so `TOOL-500`'s chain acceptance (the 10k-box probe
+    /// completing) is measurable from the host suite.
+    ///
+    /// The one seam the future structural-sharing redesign needs
+    /// (`TOOL-503`'s D12): persistent/`Arc`-shared arenas collapse the
+    /// ring's cost from O(depth × model) to O(changed), and when they land
+    /// this measure — not the gate, the notice, or the budget read — is
+    /// the single place that learns the new accounting.
+    pub fn snapshot_bytes(&self) -> usize {
+        Self::snapshot_bytes_of(self.states.iter())
+    }
+
     /// Distinct-grid bytes over `snapshots`: grids deduped by shared-buffer
     /// identity, each priced once — the accounting rule
     /// [`History::heightfield_bytes`] states, factored out so the eviction
@@ -529,6 +706,139 @@ impl History {
         total
     }
 
+    /// Whole-snapshot bytes over `snapshots` — the walk
+    /// [`History::snapshot_bytes`] states, factored out so the snapshot
+    /// gate's eviction floor (the current state alone) is measured by the
+    /// same code that measures the ring, the pattern
+    /// [`History::distinct_grid_bytes`] set. Grids are deduped across the
+    /// whole walk, exactly as there.
+    fn snapshot_bytes_of<'a>(snapshots: impl Iterator<Item = &'a Snapshot>) -> usize {
+        let mut seen_grids: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for snapshot in snapshots {
+            // The Snapshot shell itself, then the two bodies: the shells
+            // are what the per-record fixed cost is made of, and the
+            // measure's exactness about them is what lets a freed-bytes
+            // figure be asserted against the walk directly.
+            total += std::mem::size_of::<Snapshot>();
+            total += Self::document_bytes(&snapshot.document);
+            total += Self::topology_bytes(&snapshot.topology, &mut seen_grids);
+        }
+        total
+    }
+
+    /// The document half of [`History::snapshot_bytes_of`]: the three arenas
+    /// by slots (a clone pays for the whole backing `Vec`), every heap
+    /// payload walked — names, level names, curve point lists, pset maps —
+    /// and the relation store's two mirrored halves at entry count.
+    fn document_bytes(document: &Document) -> usize {
+        use std::mem::size_of as sz;
+        let (element_slots, level_slots, curve_slots) = document.arena_slot_counts();
+        let (element_free, level_free, curve_free) = document.arena_free_lens();
+        let (frames, sections, owners, stamps) = document.map_entry_counts();
+        let (relation_entries, relation_counterparts) = document.relation_entry_counts();
+
+        let mut total = 0usize;
+        // Fixed-size shells: the struct body carries every Vec/BTreeMap
+        // header inline (three pointers apiece), so the arenas' slots/free
+        // Vecs and the maps need no separate header term — only their
+        // payloads, walked below.
+        total += sz::<Document>();
+        total += element_slots * sz::<crate::model::Element>() + element_free * sz::<u32>();
+        total += level_slots * sz::<crate::model::Level>() + level_free * sz::<u32>();
+        total += curve_slots * sz::<crate::model::DrawnCurve>() + curve_free * sz::<u32>();
+
+        // Heap payloads: element names and psets, level names, curve points.
+        for (_, element) in document.elements() {
+            if let Some(name) = element.name() {
+                total += name.len();
+            }
+            for pset in element.property_sets() {
+                total += pset.name().len();
+                for (key, value) in pset.iter() {
+                    total += key.len();
+                    if let Some(text) = value.as_text() {
+                        total += text.len();
+                    }
+                }
+            }
+        }
+        for (_, level) in document.levels() {
+            total += level.name().len();
+        }
+        for (_, curve) in document.curves() {
+            let crate::model::DrawnCurve::Polyline(line) = curve;
+            total += std::mem::size_of_val(line.points());
+        }
+
+        // The name-keyed maps: per-entry node approximation (key bytes
+        // counted where they are strings) plus the relation store, whose
+        // two halves mirror the same edges and are both charged.
+        total += frames * (sz::<String>() + sz::<crate::cplane::CPlane>() + BTREE_NODE_BYTES);
+        for (name, _) in document.stored_frames() {
+            total += name.len();
+        }
+        total += sections * (sz::<String>() + sz::<crate::cplane::CPlane>());
+        for (name, _) in document.sections() {
+            total += name.len();
+        }
+        total +=
+            owners * (sz::<crate::model::DrawnCurveId>() + sz::<ElementId>() + BTREE_NODE_BYTES);
+        total += stamps * (sz::<crate::model::DrawnCurveId>() + sz::<u64>() + BTREE_NODE_BYTES);
+        total += relation_entries
+            * (sz::<(crate::model::RelationKind, ElementId)>()
+                + sz::<Vec<ElementId>>()
+                + BTREE_NODE_BYTES);
+        total += relation_counterparts * sz::<ElementId>();
+        total
+    }
+
+    /// The topology half of [`History::snapshot_bytes_of`]: the six arenas
+    /// by slots, carrier payloads walked (curve/surface bodies, loop uses,
+    /// face inner-loop lists, shell face lists, solid void lists), and each
+    /// distinct elevation grid charged **once** — `seen_grids` is shared
+    /// across the whole ring walk so a grid N snapshots share costs one
+    /// grid, the `TOOL-242` rule inside the whole-snapshot measure.
+    fn topology_bytes(topology: &Topology, seen_grids: &mut HashSet<usize>) -> usize {
+        use crate::kernel::topo::{Edge, Face, Loop, Shell, Solid, Vertex};
+        use std::mem::size_of as sz;
+
+        // As with the document half: the struct body carries the arenas'
+        // Vec headers inline, so only slot/free payloads are priced.
+        let mut total = sz::<Topology>();
+        total += topology.vertices().slot_count() * sz::<Vertex>()
+            + topology.vertices().free_len() * sz::<u32>();
+        total += topology.edges().slot_count() * sz::<Edge>()
+            + topology.edges().free_len() * sz::<u32>();
+        total += topology.loops().slot_count() * sz::<Loop>()
+            + topology.loops().free_len() * sz::<u32>();
+        total += topology.faces().slot_count() * sz::<Face>()
+            + topology.faces().free_len() * sz::<u32>();
+        total += topology.shells().slot_count() * sz::<Shell>()
+            + topology.shells().free_len() * sz::<u32>();
+        total += topology.solids().slot_count() * sz::<Solid>()
+            + topology.solids().free_len() * sz::<u32>();
+
+        for (_, edge_loop) in topology.loops().iter() {
+            total += std::mem::size_of_val(edge_loop.uses());
+        }
+        for (_, face) in topology.faces().iter() {
+            total += std::mem::size_of_val(face.inners());
+        }
+        for (_, shell) in topology.shells().iter() {
+            total += std::mem::size_of_val(shell.faces());
+        }
+        for (_, solid) in topology.solids().iter() {
+            total += std::mem::size_of_val(solid.voids());
+        }
+        for grid in topology.heightfield_grids() {
+            if seen_grids.insert(grid.grid_identity()) {
+                total += grid.elevation_bytes();
+            }
+        }
+        total
+    }
+
     /// The heightfield byte budget [`History::push`]'s gate enforces:
     /// [`DEFAULT_HEIGHTFIELD_BYTE_BUDGET`](History::DEFAULT_HEIGHTFIELD_BYTE_BUDGET)
     /// unless [`History::with_heightfield_byte_budget`] replaced it.
@@ -536,9 +846,18 @@ impl History {
         self.heightfield_byte_budget
     }
 
-    /// The typed notice the most recent [`History::push`] produced, when its
-    /// byte gate evicted terrain history — `None` when that push kept
-    /// everything (`TOOL-326`).
+    /// The snapshot byte budget [`History::push`]'s whole-model gate
+    /// enforces (`TOOL-503`):
+    /// [`DEFAULT_SNAPSHOT_BYTE_BUDGET`](History::DEFAULT_SNAPSHOT_BYTE_BUDGET)
+    /// unless [`History::with_snapshot_byte_budget`] replaced it.
+    pub const fn snapshot_byte_budget(&self) -> usize {
+        self.snapshot_byte_budget
+    }
+
+    /// The typed notice the most recent [`History::push`] produced, when a
+    /// byte gate evicted history — terrain (`TOOL-326`) or whole-snapshot
+    /// (`TOOL-503`); the notice names no gate (see [`HistoryTruncation`]) —
+    /// `None` when that push kept everything.
     ///
     /// A pull, not a return value, deliberately: `push` is called from a
     /// dozen statement-position sites (`record`, the wasm command runner,
@@ -1407,6 +1726,298 @@ mod tests {
             assert_eq!(history.truncation(), None, "push {n}");
         }
         assert_eq!(history.undo_depth(), 4, "the count cap, not the byte gate");
+    }
+
+    // -- the whole-snapshot measure (TOOL-503) ---------------------------
+
+    /// The calibration the measure exists to reproduce: a snapshot of the
+    /// /perf build probe's box stream costs what `TOOL-500`'s counting
+    /// allocator measured — **5.7 KB per box** (its brief's tables). The
+    /// assertion is a band around that number, not an equality: the measure
+    /// prices live elements, not `Vec` capacity, so it reads a little under
+    /// the allocator's charge and moves with `Element`'s field count; the
+    /// budget constant carries the headroom either way. What the band pins
+    /// is the *order* — a measure that forgot the topology arenas, or
+    /// priced one box at one slot, would land an order of magnitude out.
+    #[test]
+    fn a_box_snapshot_measures_what_tool_500_priced_it_at() {
+        let mut live = Snapshot::default();
+        for feature in 1..=10u32 {
+            let solid = add_box(&mut live.topology, feature, 1.0);
+            add_element_with_solid(&mut live.document, solid);
+        }
+        // One record, so the ring's walk prices exactly the live state.
+        let history = History::new(&live);
+        let per_box = history.snapshot_bytes() / 10;
+        assert!(
+            (3_000..=12_000).contains(&per_box),
+            "a box's snapshot cost measured {per_box} B; TOOL-500 priced it \
+             at 5.7 KB and the band pins the order, not the figure"
+        );
+    }
+
+    /// The number `heightfield_bytes` cannot produce: a ring over the
+    /// walls-and-boxes model class has zero terrain and a nonzero
+    /// whole-snapshot cost — the class whose tab death this gate exists to
+    /// prevent, and the reason the two measures are both needed.
+    #[test]
+    fn a_box_model_has_snapshot_bytes_where_it_has_no_heightfield_bytes() {
+        let mut live = Snapshot::default();
+        let mut history = History::new(&live);
+        for feature in 1..=4u32 {
+            let solid = add_box(&mut live.topology, feature, 1.0);
+            add_element_with_solid(&mut live.document, solid);
+            history.push(&live);
+        }
+        assert_eq!(history.heightfield_bytes(), 0, "no terrain here");
+        assert!(
+            history.snapshot_bytes() > 0,
+            "the whole-snapshot measure sees what the terrain measure cannot"
+        );
+        // And it grows with retained depth: four more records than the one
+        // above must cost more than one record would.
+        let shallow = History::new(&live);
+        assert!(history.snapshot_bytes() > shallow.snapshot_bytes());
+    }
+
+    /// The `TOOL-242` rule carried into the whole-snapshot measure: the one
+    /// allocation the ring shares is the elevation grid, so a ring of
+    /// records over one unchanged terrain costs **one** grid, not
+    /// depth-many. Stated as a difference: the whole-snapshot measure of a
+    /// terrain ring exceeds the terrain-only measure by the records' B-rep
+    /// and document shells, and that excess grows by **less than one grid**
+    /// per added record — a per-record grid charge would grow it by exactly
+    /// one grid per record, so the assertion separates the two accountings
+    /// by the grid's own size.
+    #[test]
+    fn snapshot_bytes_shares_the_terrain_grid_like_heightfield_bytes() {
+        let n = 64;
+        let grid_bytes = n * n * 8;
+        let terrain = terrain_state(n, 2.0);
+        let mut history = History::new(&terrain);
+        let shell_bytes =
+            |history: &History| history.snapshot_bytes() - history.heightfield_bytes();
+        let one_record_shell = shell_bytes(&history);
+        history.push(&terrain);
+        let two_record_shell = shell_bytes(&history);
+        assert!(
+            two_record_shell - one_record_shell < grid_bytes,
+            "one more record grew the non-grid shell by \
+             {} B; a per-record grid charge would have grown it by the \
+             grid's own {grid_bytes} B",
+            two_record_shell - one_record_shell
+        );
+        for _ in 0..8 {
+            history.push(&terrain);
+        }
+        assert_eq!(
+            history.heightfield_bytes(),
+            grid_bytes,
+            "eleven records, still one grid"
+        );
+    }
+
+    /// The derived default: the snapshot gate reads `PlatformBudget`'s ring
+    /// wall, so the 4 GiB assumption moves in one place or not at all — the
+    /// same assertion the terrain budget's default makes.
+    #[test]
+    fn the_default_snapshot_byte_budget_reads_the_platform_budget() {
+        use crate::kernel::budget::PlatformBudget;
+        assert_eq!(
+            History::DEFAULT_SNAPSHOT_BYTE_BUDGET,
+            PlatformBudget::wasm32_default().undo_ring_snapshot_bytes() as usize,
+            "the ring's whole-snapshot gate reads the type"
+        );
+        let history = History::new(&state(0));
+        assert_eq!(
+            history.snapshot_byte_budget(),
+            History::DEFAULT_SNAPSHOT_BYTE_BUDGET
+        );
+        assert_eq!(history.truncation(), None, "a fresh ring evicted nothing");
+    }
+
+    /// The row's acceptance test, stated in its brief: build N synthetic
+    /// solids through `History::push`, and the retained bytes stay under
+    /// the budget while undo depth degrades gracefully — never to zero
+    /// while any record fits — and undo still restores the newest retained
+    /// state.
+    #[test]
+    fn a_solid_stream_stays_under_the_snapshot_budget_and_undo_still_works() {
+        // Calibrate inside the test, against the record sizes the stream
+        // actually produces: each command's snapshot holds every box so
+        // far, so the per-record cost grows — a record around the fortieth
+        // box costs ~40 times the first's. A budget of ten of the *last*
+        // record's size admits a handful of records, which is what "undo
+        // depth degrades gracefully" means here: shallower than the 64
+        // offered, deeper than zero.
+        let mut probe = Snapshot::default();
+        for feature in 1..=40u32 {
+            let solid = add_box(&mut probe.topology, feature, 1.0);
+            add_element_with_solid(&mut probe.document, solid);
+        }
+        let final_record = History::new(&probe).snapshot_bytes();
+        let budget = final_record * 10;
+
+        let start = Snapshot::default();
+        let mut live = start.clone();
+        let mut history = History::with_capacity(&start, 64).with_snapshot_byte_budget(budget);
+        assert_eq!(history.snapshot_byte_budget(), budget);
+
+        let mut newest = start.clone();
+        for feature in 1..=40u32 {
+            let solid = add_box(&mut live.topology, feature, 1.0);
+            add_element_with_solid(&mut live.document, solid);
+            newest = live.clone();
+            history.push(&live);
+            // The bound holds after every push, up to the floor the current
+            // state alone holds — priced here through a one-record ring,
+            // which measures exactly that state.
+            let floor = History::new(&newest).snapshot_bytes();
+            assert!(
+                history.snapshot_bytes() <= budget.max(floor),
+                "after box {feature}: {} bytes over the budget",
+                history.snapshot_bytes()
+            );
+        }
+
+        // Graceful degradation: the ring shed depth — 64 offered, the
+        // budget affords a handful — but kept *some* undo while several
+        // records still fit, and the newest record always landed.
+        assert!(history.undo_depth() < 40, "the gate shed depth");
+        assert!(
+            history.undo_depth() >= 3,
+            "and kept the depth the budget affords: {}",
+            history.undo_depth()
+        );
+        assert!(history.truncation().is_some(), "the gate said so");
+        assert_eq!(*history.current(), newest);
+
+        // Undo still restores the newest *retained* state, and walking to
+        // the floor refuses with the cap's own typed reason.
+        history.undo(&mut live).expect("a retained record");
+        assert_ne!(live, newest, "the undo stepped back");
+        while history.undo(&mut live).is_ok() {}
+        assert_eq!(history.undo(&mut live), Err(HistoryError::UndoLimitReached));
+    }
+
+    /// The floor, whole-model edition: a current state that alone exceeds
+    /// the snapshot budget stops eviction — dropping the last records would
+    /// shrink undo depth while freeing nothing the user can undo to. The
+    /// terrain gate states the same rule for grids; this states it for the
+    /// measure that sees boxes.
+    #[test]
+    fn snapshot_eviction_stops_at_the_current_states_own_bytes() {
+        // The current state alone costs more than the budget admits: six
+        // boxes under a budget of one byte. Eviction may shed every older
+        // record but must stop there — the live state is the model, and
+        // bounding the model is import policy, not the ring's.
+        let mut gated =
+            History::with_capacity(&Snapshot::default(), 64).with_snapshot_byte_budget(1);
+        for feature in 1..=6u32 {
+            let mut step = Snapshot::default();
+            for f in 1..=feature {
+                let solid = add_box(&mut step.topology, f, 1.0);
+                add_element_with_solid(&mut step.document, solid);
+            }
+            gated.push(&step);
+        }
+        let current_only = History::new(gated.current()).snapshot_bytes();
+        assert_eq!(
+            gated.snapshot_bytes(),
+            current_only,
+            "only the current state remains, priced exactly"
+        );
+        assert_eq!(
+            gated.undo_depth(),
+            0,
+            "everything older than the current state went, but it stayed"
+        );
+        assert!(gated.truncation().is_some(), "the eviction was reported");
+
+        // A further push over a state no bigger frees nothing extra: the
+        // older record goes — it is the only thing eviction can reach — and
+        // the current state still stays, alone, exactly at its own floor.
+        // The freed figure is asserted as the measure's own before/after
+        // delta: what the ring actually released is the dropped record's
+        // whole allocation, growth slack in its arena Vecs included.
+        let small = Snapshot::default();
+        let before = gated.snapshot_bytes();
+        gated.push(&small);
+        let freed = before + History::new(&small).snapshot_bytes() - gated.snapshot_bytes();
+        assert_eq!(
+            gated.truncation(),
+            Some(HistoryTruncation {
+                records_dropped: 1,
+                grid_bytes_freed: freed,
+                undos_retained: 0,
+            }),
+            "the evictable record went, reported in the gate's own measure"
+        );
+        assert!(freed > 0);
+        assert_eq!(
+            gated.snapshot_bytes(),
+            History::new(&small).snapshot_bytes(),
+            "and the ring is the current state alone again"
+        );
+    }
+
+    /// The two gates compose: the snapshot gate sees the boxes the terrain
+    /// gate prices at zero, and the terrain gate still bounds the grids the
+    /// snapshot budget would let accumulate. One ring, both enforced.
+    #[test]
+    fn the_terrain_and_snapshot_gates_each_hold_their_own_bound() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        // Room for two distinct grids under the terrain budget; a snapshot
+        // budget generous enough to never bind here.
+        let mut history = History::with_capacity(&terrain_state(n, 1.0), 8)
+            .with_heightfield_byte_budget(2 * grid_bytes)
+            .with_snapshot_byte_budget(usize::MAX);
+        history.push(&terrain_state(n, 2.0));
+        history.push(&terrain_state(n, 3.0));
+        assert_eq!(
+            history.heightfield_bytes(),
+            2 * grid_bytes,
+            "the terrain gate still evicts oldest grids first"
+        );
+        assert_eq!(
+            history.truncation(),
+            Some(HistoryTruncation {
+                records_dropped: 1,
+                grid_bytes_freed: grid_bytes,
+                undos_retained: 1,
+            }),
+            "and the notice is the terrain gate's own, byte-for-byte"
+        );
+    }
+
+    /// The notice is gate-neutral in *wording* but exact in numbers: which
+    /// gate produced it is observable from the measures, and a truncation
+    /// the snapshot gate produced carries snapshot bytes freed — checked
+    /// against the measure before and after the evicting push.
+    #[test]
+    fn the_snapshot_gates_notice_carries_its_own_measure() {
+        let mut probe = Snapshot::default();
+        let solid = add_box(&mut probe.topology, 1, 1.0);
+        add_element_with_solid(&mut probe.document, solid);
+        let per_box = History::new(&probe).snapshot_bytes();
+
+        let mut live = Snapshot::default();
+        let mut history =
+            History::with_capacity(&Snapshot::default(), 64).with_snapshot_byte_budget(per_box * 3);
+        for feature in 1..=8u32 {
+            let solid = add_box(&mut live.topology, feature, 1.0);
+            add_element_with_solid(&mut live.document, solid);
+            history.push(&live);
+        }
+        let notice = history.truncation().expect("the snapshot gate fired");
+        assert!(notice.records_dropped > 0);
+        // Terrain is absent, so the freed bytes are the *snapshot* measure's
+        // and the heightfield measure saw nothing move — the observable
+        // difference the struct doc states instead of a variant.
+        assert_eq!(history.heightfield_bytes(), 0);
+        assert!(notice.grid_bytes_freed > 0, "snapshot bytes were freed");
+        assert_eq!(notice.undos_retained, history.undo_depth());
     }
 
     /// The gate rides `record` too: it is `push` under the hood, so a
