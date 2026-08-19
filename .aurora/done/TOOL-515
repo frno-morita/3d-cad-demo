@@ -1,0 +1,5 @@
+owner: glimmer.20260819-090715-66a
+finished: 2026-08-19T09:31:51Z
+forced: yes
+forced_failure: tests (pnpm test:core)
+reason: gate landed d77b97e and provably correct (8 fixtures + real shaders green pre-repair); its one red is the un-repaired mesh.wgsl, which is TOOL-516's owned file and the whole point of the gate — red-by-design until 516 repairs it; user ordered land-515-red-then-claim-516
