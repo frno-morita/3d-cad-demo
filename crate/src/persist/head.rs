@@ -99,7 +99,26 @@ impl SchemaVersion {
     /// disambiguates, and the stored-frames tail keeps its absent-when-empty
     /// rule. A file below v5 decodes the list as empty: the honest reading
     /// of a file written before a section could be saved at all.
-    pub const CURRENT: Self = Self(5);
+    ///
+    /// `6` since task `TOOL-449`: the `DOC ` chunk carries the document's
+    /// named parameters — a count and that many `name | tag | value` entries
+    /// — after the sections and before the stored-frames tail. The position
+    /// is one a v5 file *can* reach — the stored-frames tail is optional and
+    /// may be absent entirely, so a v5 reader handed v6 bytes would misread
+    /// the param count as a frame count, and a v6 reader handed v5 bytes
+    /// would read the frame count (or the chunk's end) as the param count.
+    /// Same shape as v3, v4 and v5, same answer, and the answer `7.2`'s
+    /// reserved-field trick could NOT give: the reserved-field answer is
+    /// available only where no earlier file reaches the position, and a v5
+    /// file holding stored frames has them at exactly this position — two
+    /// optional count-prefixed tail blocks cannot share one version number.
+    /// At v6 the block is **always written** — a document with no params
+    /// writes a `0` count, the version itself disambiguates, and the
+    /// stored-frames tail keeps its absent-when-empty rule one block later.
+    /// A file below v6 decodes the map as empty: the honest "the format
+    /// predates a persistable parameter" reading, the same shape as the v1
+    /// georef datum arm.
+    pub const CURRENT: Self = Self(6);
 
     /// The oldest this build reads.
     ///

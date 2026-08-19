@@ -877,6 +877,120 @@ pub struct GeometryDefect {
     pub defects: usize,
 }
 
+// -- document parameters (`TOOL-449`) ------------------------------------------
+
+/// One named document parameter's value — the typed scalar the
+/// Grasshopper-asymmetric wedge (D102) is a grammar *over*.
+///
+/// **A literal, never an expression.** v1's cycle-freeness is by construction:
+/// no variant here names another parameter, so there is no cycle check because
+/// there is nothing to check — the title's "v1 params may NOT reference params"
+/// is a property of the type, not of a validator. `TOOL-450`'s expression field
+/// on recipe slots is where references arrive (gated, acyclic, its own row);
+/// this type is the recorded floor that check builds on. The reserved tag space
+/// in the codec leaves room for a `Datum` variant (`TOOL-482`'s
+/// `Height=ToLevel(L2)`) without moving a byte — accepting a form is additive,
+/// withdrawing one is not (D12).
+///
+/// The kind table parallels [`PropertyValue`](super::PropertyValue)'s on
+/// purpose: a length is metres and a finite-only constructor refuses `NaN` for
+/// the contour-settings reason (`TOOL-263`) — a `NaN` param would make
+/// [`Document::eq`] answer `false` to itself. `Angle` is radians, matching the
+/// kernel's `Tolerance::angular` unit. `Number`, `Boolean` and `Text` exist
+/// because a parametric document's toggles and labels are document state too;
+/// binding them to recipe slots is `TOOL-450`'s, not this row's.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamValue {
+    /// A length, in metres. Finite — see above.
+    Length(f64),
+    /// An angle, in radians. Finite.
+    Angle(f64),
+    /// A dimensionless real: a ratio, a count-that-isn't-one, a factor. Finite.
+    Number(f64),
+    /// A flag: a toggle a recipe or a script reads.
+    Boolean(bool),
+    /// Free text: a label, a classification code.
+    Text(String),
+}
+
+impl ParamValue {
+    /// A length in metres. `None` unless finite — negative is allowed (an
+    /// offset, an eccentricity), exactly as [`PropertyValue::length`] rules.
+    pub fn length(metres: f64) -> Option<Self> {
+        metres.is_finite().then_some(Self::Length(metres))
+    }
+
+    /// An angle in radians. `None` unless finite.
+    pub fn angle(radians: f64) -> Option<Self> {
+        radians.is_finite().then_some(Self::Angle(radians))
+    }
+
+    /// A dimensionless real. `None` unless finite.
+    pub fn number(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self::Number(value))
+    }
+
+    /// A flag.
+    pub const fn boolean(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+
+    /// Free text.
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Text(value.into())
+    }
+}
+
+/// The value half of [`fmt::Display`] for a [`ParamValue`], in `unit` for a
+/// length. A free function rather than the trait, because the trait has no
+/// display unit to read — the same seam [`Unit::convert_from_metres`] leaves
+/// every caller of a stored metre magnitude.
+fn param_value_display(value: &ParamValue, unit: Unit) -> String {
+    match value {
+        ParamValue::Length(metres) => {
+            let shown = unit.convert_from_metres(*metres, 1);
+            format!("{shown} {}", unit.abbreviation())
+        }
+        ParamValue::Angle(radians) => format!("{} rad", radians),
+        ParamValue::Number(value) => format!("{value}"),
+        ParamValue::Boolean(value) => format!("{value}"),
+        ParamValue::Text(value) => value.clone(),
+    }
+}
+
+/// Why a parameter edit was refused (`TOOL-449`).
+///
+/// An enum rather than a `bool`, on [`VoidError`]'s precedent: these are three
+/// genuinely different mistakes and a caller that cannot tell them apart cannot
+/// report anything useful.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParamError {
+    /// `add_param` was handed a name the document already holds. One name holds
+    /// one value — the stored frames' rule — and "which of the two did the user
+    /// mean" is not a question the store asks; the second add is refused whole.
+    Duplicate(String),
+    /// `set_param` was handed a name the document does not hold. The
+    /// add-or-set distinction is the one every map-with-history makes (undo
+    /// restores what a slipped `add`-as-`set` would have invented), so a set is
+    /// not allowed to mint.
+    Unknown(String),
+    /// The offered value is one no constructor would mint — a non-finite
+    /// scalar. Refused rather than stored for the contour-settings reason
+    /// (`TOOL-263`): a `NaN` param would make [`Document::eq`] answer `false`
+    /// to itself.
+    InvalidValue,
+}
+
+impl fmt::Display for ParamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Duplicate(name) => write!(f, "a parameter named '{name}' already exists"),
+            Self::Unknown(name) => write!(f, "no parameter named '{name}' exists"),
+            Self::InvalidValue => write!(f, "the value is not one a parameter may hold"),
+        }
+    }
+}
+
 // -- comparing two documents of one lineage (`TOOL-292`) ---------------------
 
 /// What differs about one element between two documents — the payload of
@@ -1207,6 +1321,18 @@ pub struct Document {
     /// "every `set_solid`" rule.
     heightfield_generation: u64,
     relations: Relations,
+    /// The document's named parameters (`TOOL-449`): the typed scalars a
+    /// parametric recipe's expression slots (`TOOL-450`) and a script's
+    /// `Param` verbs reference by name. A `BTreeMap` and not a `Vec` of pairs
+    /// for the stored frames' two reasons, both about determinism: the order
+    /// it iterates in is a function of the *names*, so a document cloned,
+    /// restored from undo or decoded from a file encodes to the same bytes
+    /// (PERSISTENCE.md §4.3.1) and resolves a name the same way; and one name
+    /// holds one value, so "which of the two did the user mean" is not a
+    /// question this half can ask. The map rides the snapshot (undo restores
+    /// parameters with the rest of the content), is compared by
+    /// [`Document::eq`], and is written by the codec like the relation halves.
+    params: BTreeMap<String, ParamValue>,
     tolerance: Tolerance,
     display_unit: Unit,
     georef: Option<MapConversion>,
@@ -1247,6 +1373,7 @@ impl PartialEq for Document {
             && self.curve_owners == other.curve_owners
             && self.curve_mint_stamps == other.curve_mint_stamps
             && self.relations == other.relations
+            && self.params == other.params
             && self.tolerance == other.tolerance
             && self.display_unit == other.display_unit
             && self.georef == other.georef
@@ -1268,6 +1395,7 @@ impl Document {
             curve_mint_stamps: BTreeMap::new(),
             heightfield_generation: 0,
             relations: Relations::default(),
+            params: BTreeMap::new(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
             georef: None,
@@ -1788,8 +1916,8 @@ impl Document {
     /// Forget every section called `name`, returning how many there were.
     ///
     /// All of them rather than the first: a name is not identity here, and
-    /// removing one of two same-named sections would leave the user unable
-    /// to say which survived.
+    /// removing one of two same-named sections would leave the user unable to
+    /// say which survived.
     pub fn remove_sections_named(&mut self, name: &str) -> usize {
         let before = self.sections.len();
         self.sections.retain(|(candidate, _)| candidate != name);
@@ -1798,6 +1926,83 @@ impl Document {
             self.bump();
         }
         removed
+    }
+
+    // -- document parameters (`TOOL-449`) --------------------------------------
+
+    /// Every parameter, in ascending name order — the order the codec writes
+    /// them, which is what makes equal documents encode to identical bytes
+    /// (PERSISTENCE.md §4.3.1).
+    pub fn params(&self) -> impl Iterator<Item = (&str, &ParamValue)> + '_ {
+        self.params
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+    }
+
+    /// One parameter by name, or `None`.
+    pub fn param(&self, name: &str) -> Option<&ParamValue> {
+        self.params.get(name)
+    }
+
+    /// One parameter as it appears in a human-facing report: `name = value`,
+    /// the value in the document's display unit for a length — the spelling a
+    /// `Param list` verb writes. The unit is the document's own because there
+    /// is no other honest one: the value is stored in metres (D8) and the
+    /// report is read in the unit the user is working in.
+    pub fn param_display(&self, name: &str) -> Option<String> {
+        self.params
+            .get(name)
+            .map(|value| format!("{name} = {}", param_value_display(value, self.display_unit)))
+    }
+
+    /// Add a parameter, refusing a name already held ([`ParamError::Duplicate`])
+    /// and a value no constructor would mint ([`ParamError::InvalidValue`]) —
+    /// a `NaN` param would make [`Document::eq`] answer `false` to itself, the
+    /// contour-settings refusal's (`TOOL-263`) reason. A refusal changes
+    /// nothing, revision included — the same contract [`Document::set_curve_site`]
+    /// keeps.
+    pub fn add_param(
+        &mut self,
+        name: impl Into<String>,
+        value: ParamValue,
+    ) -> Result<(), ParamError> {
+        let name = name.into();
+        if self.params.contains_key(&name) {
+            return Err(ParamError::Duplicate(name));
+        }
+        Self::check_param_value(&value)?;
+        self.params.insert(name, value);
+        self.bump();
+        Ok(())
+    }
+
+    /// Re-set a parameter the document already holds, refusing a name it does
+    /// not ([`ParamError::Unknown`]) and a value no constructor would mint
+    /// ([`ParamError::InvalidValue`]). The add-or-set distinction is the one
+    /// every map-with-history makes: undo restores the value a slipped
+    /// add-as-set would have overwritten, so a set is not allowed to mint and
+    /// an add is not allowed to overwrite. A refusal changes nothing.
+    pub fn set_param(&mut self, name: &str, value: ParamValue) -> Result<(), ParamError> {
+        if !self.params.contains_key(name) {
+            return Err(ParamError::Unknown(name.to_owned()));
+        }
+        Self::check_param_value(&value)?;
+        self.params.insert(name.to_owned(), value);
+        self.bump();
+        Ok(())
+    }
+
+    /// The one rule both mutators ask: is this a value this build would store?
+    /// A non-finite scalar is refused rather than propagated — see
+    /// [`ParamError::InvalidValue`].
+    fn check_param_value(value: &ParamValue) -> Result<(), ParamError> {
+        let finite = match value {
+            ParamValue::Length(metres) => metres.is_finite(),
+            ParamValue::Angle(radians) => radians.is_finite(),
+            ParamValue::Number(value) => value.is_finite(),
+            ParamValue::Boolean(_) | ParamValue::Text(_) => true,
+        };
+        finite.then_some(()).ok_or(ParamError::InvalidValue)
     }
 
     // -- contour index (`TOOL-175`) ---------------------------------------------
@@ -3421,6 +3626,7 @@ impl Document {
         sections: Vec<(String, CPlane)>,
         curve_owners: BTreeMap<DrawnCurveId, ElementId>,
         contour_index: (u32, f64),
+        params: BTreeMap<String, ParamValue>,
         tolerance: Tolerance,
         display_unit: Unit,
         georef: Option<MapConversion>,
@@ -3467,6 +3673,14 @@ impl Document {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
             },
+            // Persisted since `TOOL-449` (the v5 params block): it arrives
+            // here because the decoder reads it out of the `DOC ` chunk, and a
+            // file below v5 — or a v5 file whose tail the block is absent from
+            // — decodes it as the empty map, the honest reading of a file that
+            // predates a persistable parameter. See `persist/doc.rs`'s params
+            // note for the absent-when-empty rule the block shares with the
+            // stored frames'.
+            params,
             tolerance,
             display_unit,
             georef,
@@ -3528,6 +3742,171 @@ mod tests {
 
     fn level(name: &str, elevation: f64) -> Level {
         Level::new(name, elevation).expect("finite elevation")
+    }
+
+    // -- document parameters (`TOOL-449`) ---------------------------------------
+
+    /// Add, set and list: the whole surface, and the ascending-name order the
+    /// codec writes — the determinism PERSISTENCE.md §4.3.1 buys.
+    #[test]
+    fn params_add_set_and_list_in_name_order() {
+        let mut document = Document::new();
+        document
+            .add_param("Width", ParamValue::length(0.3).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("Height", ParamValue::length(2.7).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("Storeys", ParamValue::number(3.0).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("External", ParamValue::boolean(true))
+            .expect("a fresh name");
+        document
+            .add_param("Note", ParamValue::text("north wing"))
+            .expect("a fresh name");
+
+        document
+            .set_param("Width", ParamValue::length(0.45).expect("finite"))
+            .expect("a held name");
+
+        let listed: Vec<(&str, &ParamValue)> = document.params().collect();
+        assert_eq!(
+            listed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["External", "Height", "Note", "Storeys", "Width"],
+            "a BTreeMap iterates ascending — the codec's byte order"
+        );
+        assert_eq!(document.param("Width"), Some(&ParamValue::Length(0.45)));
+        assert_eq!(document.param("Absent"), None);
+        assert_eq!(
+            document.param_display("Width").as_deref(),
+            Some("Width = 0.45 m"),
+            "stored metres, displayed in the document's own unit (D8)"
+        );
+    }
+
+    /// The display unit is a read-time transform (D8): the same length reports
+    /// in the unit the user works in, and the stored metres never move.
+    #[test]
+    fn param_display_reads_in_the_display_unit_and_never_moves_the_store() {
+        let mut document = Document::new();
+        document
+            .add_param("Height", ParamValue::length(2.7).expect("finite"))
+            .expect("a fresh name");
+        document.set_display_unit(Unit::Millimetre);
+        assert_eq!(
+            document.param_display("Height").as_deref(),
+            Some("Height = 2700 mm")
+        );
+        assert_eq!(
+            document.param("Height"),
+            Some(&ParamValue::Length(2.7)),
+            "the stored value stays metres whatever the display says"
+        );
+    }
+
+    /// Every refusal changes nothing — the map, and the revision stamp: the
+    /// contract `set_curve_site_refuses_a_dead_handle_and_changes_nothing`
+    /// pins for the owners, stated for the params.
+    #[test]
+    fn param_refusals_change_nothing() {
+        let mut document = Document::new();
+        document
+            .add_param("Width", ParamValue::length(0.3).expect("finite"))
+            .expect("a fresh name");
+        let before = document.document_revision();
+        let held = document.params().count();
+
+        assert_eq!(
+            document.add_param("Width", ParamValue::number(1.0).expect("finite")),
+            Err(ParamError::Duplicate("Width".to_owned()))
+        );
+        assert_eq!(
+            document.set_param("Absent", ParamValue::number(1.0).expect("finite")),
+            Err(ParamError::Unknown("Absent".to_owned()))
+        );
+        // A value assembled around the constructors — a hand-built NaN is the
+        // state `ParamValue::length` exists to refuse, and the mutator is the
+        // second door it must not slip through.
+        assert_eq!(
+            document.set_param("Width", ParamValue::Length(f64::NAN)),
+            Err(ParamError::InvalidValue)
+        );
+        assert_eq!(
+            document.add_param("Angle", ParamValue::Angle(f64::INFINITY)),
+            Err(ParamError::InvalidValue)
+        );
+
+        assert_eq!(
+            document.document_revision(),
+            before,
+            "a refusal is not a mutation"
+        );
+        assert_eq!(document.params().count(), held);
+        assert_eq!(document.param("Width"), Some(&ParamValue::Length(0.3)));
+    }
+
+    /// The constructors are the first door: a non-finite scalar gets no
+    /// `ParamValue` at all, which is what keeps `Document::eq` able to answer.
+    #[test]
+    fn param_value_constructors_refuse_the_non_finite() {
+        assert_eq!(ParamValue::length(f64::NAN), None);
+        assert_eq!(ParamValue::angle(f64::INFINITY), None);
+        assert_eq!(ParamValue::number(f64::NEG_INFINITY), None);
+        assert_eq!(
+            ParamValue::length(-0.3),
+            Some(ParamValue::Length(-0.3)),
+            "a signed length is content"
+        );
+        assert_eq!(ParamValue::boolean(false), ParamValue::Boolean(false));
+    }
+
+    /// Undo is a clone (task `1.2`): the params ride the snapshot like every
+    /// other content field, and an undone edit compares equal to the document
+    /// before it.
+    #[test]
+    fn params_ride_the_undo_snapshot() {
+        let mut document = Document::new();
+        document
+            .add_param("Width", ParamValue::length(0.3).expect("finite"))
+            .expect("a fresh name");
+        let snapshot = document.clone();
+        document
+            .set_param("Width", ParamValue::length(0.45).expect("finite"))
+            .expect("a held name");
+        assert_ne!(document, snapshot);
+        let restored = snapshot;
+        assert_eq!(restored.param("Width"), Some(&ParamValue::Length(0.3)));
+    }
+
+    /// The store's cycle-freeness is a property of the TYPE, not of a check:
+    /// the value variants carry no name, so no param can reference another —
+    /// the title's "v1 params may NOT reference params" read as the type
+    /// itself. This test is the witness that the property is load-bearing: if
+    /// a reference variant ever lands, TOOL-450's acyclicity gate owns it,
+    /// and this test's replacement names that gate.
+    #[test]
+    fn a_param_value_names_no_other_param_by_construction() {
+        for value in [
+            ParamValue::length(1.0).expect("finite"),
+            ParamValue::angle(1.0).expect("finite"),
+            ParamValue::number(1.0).expect("finite"),
+            ParamValue::boolean(true),
+            ParamValue::text("Width"),
+        ] {
+            let references = match &value {
+                ParamValue::Length(_)
+                | ParamValue::Angle(_)
+                | ParamValue::Number(_)
+                | ParamValue::Boolean(_)
+                | ParamValue::Text(_) => 0,
+            };
+            assert_eq!(
+                references, 0,
+                "no variant carries a name; a text is not a reference"
+            );
+        }
     }
 
     /// A wall on the ground floor with an opening in it — the smallest document
@@ -6215,6 +6594,7 @@ mod tests {
             built.sections.clone(),
             built.curve_owners.clone(),
             built.contour_index(),
+            built.params.clone(),
             *built.tolerance(),
             built.display_unit(),
             built.georef().cloned(),
@@ -6535,6 +6915,7 @@ mod tests {
             Vec::new(),
             BTreeMap::new(),
             Document::new().contour_index(),
+            BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),
             None,
@@ -6853,6 +7234,7 @@ mod tests {
             Vec::new(),
             BTreeMap::new(),
             Document::new().contour_index(),
+            BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),
             None,

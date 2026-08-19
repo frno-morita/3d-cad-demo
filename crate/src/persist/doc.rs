@@ -11,6 +11,7 @@
 //! curve owners       count | { curve | site } ...        (v3+, always present)
 //! contour settings   index cadence | interval            (v4+, always present)
 //! sections           count | { name | origin | x | y | z } ...   (v5+, always present)
+//! params             count | { name | tag | value } ...        (v6+, always present)
 //! stored frames      [ count | { name | origin | x | y | z } ... ]   (may be absent)
 //! ```
 //!
@@ -230,6 +231,52 @@
 //! so the number moves — to **5** — and `fixtures/v5.aurora` lands beside
 //! the four that stand.
 //!
+//! ## The params ride at v6, always written (`TOOL-449`)
+//!
+//! A document carries named typed scalars — the parameters a parametric
+//! recipe's expression slots (`TOOL-450`) and a script's `Param` verbs
+//! reference by name ([`Document::params`](crate::model::Document::params)) —
+//! as a count and that many `name | tag | value` entries between the sections
+//! and the stored-frames tail, **always present at v6**: the version itself
+//! disambiguates, so a `0` count is the ordinary "no params" spelling, and
+//! the two-optional-tail ambiguity [`SchemaVersion::CURRENT](super::SchemaVersion)'s
+//! note states is why this could not share the stored frames'
+//! absent-when-empty rule one tail later. A file below v6 decodes the map as
+//! empty — the honest "the format predates a persistable parameter" reading,
+//! the same shape as the v1 georef datum arm — and a param never set keeps
+//! the map the document was decoded with.
+//!
+//! Names go out in **strictly ascending order** — the order
+//! [`Document::params`] iterates its `BTreeMap` in, which is what makes equal
+//! documents encode to identical bytes (§4.3.1) — and the read requires the
+//! same, which refuses a repeated name in the same check
+//! (`take_stored_frames`' exact pair: a repeat has no defined reading, and
+//! unsorted entries are a second encoding of the same map).
+//!
+//! **Why a bump and not `7.2`'s reserved-field answer.** The block sits at a
+//! position a v5 file *can* reach — the stored-frames tail after it is
+//! optional and may be absent entirely, so a v5 reader handed v6 bytes would
+//! misread the param count as a frame count, and a v6 reader handed v5 bytes
+//! would misread the frame count (or the chunk's end) as the param count.
+//! `7.2`'s answer is available only where no earlier file reaches the
+//! position, and a v5 file holding stored frames has them at exactly this
+//! one — two optional count-prefixed tail blocks cannot share one version
+//! number, which is the sentence `head.rs`'s CURRENT note carries for v3,
+//! v4 and v5. So the number moves — to **6** — and `fixtures/v6.aurora`
+//! lands beside the five that stand.
+//!
+//! The value's **tag table is this file's own** ([`unit_tag`]'s precedent:
+//! the table is the thing that must not move, written out beside it rather
+//! than read off a type's declaration order): `0` length (metres), `1` angle
+//! (radians), `2` number, `3` boolean, `4` text, and an unknown tag refuses
+//! rather than guessing. The scalars go back through
+//! [`ParamValue`](crate::model::ParamValue)'s own constructors — a non-finite
+//! length, angle or number is refused (§4.3.3, a file is not a way past a
+//! check, the same refusal the model's [`ParamError::InvalidValue`] makes) —
+//! and the entries go back through [`Document::add_param`] one at a time, the
+//! model's door rather than a second copy of its rule (the curve owners'
+//! precedent).
+//!
 //! ## Both halves of the relation store are written
 //!
 //! [`Document::relations`] reads the forward half, which is the *definition* of
@@ -257,8 +304,9 @@ use crate::model::document::Direction;
 use crate::model::store::Arena;
 use crate::model::{
     Document, DrawnCurve, DrawnCurveId, Element, ElementClass, ElementId, GeometryError, Level,
-    LevelId, MapConversion, ModelIssue, Operation, Placement, ProfileSource, ProjectedCrs,
-    PropertySet, PropertyValue, Provenance, Recipe, RelationKind, Unit, VerticalDatum,
+    LevelId, MapConversion, ModelIssue, Operation, ParamValue, Placement, ProfileSource,
+    ProjectedCrs, PropertySet, PropertyValue, Provenance, Recipe, RelationKind, Unit,
+    VerticalDatum,
 };
 
 /// Bytes a generational handle occupies.
@@ -431,8 +479,18 @@ fn encode_with_quarantine(
     if schema.get() >= 5 {
         put_sections(&mut out, document)?;
     }
+    // The params ride at v6 only (`head.rs`'s CURRENT note): at an older
+    // schema the block does not exist — writing v6 bytes under a v5 head
+    // would make the file misread its own frame tail as the param count,
+    // the same misread the v3, v4 and v5 bumps exist to prevent. A document
+    // with no params writes a `0` count (always present at v6, the version
+    // itself disambiguates), and a param saved as v5 is **dropped** — the
+    // v5 format has nowhere to put it — the honest lossiness of "save as
+    // the old format", matching the datum note above.
+    if schema.get() >= 6 {
+        put_params(&mut out, document)?;
+    }
     put_stored_frames(&mut out, document)?;
-
     Ok(out)
 }
 
@@ -553,6 +611,17 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         false => Vec::new(),
     };
 
+    // The params (`TOOL-449`) sit between the sections and the stored frames
+    // at v6 — the order `encode` writes them, which is the only order this
+    // walk may take. The version is the disambiguation `head.rs`'s CURRENT
+    // note states: a v6 file always carries the block (a `0` count is "no
+    // params"), and a file below v6 predates a persistable parameter
+    // entirely, so the honest reading of all five is the empty map.
+    let params = match schema.get() >= 6 {
+        true => take_params(&mut reader)?,
+        false => Vec::new(),
+    };
+
     let stored = take_stored_frames(&mut reader, &tolerance)?;
 
     // What a decoder did not read, it did not check. The container refuses bytes
@@ -592,6 +661,12 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         sections,
         BTreeMap::new(),
         contour_index,
+        // The params wait outside like the curve owners did: handing them
+        // back needs the document to exist, and `add_param` below is the
+        // checked door — `from_parts`'s parameter is the compile guard
+        // against a *forgotten* field (`F1b`'s bug), not a licence to skip
+        // the bump a landed mutation owes.
+        BTreeMap::new(),
         tolerance,
         display_unit,
         georef,
@@ -607,6 +682,18 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         if !document.set_curve_site(curve, Some(site)) {
             return Err(LoadError::Refused { part: Part::Curves });
         }
+    }
+    // The params go back through the model's door one entry at a time, for
+    // the curve owners' own reason: a refusal — a duplicate name, a value no
+    // constructor would mint — is the model's rule rather than a second copy
+    // of it here, and the bump lands like any other mutation. Both refusals
+    // are unreachable on a block `take_params` accepted (ascending repeat-free
+    // names, constructed values), so a `ParamError` surfacing is a bug in
+    // this file, reported as a refusal.
+    for (name, value) in params {
+        document
+            .add_param(name, value)
+            .map_err(|_| LoadError::Refused { part: Part::Level })?;
     }
     let handed_over: Vec<(String, CPlane)> = document
         .stored_frames()
@@ -1485,6 +1572,99 @@ fn take_sections(
     Ok(sections)
 }
 
+// -- params (`TOOL-449`) --------------------------------------------------------
+
+/// Write the document's named parameters. Called only at v6 (`encode` gates
+/// on the schema), where the block is **always present** — a `0` count is
+/// the ordinary "no params" spelling, legal here because the schema version
+/// itself tells the reader the block exists, which is what the bump bought
+/// (the same answer the curve-owner count took at v3, the contour settings
+/// took at v4 and the section count took at v5, for the same
+/// two-optional-tail reason).
+///
+/// Each entry is `name | tag | value`, the names in **strictly ascending
+/// order** — the order [`Document::params`] iterates its `BTreeMap` in, which
+/// is what makes equal documents encode to identical bytes (§4.3.1) and what
+/// [`take_params`] requires. The tag table is written out beside
+/// [`param_value_tag`] rather than read off the enum's declaration order,
+/// `unit_tag`'s precedent: the table is the thing that must not move.
+fn put_params(out: &mut Vec<u8>, document: &Document) -> Result<(), SaveError> {
+    put_count(out, Part::Level, document.params().count())?;
+    for (name, value) in document.params() {
+        put_text(out, Part::Level, name)?;
+        put_param_value(out, value)?;
+    }
+    Ok(())
+}
+
+/// The tag byte each [`ParamValue`] variant spends on the wire. The format's
+/// numbering is this file's own — the type's discriminant is not a byte —
+/// and a new variant's constant lands beside these (`TOOL-482` names a
+/// datum-binding kind): additive tag space, never a moved byte.
+const PARAM_LENGTH: u8 = 0;
+const PARAM_ANGLE: u8 = 1;
+const PARAM_NUMBER: u8 = 2;
+const PARAM_BOOLEAN: u8 = 3;
+const PARAM_TEXT: u8 = 4;
+
+fn param_value_tag(value: &ParamValue) -> u8 {
+    match value {
+        ParamValue::Length(_) => PARAM_LENGTH,
+        ParamValue::Angle(_) => PARAM_ANGLE,
+        ParamValue::Number(_) => PARAM_NUMBER,
+        ParamValue::Boolean(_) => PARAM_BOOLEAN,
+        ParamValue::Text(_) => PARAM_TEXT,
+    }
+}
+
+fn put_param_value(out: &mut Vec<u8>, value: &ParamValue) -> Result<(), SaveError> {
+    put_u8(out, param_value_tag(value));
+    match value {
+        ParamValue::Length(metres) | ParamValue::Angle(metres) | ParamValue::Number(metres) => {
+            put_f64(out, *metres);
+        }
+        ParamValue::Boolean(value) => put_present(out, *value),
+        ParamValue::Text(value) => put_text(out, Part::Level, value)?,
+    }
+    Ok(())
+}
+
+/// Read the params block. Called only at v6, where the block is always
+/// present — see [`put_params`] for why a `0` count is legal here and would
+/// not be under the stored frames' absent-when-empty rule.
+///
+/// Refused, in order: a name that does not sort strictly after the one
+/// before it (a repeat has no defined reading, and unsorted entries are a
+/// second encoding of the same map), an unknown value tag, and a non-finite
+/// scalar — every one through [`ParamValue`]'s own constructors, §4.3.3.
+fn take_params(reader: &mut Reader<'_>) -> Result<Vec<(String, ParamValue)>, LoadError> {
+    let refused = LoadError::Refused { part: Part::Level };
+    let count = take_len(reader, Part::Level, PARAM_ENTRY_BYTES)?;
+
+    let mut params: Vec<(String, ParamValue)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = take_text(reader)?;
+        if params
+            .last()
+            .is_some_and(|(previous, _)| previous.as_str() >= name.as_str())
+        {
+            return Err(refused);
+        }
+        let value = match reader.tag(Part::Level, PARAM_TEXT + 1)? {
+            PARAM_LENGTH => ParamValue::length(reader.f64()?).ok_or(refused)?,
+            PARAM_ANGLE => ParamValue::angle(reader.f64()?).ok_or(refused)?,
+            PARAM_NUMBER => ParamValue::number(reader.f64()?).ok_or(refused)?,
+            PARAM_BOOLEAN => ParamValue::boolean(reader.present(Part::Boolean)?),
+            _ => ParamValue::text(take_text(reader)?),
+        };
+        params.push((name, value));
+    }
+    Ok(params)
+}
+
+/// Fewest bytes one param entry can occupy: a name length, a value tag.
+const PARAM_ENTRY_BYTES: usize = 4 + 1;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1768,6 +1948,205 @@ mod tests {
                 extra: 1,
             })
         );
+    }
+
+    /// A document with parameters of every kind — the shape `TOOL-449` adds,
+    /// and the block's determinism case: insertion out of name order, so the
+    /// round trip's byte-identity pins the `BTreeMap`'s ascending iteration
+    /// rather than the caller's order.
+    fn with_params() -> Document {
+        let mut document = Document::new();
+        document
+            .add_param("Width", ParamValue::length(0.45).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("Angle", ParamValue::angle(0.5).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("Storeys", ParamValue::number(3.0).expect("finite"))
+            .expect("a fresh name");
+        document
+            .add_param("External", ParamValue::boolean(true))
+            .expect("a fresh name");
+        // The empty string is a name and not an absence — `put_text` writes
+        // it, and it sorts first, so it also pins the ordering rule's lower
+        // end (the stored frames' own witness).
+        document
+            .add_param("", ParamValue::text("north wing"))
+            .expect("a fresh name");
+        document
+    }
+
+    /// §4.3.4 for the params block (`TOOL-449`): the map comes back whole —
+    /// every kind, every value — and the round trip is byte-identical out of
+    /// insertion order, which is what the ascending-name rule exists for.
+    #[test]
+    fn params_survive_the_round_trip() {
+        let document = with_params();
+        let bytes = encode(&document, SchemaVersion::CURRENT).expect("a small document");
+        let back = decode(&bytes, SchemaVersion::CURRENT).expect("its own bytes");
+        assert_eq!(back, document);
+        assert_eq!(
+            encode(&back, SchemaVersion::CURRENT).expect("the same document"),
+            bytes,
+            "equal documents encode to identical bytes (§4.3.1)"
+        );
+    }
+
+    /// **No params cost only the count**, which is the whole of the version
+    /// answer (§4.3.2): the block is always present at v6 (the version itself
+    /// disambiguates, what the bump bought), so a no-param document writes a
+    /// `0` count where a v5 file wrote nothing — and a v5 read of the same
+    /// document writes no block at all, the honest "the format predates a
+    /// persistable parameter" spelling the georef datum arm set.
+    #[test]
+    fn a_document_with_no_params_writes_only_the_count_at_v6() {
+        let document = Document::new();
+        let at_v6 = encode(&document, SchemaVersion::CURRENT).expect("v6 is current");
+        let at_v5 = encode(&document, SchemaVersion::new(5)).expect("v5 still writes");
+
+        assert_eq!(at_v6.len(), at_v5.len() + 4, "the whole cost is the count");
+        let back = decode(&at_v6, SchemaVersion::CURRENT).expect("its own bytes");
+        assert_eq!(back, document);
+        assert_eq!(back.params().count(), 0);
+        // And the v5 spelling still decodes as the empty map: a file that
+        // predates the block carries no params, the honest reading.
+        let back_v5 = decode(&at_v5, SchemaVersion::new(5)).expect("a v5 file");
+        assert_eq!(back_v5.params().count(), 0);
+    }
+
+    /// Every way the block can be a thing this build would never write is a
+    /// refusal, not a repair (§4.3.3) — a second spelling of the empty map, a
+    /// name with two answers, a tag nobody spends, a scalar no constructor
+    /// accepts.
+    #[test]
+    fn a_params_block_this_build_would_not_write_is_refused() {
+        let refused = Err(LoadError::Refused { part: Part::Level });
+        // The prefix is a no-param document's bytes **up to the param
+        // count**: the v6 walk ends an empty document with the `0` count,
+        // and the block under test rewrites from exactly there — the
+        // position `take_params` meets, after the sections and before the
+        // frames tail.
+        let mut prefix = encode(&Document::new(), SchemaVersion::CURRENT).expect("no params");
+        prefix.truncate(prefix.len() - 4); // drop the `0` param count
+                                           // A well-formed params block, then the stored-frames tail that must
+                                           // follow it — the section-block test's own shape: a block does not
+                                           // end the chunk here (the frames tail is where the chunk ends), so a
+                                           // refusal must land on the param, where the reader looking for it
+                                           // will find it, rather than read as a damaged frame count. One
+                                           // well-formed frame rides behind the block under test.
+        let frame_tail = {
+            let mut out = Vec::new();
+            put_count(&mut out, Part::NamedFrame, 1).expect("one frame");
+            put_text(&mut out, Part::NamedFrame, "frame").expect("a short name");
+            for axis in [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z] {
+                put_dvec3(&mut out, axis);
+            }
+            out
+        };
+        let block = |entries: &[(&str, u8, &[u8])]| {
+            let mut out = prefix.clone();
+            put_count(&mut out, Part::Level, entries.len()).expect("a short list");
+            for (name, tag, payload) in entries {
+                put_text(&mut out, Part::Level, name).expect("a short name");
+                put_u8(&mut out, *tag);
+                out.extend_from_slice(payload);
+            }
+            out.extend_from_slice(&frame_tail);
+            out
+        };
+        let metres = |v: f64| v.to_le_bytes();
+
+        // The zero count is LEGAL here — the version itself says the block
+        // exists, which is the whole of what the bump bought and why this
+        // block does not share the frames' absent-when-empty rule — so the
+        // standing witnesses are the three refusals below. A repeated name
+        // has no defined reading, and a `BTreeMap` would keep the last
+        // silently.
+        assert_eq!(
+            decode(
+                &block(&[
+                    ("A", PARAM_NUMBER, &metres(1.0)),
+                    ("A", PARAM_NUMBER, &metres(2.0))
+                ]),
+                SchemaVersion::CURRENT
+            ),
+            refused
+        );
+        // Descending entries are the same map written a second way, which
+        // §4.3.1's determinism cannot have.
+        assert_eq!(
+            decode(
+                &block(&[
+                    ("B", PARAM_NUMBER, &metres(1.0)),
+                    ("A", PARAM_NUMBER, &metres(2.0))
+                ]),
+                SchemaVersion::CURRENT
+            ),
+            refused
+        );
+        // A tag no variant spends: guessing the nearest kind is exactly the
+        // unwithdrawable acceptance invariant 8 warns about. The reader's own
+        // refusal names the tag, the same answer `take_class`'s bound gives.
+        assert_eq!(
+            decode(
+                &block(&[("A", PARAM_TEXT + 1, &metres(1.0))]),
+                SchemaVersion::CURRENT
+            ),
+            Err(LoadError::UnknownVariant {
+                part: Part::Level,
+                tag: PARAM_TEXT + 1,
+            })
+        );
+        // A scalar no constructor accepts: a file is not a way past a check,
+        // and a NaN param would make `Document::eq` answer false to itself.
+        assert_eq!(
+            decode(
+                &block(&[("A", PARAM_LENGTH, &metres(f64::NAN))]),
+                SchemaVersion::CURRENT
+            ),
+            refused
+        );
+
+        // A well-formed block still ends the chunk: what a decoder did not
+        // read, it did not check (the stored frames' own last witness).
+        let mut good = block(&[("A", PARAM_NUMBER, &metres(1.0))]);
+        assert_eq!(
+            decode(&good, SchemaVersion::CURRENT)
+                .expect("a well-formed block")
+                .param("A"),
+            Some(&ParamValue::Number(1.0))
+        );
+        good.push(0);
+        assert_eq!(
+            decode(&good, SchemaVersion::CURRENT),
+            Err(LoadError::TrailingBytes {
+                part: Part::Document,
+                extra: 1,
+            })
+        );
+    }
+
+    /// A param block ahead of a stored frame: both optional tails present, in
+    /// the only order the writer produces — params first, frames after — and
+    /// each read by its own walk. This is the case the one-writer argument
+    /// covers: the position disambiguates because nothing else could write
+    /// bytes there.
+    #[test]
+    fn params_and_stored_frames_survive_the_round_trip_together() {
+        let mut document = with_params();
+        let tolerance = *document.tolerance();
+        let [origin, x, y, z] = turned();
+        document.store_frame(
+            "Section A",
+            CPlane::from_parts(origin, x, y, z, &tolerance).expect("orthonormal within tolerance"),
+        );
+
+        let bytes = encode(&document, SchemaVersion::CURRENT).expect("a small document");
+        let back = decode(&bytes, SchemaVersion::CURRENT).expect("its own bytes");
+        assert_eq!(back, document);
+        assert_eq!(back.params().count(), 5);
+        assert_eq!(back.stored_frames().count(), 1);
     }
 
     /// §4.3.4 for the door/window contract (task `TOOL-216`): the two new

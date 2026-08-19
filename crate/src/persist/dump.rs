@@ -868,6 +868,32 @@ fn stored_frame_block(
             }
             sections = Some(&payload[start..reader.position()]);
         }
+
+        // The v6 params block (`TOOL-449`): a count and that many
+        // name|tag|value entries, always present where the file's own schema
+        // reaches it — a file below v6 ends the sections (or what precedes
+        // them) into the stored frames, and reading those bytes as the param
+        // count is the misread the bump exists to prevent. The values are the
+        // document's business, exactly as a level name is; the walk skips
+        // them by their tag so the stored-frame count it returns is read at
+        // the position the codec reads it.
+        if schema.get() >= 6 {
+            let entries = take_len(&mut reader, Part::Level, 4 + 1)?;
+            for _ in 0..entries {
+                take_text(&mut reader)?;
+                match reader.tag(Part::Level, 5)? {
+                    0..=2 => {
+                        reader.f64()?;
+                    }
+                    3 => {
+                        reader.present(Part::Boolean)?;
+                    }
+                    _ => {
+                        take_text(&mut reader)?;
+                    }
+                }
+            }
+        }
         Ok(())
     })();
 

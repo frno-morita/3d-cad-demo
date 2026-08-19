@@ -387,6 +387,7 @@ fn parametric() -> Snapshot {
             .collect(),
         std::collections::BTreeMap::new(),
         document.contour_index(),
+        std::collections::BTreeMap::new(),
         *document.tolerance(),
         document.display_unit(),
         document.georef().cloned(),
@@ -1074,7 +1075,11 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
     // | the v3 curve-owner count (`TOOL-142`) | the v4 contour settings
     // (`TOOL-263`: a u32 cadence and an f64 interval, the (5, 1.0) default)
     // | the v5 section count (`TOOL-203`, zero — no cut stored)
-    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4 + 4 + 8 + 4);
+    // | the v6 param count (`TOOL-449`, zero — no param held)
+    assert_eq!(
+        payload.len(),
+        3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4 + 4 + 8 + 4 + 4
+    );
 
     let level_slots = 3 * 8 + 1 + 1;
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1321,12 +1326,14 @@ fn a_document_whose_relation_halves_disagree_is_refused() {
 
     // The backward half ends just before the v3 curve-owner count
     // (`TOOL-142`, four bytes), the v4 contour settings (`TOOL-263`,
-    // twelve) and the v5 section count (`TOOL-203`, four — a `0` count,
-    // this document storing no cut), and its last four bytes are its one
-    // counterpart's generation. Moving that on leaves the forward half
-    // naming an edge the backward half no longer agrees about.
+    // twelve), the v5 section count (`TOOL-203`, four — a `0` count,
+    // this document storing no cut) and the v6 param count (`TOOL-449`,
+    // four — a `0` count, this document holding none), and its last four
+    // bytes are its one counterpart's generation. Moving that on leaves
+    // the forward half naming an edge the backward half no longer agrees
+    // about.
     let mut damaged = payload;
-    let at = damaged.len() - 4 - 4 - 12 - 4;
+    let at = damaged.len() - 4 - 4 - 12 - 4 - 4;
     damaged[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     let asymmetric = doc::decode(&damaged, SchemaVersion::CURRENT).expect("structurally sound");
     assert!(
@@ -1520,6 +1527,7 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
                 Vec::new(),
                 std::collections::BTreeMap::new(),
                 blank.contour_index(),
+                std::collections::BTreeMap::new(),
                 *blank.tolerance(),
                 blank.display_unit(),
                 None,
@@ -1783,19 +1791,22 @@ fn the_frozen_v5_fixture_still_decodes() {
     assert!(!file.head.document.is_nil());
 }
 
-/// This build writes exactly the v5 bytes for the fixture document — the
-/// pair of [`the_frozen_v5_fixture_still_decodes`], and the assertion that
-/// the encoder change rode the bump rather than slipping past it.
+/// This build writes exactly the v5 bytes for the fixture document **at v5**
+/// — the pair of [`the_frozen_v5_fixture_still_decodes`], and the assertion
+/// that the v5 walk is untouched by every bump since: a frozen fixture is
+/// pinned against the version it was minted at, not against
+/// [`SchemaVersion::CURRENT`], so the head declares the schema the file was
+/// frozen with.
 ///
 /// **Minting the fixture** (done once, at the bump):
 /// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v5_fixture --
 /// --ignored` writes `fixtures/v5.aurora` from the same document, and this
 /// test then pins it. The bytes are deterministic — the document's handles
-/// and names are fixed — so a mismatch here means the encoder changed without
-/// a schema bump.
+/// and names are fixed — so a mismatch here means the v5 encoder walk changed.
 #[test]
 fn this_build_writes_the_v5_fixture() {
     let mut source = saved(wall_with_opening());
+    source.head.schema = SchemaVersion::new(5);
     source.view = Some(OrbitCamera {
         distance: 42.0,
         ..OrbitCamera::default()
@@ -1804,7 +1815,8 @@ fn this_build_writes_the_v5_fixture() {
     assert_eq!(
         encode(&source).expect("the fixture document"),
         FIXTURE_V5,
-        "the encoder changed without a schema bump and a new fixture"
+        "the v5 walk changed: a frozen fixture is pinned against its own \
+         schema, so mint a new fixture only at a schema bump"
     );
 }
 
@@ -1823,6 +1835,74 @@ fn mint_the_v5_fixture() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/persist/fixtures/v5.aurora"
+    );
+    std::fs::write(path, bytes).expect("the fixture is writable");
+}
+
+/// The bytes of the **sixth** schema version, committed with `TOOL-449`: the
+/// `DOC ` chunk carries the document's named parameters — here a `0` count,
+/// the fixture document holding none, so the whole of the format change in
+/// this file is four zero bytes.
+///
+/// The bump is documented at [`SchemaVersion::CURRENT`]: the stored-frames
+/// tail is optional and may be absent entirely, so the param count and the
+/// frame count cannot share one version number — the same sentence v3, v4
+/// and v5 carry. The v1 through v5 fixtures stand beside it and decode
+/// forever.
+const FIXTURE_V6: &[u8] = include_bytes!("fixtures/v6.aurora");
+
+/// v6 decodes, and decodes as the same document v1 through v5 did: no param
+/// is held, which the `0` count reads as *absent* — never invented.
+#[test]
+fn the_frozen_v6_fixture_still_decodes() {
+    let file = decode(FIXTURE_V6).expect("v6 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(6));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// This build writes exactly the v6 bytes for the fixture document — the
+/// pair of [`the_frozen_v6_fixture_still_decodes`], and the assertion that
+/// the encoder change rode the bump rather than slipping past it.
+///
+/// **Minting the fixture** (done once, at the bump):
+/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v6_fixture --
+/// --ignored` writes `fixtures/v6.aurora` from the same document, and this
+/// test then pins it. The bytes are deterministic — the document's handles
+/// and names are fixed — so a mismatch here means the encoder changed without
+/// a schema bump.
+#[test]
+fn this_build_writes_the_v6_fixture() {
+    let mut source = saved(wall_with_opening());
+    source.view = Some(OrbitCamera {
+        distance: 42.0,
+        ..OrbitCamera::default()
+    });
+
+    assert_eq!(
+        encode(&source).expect("the fixture document"),
+        FIXTURE_V6,
+        "the encoder changed without a schema bump and a new fixture"
+    );
+}
+
+/// The generator [`this_build_writes_the_v6_fixture`] names: write the v6
+/// fixture from the document the assertion builds. `#[ignore]`d so the suite
+/// never rewrites a frozen file; run it explicitly, once, at the bump.
+#[test]
+#[ignore = "rewrites the frozen v6 fixture; run only at a schema bump"]
+fn mint_the_v6_fixture() {
+    let mut source = saved(wall_with_opening());
+    source.view = Some(OrbitCamera {
+        distance: 42.0,
+        ..OrbitCamera::default()
+    });
+    let bytes = encode(&source).expect("the fixture document");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/persist/fixtures/v6.aurora"
     );
     std::fs::write(path, bytes).expect("the fixture is writable");
 }
@@ -1960,9 +2040,10 @@ fn a_contour_interval_this_build_would_not_write_is_refused() {
     let clean = doc::encode(&document, SchemaVersion::CURRENT).expect("a document");
     // The settings are the v4 block: twelve bytes ahead of the v5 section
     // count (`TOOL-203`, four — a `0` count, this document storing no cut)
-    // at the chunk's end (no stored frames follow either), the interval the
-    // last eight of the twelve.
-    let interval_at = clean.len() - 4 - 8;
+    // and the v6 param count (`TOOL-449`, four — a `0` count, this document
+    // holding none) at the chunk's end (no stored frames follow either),
+    // the interval the last eight of the twelve.
+    let interval_at = clean.len() - 4 - 4 - 8;
     let interval_to = interval_at + 8;
 
     for value in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
