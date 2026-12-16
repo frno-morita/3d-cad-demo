@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>3D CAD demo: study-end build, 19 August 2026</title>
+    <meta name="description" content="An architecture 3D drawing tool that runs in the browser, as it stood on 19 August 2026.">
+    <style>
+      :root {
+        --text: #1b1d21;
+        --background: #ffffff;
+        --muted: #555b66;
+        --accent: #1f5fbf;
+        --accent-text: #ffffff;
+        @media (prefers-color-scheme: dark) {
+          --text: #e9ebef;
+          --background: #15171b;
+          --muted: #a7aeba;
+          --accent: #8ab8ff;
+          --accent-text: #10131a;
+        }
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        padding: 3rem 1.25rem;
+        color: var(--text);
+        background: var(--background);
+        font: 1.0625rem/1.6 system-ui, sans-serif;
+      }
+      main { max-width: 40rem; margin-inline: auto; }
+      h1 { margin: 0 0 .25rem; font-size: 1.9rem; line-height: 1.2; }
+      h2 { margin: 2.25rem 0 .5rem; font-size: 1.2rem; }
+      .date { margin: 0 0 1.5rem; color: var(--muted); }
+      a { color: var(--accent); }
+      .open {
+        display: inline-block;
+        margin-block: .75rem;
+        padding: .7rem 1.2rem;
+        border-radius: .5rem;
+        color: var(--accent-text);
+        background: var(--accent);
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .open:hover { text-decoration: underline; }
+      :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+      li { margin-block: .35rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>3D CAD demo</h1>
+      <p class="date">Study-end build, 19 August 2026</p>
+      <p>An architecture 3D drawing tool that runs in the browser. This is the application exactly as it stood at the end of a study of coding agents working in parallel. It is a snapshot and is not maintained.</p>
+      <p><a class="open" href="study-end-2026-08-19/">Open the demo</a></p>
+
+      <h2>Before you open it</h2>
+      <ul>
+        <li>It needs a browser with WebGPU, such as a recent Chrome or Edge, or Safari 26 or later.</li>
+        <li>Use a wide window. Toolbar labels overlap at about 1,700 pixels and narrower.</li>
+        <li>Documents stay in your own browser. Nothing is uploaded.</li>
+      </ul>
+
+      <h2>Try this</h2>
+      <p>Type <kbd>Box</kbd> in the command line and press Enter, then enter <kbd>2,2</kbd>, <kbd>7,6</kbd> and <kbd>8</kbd>, with Enter after each. Drag with the right mouse button to orbit.</p>
+
+      <h2>Source and licenses</h2>
+      <ul>
+        <li><a href="https://github.com/frno-morita/3d-cad-demo">Source code and history</a>, under the <a href="LICENSE.txt">Apache License 2.0</a></li>
+        <li><a href="THIRD-PARTY-LICENSES.txt">Third-party licenses</a></li>
+        <li><a href="BUILD.txt">How this build was made</a></li>
+      </ul>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,19 @@
+Source:     https://github.com/frno-morita/3d-cad-demo, tag study-end-2026-08-19
+            (commit e0324546157106608d14cd1a1e1d8b0703c694a0, 19 August 2026), unmodified
+Built:      16 December 2026, macOS on Apple silicon
+Toolchain:  rustc 1.97.1; wasm-pack 0.15.0; node 24.19.0; pnpm 11.9.0
+
+pnpm install --frozen-lockfile
+RUSTFLAGS="--remap-path-prefix=<cargo registry>=/cargo --remap-path-prefix=<checkout>=/src" pnpm build:wasm
+pnpm exec vite build --base=/3d-cad-demo/study-end-2026-08-19/
+
+SHA-256
+7d03c48c66409968af3965781756eeb58b307911672d7a8b48e2136b30524481  index.html
+fa53a30b9548cb779069a1a36910222d8de6cfedf15ef3e0263c76e5fd9c2655  perf.html
+a5c98968e61c3d41d3c04c62d3292d4581e193e6426844c8f60bbccfc38d6717  assets/aurora_bg-D4Az4mVk.wasm
+b4782c411d08d75d6c74d938cff85e0677264468ed236075d7a1bf149b7e7f1c  assets/legacy-C_c6JOVe.css
+7eeb88f454ed63b0cf4e6520f0c5a980eb3daf879af45582420d8cf5ecadfb3d  assets/legacy-D-IDdUoj.js
+ff921b6f5ef27631fe3a3a4019b0d3359f2513168f4c31c0964254537769105d  assets/main-BlrEY2pi.js
+4e8d1920d3dabfc2711c538b781e7c4fd6f1e02aba96d5be391006a32697a52a  assets/perf-CoEpkMoZ.css
+e6f04d8c8867ffe2701b987ad36ccc3d1121875068374972b569f26b607f5190  assets/perf-EDnplomI.js
+8ff036e39459ad675d6a8558bcca005c6737c5249bd6987b8c1c18905680848e  assets/sample-site-DfHynMw1.asc
