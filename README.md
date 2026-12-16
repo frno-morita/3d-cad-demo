@@ -1,5 +1,12 @@
 # Aurora
 
+> **Snapshot, not maintained.** This repository holds the application as it stood
+> on 19 August 2026, at the end of a study of coding agents working in parallel:
+> commit `e0324546`, tagged `study-end-2026-08-19`. The commit after the tag adds
+> only the license, the notices and this note. Try the
+> [live demo](https://frno-morita.github.io/3d-cad-demo/), built from the tag; it
+> needs a browser with WebGPU.
+
 An architecture 3D drawing tool. The UI is **Svelte 5 + shadcn-svelte**, while all
 3D rendering and heavy geometry runs in a **Rust core compiled to WebAssembly**
 that owns a **WebGPU** canvas via [`wgpu`](https://wgpu.rs).
@@ -314,4 +321,9 @@ exactly.
 
 ## License
 
-Private / unlicensed.
+Copyright 2026 Fredrik Nordlund. Licensed under the Apache License 2.0; see
+[`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
+
+The components under `src/lib/components/ui/` come from shadcn-svelte (MIT). Its
+license, and those of the libraries the application is built with, are in
+[`THIRD-PARTY-LICENSES.txt`](./THIRD-PARTY-LICENSES.txt).
